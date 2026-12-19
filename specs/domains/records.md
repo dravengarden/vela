@@ -91,6 +91,8 @@ persisting removed secret key names:
   attributes (such as `*.token_count.*`, `*.tokens`, `gen_ai.token.*`,
   `gen_ai.usage.*`, `llm.token_count.*`), preserving benign attributes intact
   verified by GenAI and OpenInference golden vectors.
+- Detect credential prefixes (AWS, Google, JWT, bearer and basic) in any case.
+  The quick scan may only pass a text that no rule would change.
 - Avoid matching arbitrary code identifiers such as `const vars = ...` as
   local-variable dumps, and preserve raw JSON string bytes verbatim (including
   key order) whenever recursive scrubbing makes no modification.

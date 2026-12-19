@@ -59,10 +59,11 @@ pub(super) fn suspect(s: &str) -> Suspect {
             }
             // eyJ
             b'J' => ends_with(b"ey"),
-            // AKIA and the other AWS prefixes: four letters, from A to A.
-            b'A' => i >= 3 && bytes[i - 3] == b'A',
-            // AIza
-            b'a' => ends_with(b"AIz"),
+            // AIza, AKIA and the other AWS prefixes, in either case. One rule
+            // takes anything after an AKIA in capitals.
+            b'A' | b'a' => {
+                i >= 3 && bytes[i - 3..=i] == *b"AKIA" || ends_with(b"AIz") || aws_key(bytes, i)
+            }
             _ => ends_with(b"beare") || ends_with(b"basi"),
         };
         if found {
@@ -74,6 +75,29 @@ pub(super) fn suspect(s: &str) -> Suspect {
         _ if s.is_ascii() => Suspect::Ipv4,
         _ => Suspect::Anything,
     }
+}
+
+/// Whether the `A` at `i` can end one of the AWS prefixes, with 12 more letters
+/// or digits after it.
+fn aws_key(bytes: &[u8], i: usize) -> bool {
+    let rest = bytes.get(i + 1..i + 13);
+    if !rest.is_some_and(|rest| {
+        rest.iter()
+            .all(|b| b.is_ascii_alphanumeric() || !b.is_ascii())
+    }) {
+        return false;
+    }
+    let Some(start) = i.checked_sub(3) else {
+        return false;
+    };
+    // The long s and the kelvin sign are an S and a K without case.
+    let word = &bytes[start..i];
+    !word.is_ascii()
+        || [
+            b"AKI", b"ASI", b"AID", b"ARO", b"ABI", b"ACC", b"AGP", b"AIP", b"ANP", b"ANV", b"ASC",
+        ]
+        .iter()
+        .any(|prefix| word.eq_ignore_ascii_case(*prefix))
 }
 
 /// `\b(?:\d{1,3}\.){3}\d{1,3}\b` replaced by `[REDACTED]`, for ASCII text.
@@ -200,6 +224,12 @@ mod tests {
         "ANVA",
         "ASCA",
         "AIza",
+        "aIzA",
+        "akia",
+        "Asia",
+        "asca",
+        "a\u{17f}ia",
+        "A\u{212a}iA",
         "eyJ",
         "eyj",
         "Bearer",

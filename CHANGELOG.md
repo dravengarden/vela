@@ -125,6 +125,9 @@ shares one lockstep version.
 
 ### Fixed
 
+- AWS and Google API keys written in lower or mixed case were stored without
+  redaction. Keys in their usual case were always redacted. Records that were stored
+  before are not rewritten. No release had this fault.
 - After a power loss, a log or trace file that was shorter than its newest recorded
   length was not read at all. The part that had been synced is read again, and the
   loss is reported.

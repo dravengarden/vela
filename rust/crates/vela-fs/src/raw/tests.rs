@@ -5082,3 +5082,54 @@ fn many_seals_merge_in_the_memory_there_is() {
         assert_eq!(sorted(before.records), sorted(after.records));
     }
 }
+
+/// Requests can have copies of a series that are not shared.
+#[test]
+fn copies_of_a_series_take_memory_once() {
+    for known in [false, true] {
+        let dir = Temp::new();
+        let limits = || Limits {
+            resident_bytes: 4 << 20,
+            max_series: 1000,
+            max_labels: 1000,
+            ..Limits::default()
+        };
+        let mut w = Writer::open(&dir.0, EvidenceAccess::Private, limits(), 10).unwrap();
+        let copy = |n: u64| {
+            let mut s = point(100 + n);
+            let pad = "a".repeat(8 << 10).into();
+            Arc::make_mut(&mut s.series)
+                .labels
+                .insert("pad".into(), pad);
+            s.series = Arc::new((*s.series).clone());
+            s
+        };
+        let incoming = |n: u64| {
+            let sample = copy(n);
+            if known {
+                let identity = Identity::new(Arc::clone(&sample.series)).unwrap();
+                Incoming::new(sample, Arc::new(identity))
+            } else {
+                sample.into()
+            }
+        };
+        for range in [0..500, 500..1000] {
+            let out = w.append(range.map(|n| Ok(incoming(n))), [], B).unwrap();
+            assert_eq!((out.accepted.len(), out.rejected), (500, 0));
+        }
+        assert_eq!(dir.manifest().frames.len(), 0, "sealed early");
+        let takes_once = |w: &Writer, rows: usize| {
+            let (held, copies, bytes) = w.series_copies();
+            assert_eq!((held, copies), (rows, 1));
+            let text = bytes - rows * size_of::<Record>();
+            assert!((8 << 10..32 << 10).contains(&text), "{known} {text}");
+        };
+        takes_once(&w, 1000);
+        drop(w);
+        // So do those that are read from the WAL, and they count as much.
+        let mut w = Writer::open(&dir.0, EvidenceAccess::Private, limits(), 10).unwrap();
+        append(&mut w, vec![copy(1000)]);
+        takes_once(&w, 1001);
+        assert_eq!(dir.read().records.len(), 1001);
+    }
+}

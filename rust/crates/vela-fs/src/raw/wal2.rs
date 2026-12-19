@@ -172,6 +172,9 @@ pub(super) struct Encoder {
     /// Maps canonical series SHA-256 hash to dense per-WAL `u32` series ID.
     series_ids: Map<Hash, u32>,
     next_id: u32,
+    /// By their number, also those that are pending. All rows of a WAL share
+    /// them, so that each one takes memory once.
+    series: Vec<Arc<Series>>,
     /// Those that [`Self::commit_defs`] adds.
     pending_defs: Map<Hash, u32>,
     payload_buf: Vec<u8>,
@@ -183,22 +186,24 @@ impl Encoder {
         Self {
             series_ids: Map::default(),
             next_id: 0,
+            series: Vec::new(),
             pending_defs: Map::default(),
             payload_buf: Vec::new(),
             frame_buf: Vec::new(),
         }
     }
 
-    pub(super) fn from_scanned(defs: &[(Hash, u32)]) -> Self {
+    pub(super) fn from_scanned(defs: Vec<(Hash, Arc<Series>)>) -> Self {
         let mut series_ids = Map::with_capacity_and_hasher(defs.len(), fold::State);
-        let mut next_id = 0u32;
-        for &(h, sid) in defs {
-            series_ids.insert(h, sid);
-            next_id = next_id.max(sid.saturating_add(1));
+        let mut series = Vec::with_capacity(defs.len());
+        for (number, (hash, one)) in (0..).zip(defs) {
+            series_ids.insert(hash, number);
+            series.push(one);
         }
         Self {
             series_ids,
-            next_id,
+            next_id: series.len() as u32,
+            series,
             pending_defs: Map::default(),
             payload_buf: Vec::new(),
             frame_buf: Vec::new(),
@@ -209,6 +214,7 @@ impl Encoder {
         self.frame_buf.clear();
         self.payload_buf.clear();
         self.pending_defs.clear();
+        self.series.truncate(self.next_id as usize);
         if self.frame_buf.capacity() > 256 << 10 {
             self.frame_buf.shrink_to(64 << 10);
         }
@@ -225,6 +231,7 @@ impl Encoder {
         self.frame_buf.clear();
         self.payload_buf.clear();
         self.pending_defs.clear();
+        self.series.truncate(self.next_id as usize);
         if self.frame_buf.capacity() > max_keep {
             self.frame_buf.shrink_to(max_keep);
         }
@@ -255,13 +262,23 @@ impl Encoder {
     }
 
     /// Give a number to a series that has none, until the next commit.
-    pub(super) fn define(&mut self, hash: Hash) -> io::Result<u32> {
+    pub(super) fn define(&mut self, hash: Hash, series: &Arc<Series>) -> io::Result<u32> {
         let more = u32::try_from(self.pending_defs.len()).map_err(|_| invalid())?;
         let number = self.next_id.checked_add(more).ok_or_else(invalid)?;
         // That of the next one has to fit too.
         number.checked_add(1).ok_or_else(invalid)?;
         self.pending_defs.insert(hash, number);
+        debug_assert_eq!(self.series.len(), number as usize);
+        self.series.push(Arc::clone(series));
         Ok(number)
+    }
+
+    /// Make a row of the series `number` use the copy that the others do.
+    pub(super) fn share(&self, number: u32, series: &mut Arc<Series>) {
+        let shared = &self.series[number as usize];
+        if !Arc::ptr_eq(shared, series) {
+            *series = Arc::clone(shared);
+        }
     }
 
     /// Conservative resident memory retained by this encoder's series map and scratch buffers.
@@ -274,6 +291,7 @@ impl Encoder {
                     .capacity()
                     .saturating_mul(size_of::<(Hash, u32)>() + 16),
             )
+            .saturating_add(self.series.capacity() * size_of::<Arc<Series>>())
             .saturating_add(self.frame_buf.capacity())
             .saturating_add(self.payload_buf.capacity())
     }
@@ -666,8 +684,8 @@ pub(super) struct Scanned {
     pub saw_torn_tail: bool,
     /// True if scanning stopped early due to query pacing or memory/row budget exhaustion.
     pub exhausted: bool,
-    /// Exact `(canonical_hash, series_id)` definitions read from `SeriesDef` frames when unfiltered.
-    pub series_defs: Vec<(Hash, u32)>,
+    /// All series by their number, with the hashes of their canonical texts, when unfiltered.
+    pub series_defs: Vec<(Hash, Arc<Series>)>,
 }
 
 /// Scan an active `WAL2` segment forward using `pread` only, checking per-frame CRC32C
@@ -866,7 +884,7 @@ fn decode_series_def(
     filter: Option<&Filter>,
     known: Option<&block::Known>,
     mut budget: Option<&mut ScanBudget<'_>>,
-    mut defs_out: Option<&mut Vec<(Hash, u32)>>,
+    mut defs_out: Option<&mut Vec<(Hash, Arc<Series>)>>,
 ) -> io::Result<()> {
     let count = usize::try_from(get(&mut b)?).map_err(|_| invalid())?;
     if count == 0 {
@@ -874,7 +892,7 @@ fn decode_series_def(
     }
     let start_len = table.len();
     let start_defs = defs_out.as_ref().map_or(0, |v| v.len());
-    let truncate = |table: &mut Vec<_>, defs_out: &mut Option<&mut Vec<(Hash, u32)>>| {
+    let truncate = |table: &mut Vec<_>, defs_out: &mut Option<&mut Vec<(Hash, Arc<Series>)>>| {
         table.truncate(start_len);
         if let Some(defs) = defs_out.as_deref_mut() {
             defs.truncate(start_defs);
@@ -932,10 +950,9 @@ fn decode_series_def(
                 return Ok(());
             }
         }
-        if let Some(defs) = defs_out.as_deref_mut()
-            && let Ok(sid_u32) = u32::try_from(sid)
-        {
-            defs.push((hash(bytes), sid_u32));
+        if let Some(defs) = defs_out.as_deref_mut() {
+            let series = selected.as_ref().ok_or_else(invalid)?;
+            defs.push((hash(bytes), Arc::clone(series)));
         }
         table.push(WalSeriesSlot::from_opt(selected));
     }

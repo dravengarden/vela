@@ -267,8 +267,12 @@ struct Dense {
     words: Vec<u64>,
 }
 impl Dense {
-    /// `None` if that takes more memory than [`Sequences`] may.
-    fn new(first: u64, last: u64) -> Option<Self> {
+    /// For `count` sequences. `None` if [`Sequences`] take less memory, or if
+    /// there are more pages than these may have.
+    fn new(first: u64, last: u64, count: u64) -> Option<Self> {
+        if (last / 4096).checked_sub(first / 4096)? >= count {
+            return None;
+        }
         let base = first / 64;
         let words = (last / 64).checked_sub(base)? + 1;
         let words = usize::try_from(words)
@@ -283,8 +287,9 @@ impl Dense {
     fn insert(&mut self, all: &[u64]) -> io::Result<()> {
         let mut again = 0;
         for &n in all {
-            let at = (n / 64).checked_sub(self.base).map(|at| at as usize);
-            let word = at.and_then(|at| self.words.get_mut(at));
+            let at = (n / 64).checked_sub(self.base).map(usize::try_from);
+            let word = at.and_then(Result::ok);
+            let word = word.and_then(|at| self.words.get_mut(at));
             let word = word.ok_or_else(invalid)?;
             let bit = 1 << (n % 64) as u32;
             again |= *word & bit;
@@ -356,7 +361,8 @@ enum Seen {
 }
 impl Seen {
     fn new(f: &Frame) -> Self {
-        Dense::new(f.first, f.last).map_or_else(|| Self::Pages(Sequences::default()), Self::Dense)
+        Dense::new(f.first, f.last, f.count)
+            .map_or_else(|| Self::Pages(Sequences::default()), Self::Dense)
     }
     fn is_empty(&self) -> bool {
         match self {
@@ -2303,7 +2309,7 @@ mod tests {
                 .chain([first])
                 .collect();
             let last = *all.last().unwrap();
-            let mut dense = Dense::new(first, last).unwrap();
+            let mut dense = Dense::new(first, last, u64::MAX).unwrap();
             let mut pages = Sequences::default();
             let shuffled: Vec<_> = all.iter().rev().copied().collect();
             for some in shuffled.chunks(37) {
@@ -2313,7 +2319,7 @@ mod tests {
                 }
             }
             let again = *all.iter().nth(random(all.len() as u64) as usize).unwrap();
-            for wrong in [again, last + 64, 0] {
+            for wrong in [again, last + 64, first + (1 << 38), 0] {
                 let mut copy = Dense {
                     base: dense.base,
                     words: dense.words.clone(),
@@ -2343,6 +2349,9 @@ mod tests {
                 assert_eq!(found, expected);
             }
         }
-        assert!(Dense::new(1, 1 << 40).is_none());
+        assert!(Dense::new(1, 1 << 40, u64::MAX).is_none());
+        // A page for each sequence takes less than all pages between them.
+        assert!(Dense::new(1, 1 << 24, 1 << 12).is_none());
+        assert!(Dense::new(1, (1 << 24) - 1, 1 << 12).is_some());
     }
 }

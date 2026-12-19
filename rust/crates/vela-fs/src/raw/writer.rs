@@ -773,6 +773,16 @@ impl Writer {
             .unwrap();
     }
 
+    /// The number of rows in the WAL, that of the series they hold, and the
+    /// memory that they count as.
+    #[cfg(test)]
+    pub(super) fn series_copies(&self) -> (usize, usize, usize) {
+        let series = self.wal.iter().map(|row| Arc::as_ptr(&row.sample.series));
+        let copies = series.collect::<BTreeSet<_>>().len();
+        let bytes = self.wal2.as_ref().map_or(0, |w2| w2.mem_bytes);
+        (self.wal.len(), copies, bytes)
+    }
+
     #[cfg(test)]
     pub(super) fn simulate_crash(mut self) {
         // Drop without flushing WAL2 or clearing WAL2_ACTIVE, simulating SIGKILL / power loss.
@@ -933,11 +943,15 @@ impl Writer {
                             }
                         };
                         let file_len = file.metadata()?.len();
-                        let encoder = wal2::Encoder::from_scanned(&scanned.series_defs);
-                        let mem_bytes = scanned
+                        let mut mem_bytes = scanned
                             .rows
                             .iter()
                             .fold(0usize, |acc, r| acc.saturating_add(record_mem_bytes(r)));
+                        for (_, series) in &scanned.series_defs {
+                            let len = encoded_len(&**series)?;
+                            mem_bytes = mem_bytes.saturating_add(series_mem_bytes(len));
+                        }
+                        let encoder = wal2::Encoder::from_scanned(scanned.series_defs);
                         let mut coalesced = Vec::new();
                         for l in scanned.losses {
                             coalesce_loss(&mut coalesced, l);
@@ -1511,6 +1525,11 @@ fn sample_val_bytes(value: &vela_core::raw::SampleValue) -> usize {
         }
         _ => 0,
     }
+}
+
+/// What a series takes whose text is as long as `len`.
+fn series_mem_bytes(len: usize) -> usize {
+    len.saturating_add(128)
 }
 
 fn record_mem_bytes(r: &Record) -> usize {
@@ -2234,7 +2253,8 @@ impl Writer {
             // them is charged for it, as the others share it.
             let mut batch_numbers: Vec<u32> = Vec::new();
             let mut new_series: Vec<(u32, Arc<Identity>)> = Vec::new();
-            let mut newly_admitted_ids: Vec<Arc<Identity>> = Vec::new();
+            // Those to intern, each of them charged once too.
+            let mut newly_admitted_ids: BTreeMap<Hash, Arc<Identity>> = BTreeMap::new();
             if let Some(w2) = &mut self.wal2 {
                 w2.encoder.clear_frames();
             }
@@ -2293,14 +2313,16 @@ impl Writer {
                                     loss(&s.series.service, time, "future raw metric")
                                 } else {
                                     let sequence = next_seq.checked_add(1).ok_or_else(invalid)?;
-                                    let (sample, identity, was_cached) =
+                                    let (mut sample, identity, was_cached) =
                                         w.interned.lookup_or_build(point)?;
                                     let number = w
                                         .wal2
                                         .as_ref()
                                         .and_then(|w2| w2.encoder.number(&identity.id));
-                                    let extra_series = if !was_cached || number.is_none() {
-                                        identity.text.len().saturating_add(128)
+                                    let new_id = !was_cached
+                                        && !newly_admitted_ids.contains_key(&identity.id);
+                                    let extra_series = if new_id || number.is_none() {
+                                        series_mem_bytes(identity.text.len())
                                     } else {
                                         0
                                     };
@@ -2316,18 +2338,23 @@ impl Writer {
                                         Ok(bytes) => {
                                             pending = pending.saturating_add(bytes);
                                             next_seq = sequence;
-                                            batch_rows.push(Record { sequence, sample });
-                                            if !was_cached {
-                                                newly_admitted_ids.push(Arc::clone(&identity));
+                                            if new_id {
+                                                newly_admitted_ids
+                                                    .insert(identity.id, Arc::clone(&identity));
                                             }
-                                            batch_numbers.push(if let Some(number) = number {
+                                            let w2 = w.wal2.as_mut().ok_or_else(invalid)?;
+                                            let number = if let Some(number) = number {
+                                                w2.encoder.share(number, &mut sample.series);
                                                 number
                                             } else {
-                                                let w2 = w.wal2.as_mut().ok_or_else(invalid)?;
-                                                let number = w2.encoder.define(identity.id)?;
+                                                let number = w2
+                                                    .encoder
+                                                    .define(identity.id, &sample.series)?;
                                                 new_series.push((number, identity));
                                                 number
-                                            });
+                                            };
+                                            batch_numbers.push(number);
+                                            batch_rows.push(Record { sequence, sample });
                                             result.accepted.push(i);
                                             return Ok(());
                                         }
@@ -2497,7 +2524,7 @@ impl Writer {
 
             // Commit catalog state, admitted interner entries, and in-memory head buffer.
             let _ = std::mem::take(&mut self.undo);
-            for id in &newly_admitted_ids {
+            for id in newly_admitted_ids.values() {
                 self.interned.insert_admitted(id);
             }
             let quiet = self.quiet_ns;

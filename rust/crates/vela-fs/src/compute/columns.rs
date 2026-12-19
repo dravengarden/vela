@@ -18,6 +18,8 @@ use std::io;
 use vela_compute::{Pacer, PhysicalPlan, RowSlots, Scalar as S, Type};
 use vela_core::{Line, QuerySpec, Severity, classify, compact, severity_from_number};
 
+/// What reading any column takes, besides its bytes and its rows.
+const COLUMN: usize = 768;
 /// Combinations of two values up to this are numbered without hashing.
 const SMALL_TABLE: usize = 1 << 14;
 
@@ -65,6 +67,7 @@ impl Origin {
 
 /// What a plan and a query need of one segment.
 pub(super) struct Columnar<'a> {
+    blocks: &'a Blocks,
     footer: &'a Footer,
     plan: &'a PhysicalPlan,
     spec: &'a QuerySpec,
@@ -74,7 +77,8 @@ pub(super) struct Columnar<'a> {
     decisive: Option<Decisive>,
     /// The definition of each id.
     definitions: &'a Definitions,
-    reader: Reader,
+    /// Opened with the first block that is read.
+    reader: Option<Reader>,
 }
 
 /// The only field of a plan that can be missing or invalid, if the predicate
@@ -456,7 +460,8 @@ impl<'a> Columnar<'a> {
                 Some(needle) => Some(IgnoreCase::new(needle)),
             },
             definitions,
-            reader: blocks.open_columns().ok()?,
+            blocks,
+            reader: None,
         })
     }
 
@@ -493,6 +498,37 @@ impl<'a> Columnar<'a> {
         }
     }
 
+    /// Whether records can be counted that differ only in time, given whether
+    /// the reductions can.
+    fn dense(&self, counts: bool) -> bool {
+        counts && !self.origins.contains(&Origin::Time)
+    }
+
+    /// The columns of a block that have to be read.
+    fn chosen(&self, number: usize, dense: bool) -> impl Iterator<Item = ColumnId> + '_ {
+        let (counted, parts) = &self.footer.blocks[number];
+        // Attributes have columns of their own where they are frequent.
+        let equal = self.equal.iter().map(|equal| &equal.0);
+        let rest = self.contains.is_some()
+            || self.origins.iter().chain(equal).any(|origin| {
+                matches!(origin, Origin::Attribute(Some(name))
+                    if !parts.has((Part::Attribute, *name)))
+            });
+        let time = !dense || self.partial((counted.min_ts_ms, counted.max_ts_ms));
+        parts
+            .ids()
+            .filter(move |&id| (id.0 != Part::Rest || rest) && self.needs(id, time))
+    }
+
+    /// About how long a block takes, in bytes of columns that take as long, if
+    /// the reductions can count equal records or not.
+    pub(super) fn weight(&self, number: usize, counts: bool) -> u64 {
+        let parts = &self.footer.blocks[number].1;
+        let chosen: BTreeSet<ColumnId> = self.chosen(number, self.dense(counts)).collect();
+        let stored = parts.stored(|id| chosen.contains(&id));
+        (stored + chosen.len() * (COLUMN + parts.rows / 2)) as u64
+    }
+
     /// Give `push` the matching records of a block. `None` if its lines have to
     /// be decoded, before any record was given.
     pub(super) fn block(
@@ -511,24 +547,17 @@ impl<'a> Columnar<'a> {
         if parts.rows == 0 {
             return Ok(Some(()));
         }
-        // Attributes have columns of their own where they are frequent.
-        let equal = self.equal.iter().map(|equal| &equal.0);
-        let rest = self.contains.is_some()
-            || self.origins.iter().chain(equal).any(|origin| {
-                matches!(origin, Origin::Attribute(Some(name))
-                    if !parts.has((Part::Attribute, *name)))
-            });
         let bounds = (counted.min_ts_ms, counted.max_ts_ms);
-        let dense = push.counts() && !self.origins.contains(&Origin::Time);
-        let time = !dense || self.partial(bounds);
-        let wanted = |id: ColumnId| (id.0 != Part::Rest || rest) && self.needs(id, time);
-        if !pace.batch(parts.stored(wanted)) {
+        let dense = self.dense(push.counts());
+        let chosen: BTreeSet<ColumnId> = self.chosen(number, dense).collect();
+        if !pace.batch(parts.stored(|id| chosen.contains(&id))) {
             return Err(io::Error::other(vela_compute::EXHAUSTED));
         }
-        let chosen: BTreeSet<ColumnId> = parts.ids().filter(|&id| wanted(id)).collect();
-        let columns = self
-            .reader
-            .columns(footer, number, |id| chosen.contains(&id))?;
+        let reader = match &mut self.reader {
+            Some(reader) => reader,
+            none => none.insert(self.blocks.open_columns()?),
+        };
+        let columns = reader.columns(footer, number, |id| chosen.contains(&id))?;
         let block = Block {
             columns,
             rows: parts.rows,

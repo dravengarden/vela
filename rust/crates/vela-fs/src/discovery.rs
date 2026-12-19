@@ -84,11 +84,54 @@ pub fn visit_data_streams(
     root: &Path,
     signal: SignalFilter,
     pace: Option<&Pacer>,
-    mut visit: impl FnMut(&Path) -> Result<Vec<String>, FsError>,
+    visit: impl FnMut(&Path) -> Result<Vec<String>, FsError>,
 ) -> Result<Vec<String>, FsError> {
+    Ok(open_data_streams(root, signal, pace, visit)?.issues(|gaps| gaps))
+}
+
+/// Streams of which the gaps may be known later than they are visited.
+pub(crate) struct Opened<T> {
+    streams: Vec<(std::path::PathBuf, Result<T, String>)>,
+    /// The root is a stream itself, so that its gaps need no name.
+    alone: bool,
+    issues: Vec<String>,
+}
+impl<T> Opened<T> {
+    /// The only stream there is.
+    pub(crate) fn of(stream: T) -> Self {
+        Self {
+            streams: vec![(std::path::PathBuf::new(), Ok(stream))],
+            alone: true,
+            issues: vec![],
+        }
+    }
+    /// What is missing, given the gaps of each stream.
+    pub(crate) fn issues(self, mut gaps: impl FnMut(T) -> Vec<String>) -> Vec<String> {
+        let mut issues = self.issues;
+        for (path, stream) in self.streams {
+            match stream.map(&mut gaps) {
+                Ok(gaps) if self.alone => issues.extend(gaps),
+                Ok(gaps) => {
+                    let name = path.display();
+                    issues.extend(gaps.into_iter().map(|gap| format!("{name}: {gap}")));
+                }
+                Err(err) => issues.push(err),
+            }
+        }
+        issues
+    }
+}
+
+/// [`visit_data_streams`], with the gaps of a stream to be told later.
+pub(crate) fn open_data_streams<T>(
+    root: &Path,
+    signal: SignalFilter,
+    pace: Option<&Pacer>,
+    mut open: impl FnMut(&Path) -> Result<T, FsError>,
+) -> Result<Opened<T>, FsError> {
     check_log_root(root)?;
     if stream_marker(root, pace)? {
-        return visit(root);
+        return Ok(Opened::of(open(root)?));
     }
     let is_signal_root = |name: &str| -> io::Result<bool> {
         let sub = root.join(name);
@@ -164,21 +207,25 @@ pub fn visit_data_streams(
     }
     if !any_collection && paths.is_empty() && issues.is_empty() {
         // Preserve legacy layouts and diagnostics for orphaned files.
-        return visit(root);
+        return Ok(Opened::of(open(root)?));
     }
     paths.sort_unstable();
+    let mut streams = Vec::with_capacity(paths.len());
     for path in paths {
         if pace.is_some_and(|p| !p.batch(0)) {
             break;
         }
         if !fs_security::readable_replay_dir(&path) {
-            issues.push(format!("{}: unreadable stream or symlink", path.display()));
+            let issue = format!("{}: unreadable stream or symlink", path.display());
+            streams.push((path, Err(issue)));
             continue;
         }
-        match visit(&path) {
-            Ok(gaps) => issues.extend(gaps.into_iter().map(|g| format!("{}: {g}", path.display()))),
-            Err(e) => issues.push(format!("{}: {e}", path.display())),
-        }
+        let stream = open(&path).map_err(|e| format!("{}: {e}", path.display()));
+        streams.push((path, stream));
     }
-    Ok(issues)
+    Ok(Opened {
+        streams,
+        alone: false,
+        issues,
+    })
 }

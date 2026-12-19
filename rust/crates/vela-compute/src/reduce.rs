@@ -1,4 +1,4 @@
-use crate::{Op, PhysicalPlan, Policy, Registers, RowSlots, Scalar as S};
+use crate::{Op, PhysicalPlan, Policy, Registers, RowSlots, Scalar as S, Type};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -108,6 +108,10 @@ impl State {
             }
             (Op::CountIf, S::Bool(b)) => self.count(op, t, i64::from(b), count),
             (Op::Count, S::Int(one)) => self.count(op, t, one, count),
+            (Op::Sum, S::Int(n)) => match i128::from(n).checked_mul(count.into()) {
+                Some(all) => self.add_exact(all),
+                None => self.failed = true,
+            },
             (_, v) => self.fold(op, t, v),
         }
     }
@@ -368,18 +372,16 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Only order-independent reducers can merge partial state. Sums
-    /// preserve their exact overflow and rounding order via projected rows.
+    /// Only order-independent reducers can merge partial state. Sums of doubles
+    /// preserve their rounding order via projected rows. Those of integers are
+    /// exact.
     #[must_use]
     pub fn mergeable(&self) -> bool {
+        let reduce = self.plan.logical.plan.reduce.values();
         self.plan.track.is_none()
-            && self
-                .plan
-                .logical
-                .plan
-                .reduce
-                .values()
-                .all(|r| r.op != Op::Sum)
+            && reduce.zip(&self.plan.reductions).all(|(r, expr)| {
+                r.op != Op::Sum || expr.as_ref().is_some_and(|expr| expr.ty == Type::Int)
+            })
     }
     /// Whether [`Self::push_many`] can stand for rows that differ only in time.
     #[must_use]

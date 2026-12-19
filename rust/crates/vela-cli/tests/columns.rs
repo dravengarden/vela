@@ -185,6 +185,10 @@ fn plans() -> Vec<PhysicalPlan> {
             "group_by": ["d"], "max_groups": 1024, "reduce": count}),
         json!({"fields": {"x": string("attributes.never")}, "group_by": ["x"], "reduce": count}),
         json!({"fields": {"o": {"attr": "attributes.otel.span", "type": "string"}}, "reduce": count}),
+        json!({"fields": {"a": int("attributes.status"), "c": string("attributes.cache")}, "group_by": ["c"], "max_groups": 2,
+            "reduce": {"sum": {"op": "sum", "expr": "a * 4611686018427387"}, "least": {"op": "min", "expr": "a"}}}),
+        json!({"fields": {"m": {"attr": "attributes.mixed", "type": "double", "missing": "exclude", "invalid": "exclude"}},
+            "select": "m < 1e10", "reduce": {"sum": {"op": "sum", "expr": "m / 7.0"}}}),
     ]
     .into_iter()
     .chain(predicates())
@@ -447,6 +451,71 @@ fn outputs(dir: &std::path::Path, plans: &[PhysicalPlan], pace: &Pacer) -> Vec<V
         }
     }
     out
+}
+
+/// Several threads share the files of all streams. What they give, with what
+/// they could not read, is what one thread gives.
+#[test]
+fn streams_give_the_same_with_any_number_of_threads() {
+    let root = Temp::new("streams");
+    let mut random = Random(11);
+    let definitions = definitions();
+    let mut records = 0;
+    for stream in 0..7_u64 {
+        let signal = if stream < 4 { "logs" } else { "traces" };
+        let dir = root.0.join(signal).join(format!("s{stream}"));
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        let mut store = LogFsStore::open(&dir, None).unwrap();
+        for generation in 0..3 {
+            let count = [20, 150, 600][((stream + generation) % 3) as usize];
+            for i in 0..count {
+                let rec = record(&mut random, generation * 3000 + i, stream == 2);
+                let definition = random.one(&definitions);
+                store.write(&rec, definition.as_ref()).unwrap();
+            }
+            records += count;
+            store.flush().unwrap();
+            // The last file of most streams is still active.
+            if generation < 2 || stream == 3 {
+                store.rotate_now(T0).unwrap();
+            }
+        }
+    }
+    let mut plans = plans();
+    plans.truncate(plans.len() - predicates().len());
+    let scan = |threads, memory: &str, spec: &QuerySpec| {
+        let limits =
+            json!({"profile": "performance", "max_threads": threads, "max_memory_bytes": memory});
+        let limits: Limits = serde_json::from_value(limits).unwrap();
+        let pace = Pacer::new(limits.resolve().unwrap(), false);
+        let scan = |plan| vela_fs::compute::data_scan(&root.0, plan, &pace, spec).unwrap();
+        plans.iter().map(|plan| json!(scan(plan))).collect()
+    };
+    let compare = || {
+        for spec in &specs()[..3] {
+            let one: Vec<Value> = scan(1, "256 MiB", spec);
+            for (threads, memory) in [(2, "256 MiB"), (5, "256 MiB"), (5, "20 MiB")] {
+                assert_eq!(scan(threads, memory, spec), one, "{threads} {memory}");
+            }
+        }
+        scan(1, "256 MiB", &QuerySpec::default())
+    };
+    let all = compare();
+    assert_eq!(all[0]["results"][0]["values"]["n"]["value"], records);
+    assert_eq!(all[0]["coverage"], "complete", "{}", all[0]);
+
+    // Each damaged file counts once, whatever number of threads reads it.
+    for (stream, segment) in [("logs/s0", 1), ("logs/s1", 1), ("logs/s1", 2)] {
+        let path = root.0.join(stream).join(format!("seg-{segment:020}.col"));
+        let mut bytes = std::fs::read(&path).unwrap();
+        let columns = bytes.len() / 3;
+        bytes[8..columns].iter_mut().for_each(|byte| *byte ^= 0x55);
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let damaged = compare();
+    let issues = damaged[3]["reasons"].to_string();
+    assert!(issues.contains("s0: 1 unreadable"), "{issues}");
+    assert!(issues.contains("s1: 2 unreadable"), "{issues}");
 }
 
 #[test]

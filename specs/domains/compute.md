@@ -50,6 +50,9 @@ trees for unreferenced fields:
   grouping keys preserve exact missing/invalid semantics, and reducers are
   associative; otherwise feed ordered projected `RowSlots` preserving
   global group admission and overflow accounting.
+- Share `max_threads` among the files of all streams of a data directory, and
+  merge partial states in the order of streams, generations and blocks. The
+  answer and its gaps do not depend on the number of threads.
 - Drop a row in a column before its projection only if the predicate rejects it
   for a valid value of the only field that can be missing or invalid, so that
   no count of missing, invalid, unknown or excluded rows changes.
@@ -78,6 +81,7 @@ trees for unreferenced fields:
 - Verified-by: `test:rust/crates/vela-fs/src/prefilter.rs::skipped_lines_never_match`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::plans_on_columns_equal_plans_on_lines`
+- Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::streams_give_the_same_with_any_number_of_threads`
 
 ### req-c7m7v3: Machine-readable LLM introspection and diagnostics
 

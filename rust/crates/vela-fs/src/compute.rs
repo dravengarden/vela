@@ -3,9 +3,11 @@
 mod catalog;
 pub(crate) mod columns;
 mod project;
+mod streams;
 use super::{
     FsError, MetaTrust, TaggedFile,
     blocks::{Block, Blocks},
+    discovery::{Opened, open_data_streams},
     layout, pruned_watermark_checked,
     scan::{MAX_OFFLINE_LINE_BYTES, read_bounded_line},
 };
@@ -117,15 +119,6 @@ fn scan_blocks(
     }
     intact && pace.batch(0)
 }
-/// Can a plan use the counts by service and level instead of the records?
-fn uses_counts(p: &PhysicalPlan, engine: &Engine<'_>) -> bool {
-    engine.ignores_time()
-        && p.logical
-            .plan
-            .fields
-            .values()
-            .all(|b| b.attr == "service" || b.attr == "level")
-}
 /// The windows of `p` that all records of `block` are in. `None` if only some
 /// of them are in one, or in the wanted time.
 fn windows(p: &PhysicalPlan, block: &Block, from_ms: u64, to_ms: u64) -> Option<u64> {
@@ -137,35 +130,6 @@ fn windows(p: &PhysicalPlan, block: &Block, from_ms: u64, to_ms: u64) -> Option<
         windows |= u64::from(block.within(from, to)?) << i;
     }
     Some(windows)
-}
-/// Push all records of those blocks whose counts suffice.
-fn push_counts(
-    segments: &[(std::path::PathBuf, super::SegmentMeta)],
-    p: &PhysicalPlan,
-    spec: &QuerySpec,
-    engine: &mut Engine<'_>,
-) {
-    let (from_ms, to_ms) = bounds(spec);
-    let mut slots = p.row();
-    for blocks in segments.iter().filter_map(|(_, m)| m.blocks.as_ref()) {
-        let mut counts = std::collections::BTreeMap::new();
-        for block in &blocks.parts {
-            if let Some(windows) = windows(p, block, from_ms, to_ms).filter(|&w| w != 0) {
-                for (row, n) in blocks.count_rows(block) {
-                    counts
-                        .entry((windows, row.service.clone(), row.level))
-                        .or_insert((row, 0))
-                        .1 += n;
-                }
-            }
-        }
-        for (row, n) in counts.into_values() {
-            if spec.matches(&row) {
-                slots.project(p, &row, None);
-                engine.push_many(row.ts_ms, &mut slots, n);
-            }
-        }
-    }
 }
 fn bounds(spec: &QuerySpec) -> (u64, u64) {
     (spec.from_ms.unwrap_or(0), spec.to_ms.unwrap_or(u64::MAX))
@@ -201,10 +165,7 @@ pub fn filtered_scan(
     pace: &Pacer,
     spec: &QuerySpec,
 ) -> Result<Output, FsError> {
-    let mut engine = Engine::new(p);
-    let mut issues = project_into(dir, p, pace, spec, &mut engine)?;
-    pace.report(&mut issues);
-    Ok(engine.finish(issues))
+    streams::reduce(p, pace, spec, |open| open(dir).map(Opened::of))
 }
 
 /// Share one reduction state, including Track and group admission, across services
@@ -226,12 +187,9 @@ pub fn data_scan_signal(
     pace: &Pacer,
     spec: &QuerySpec,
 ) -> Result<Output, FsError> {
-    let mut engine = Engine::new(p);
-    let mut issues = super::visit_data_streams(dir, signal, Some(pace), |path| {
-        project_into(path, p, pace, spec, &mut engine)
-    })?;
-    pace.report(&mut issues);
-    Ok(engine.finish(issues))
+    streams::reduce(p, pace, spec, |open| {
+        open_data_streams(dir, signal, Some(pace), open)
+    })
 }
 
 pub fn data_schema(
@@ -742,31 +700,15 @@ impl<'a> ByLine<'a> {
 }
 
 /// One file, and which of its blocks can have matching records.
-struct Source<'a> {
-    path: &'a Path,
-    meta: Option<&'a super::SegmentMeta>,
-    keep: &'a [bool],
-}
-type Kept = std::collections::HashMap<std::path::PathBuf, Vec<bool>>;
-impl<'a> Source<'a> {
-    fn of((path, meta): &'a (std::path::PathBuf, super::SegmentMeta), kept: &'a Kept) -> Self {
-        Self {
-            path,
-            meta: Some(meta),
-            keep: kept.get(path).map_or(&[], Vec::as_slice),
-        }
-    }
-}
-
 /// Returns whether all that had to be read was intact.
 fn project_file(
-    from: &Source<'_>,
+    from: &streams::Source<'_>,
     p: &PhysicalPlan,
     pace: &Pacer,
     what: Scope<'_>,
     push: &mut impl columns::Push,
 ) -> bool {
-    let &Source { path, meta, keep } = from;
+    let streams::Source { path, meta, .. } = *from;
     let spec = what.spec;
     if let Some(m) = meta
         && !what.filters
@@ -794,8 +736,8 @@ fn project_file(
     let mut wanted: Vec<bool> = blocks
         .parts
         .iter()
-        .zip(keep)
-        .map(|(block, keep)| *keep && what.includes(p, block))
+        .enumerate()
+        .map(|(number, block)| from.wants(number) && what.includes(p, block))
         .collect();
     let mut intact = true;
     if let Some(mut columns) = columns::Columnar::new(blocks, p, spec) {
@@ -833,184 +775,7 @@ pub fn limited_scan_range(
         to_ms,
         ..QuerySpec::default()
     };
-    let mut engine = Engine::new(p);
-    let mut issues = project_into(dir, p, pace, &spec, &mut engine)?;
-    pace.report(&mut issues);
-    Ok(engine.finish(issues))
-}
-
-fn project_into<'a>(
-    dir: &Path,
-    p: &'a PhysicalPlan,
-    pace: &Pacer,
-    spec: &QuerySpec,
-    engine: &mut Engine<'a>,
-) -> Result<Vec<String>, FsError> {
-    dir.read_dir()?;
-    let mut listing = layout::list_for_query(dir, Some(pace))?;
-    let mut damaged = listing.unreadable;
-    // A condition on anything but service, level and time needs the records.
-    let counted = uses_counts(p, engine)
-        && spec.contains.is_none()
-        && spec.code.is_none()
-        && spec.field_equals.is_empty()
-        && spec.filter.is_none();
-    if counted {
-        push_counts(&listing.segments, p, spec, engine);
-    }
-    let what = Scope {
-        spec,
-        filters: has_filters(spec),
-        counted,
-    };
-    // Do not spend a thread on a segment without anything to read.
-    let mut kept = Kept::new();
-    listing.segments.retain(|(path, m)| {
-        if pace.expired() {
-            return false;
-        }
-        let Some(blocks) = &m.blocks else {
-            return !what.filters || m.matches_query(spec) || !verified(path, m, pace);
-        };
-        let keep = if what.filters {
-            let mut broken = false;
-            let keep = blocks.select(spec, Some(pace), &mut broken);
-            damaged += usize::from(broken);
-            keep
-        } else {
-            vec![true; blocks.parts.len()]
-        };
-        let mut parts = blocks.parts.iter().zip(&keep);
-        let any = parts.any(|(block, keep)| *keep && what.includes(p, block));
-        if any {
-            kept.insert(path.clone(), keep);
-        }
-        any
-    });
-    let source = |segment| Source::of(segment, &kept);
-    let local = engine.mergeable();
-    let workers = pace.limits.max_threads.min(
-        1 + pace
-            .limits
-            .max_memory_bytes
-            .saturating_sub(p.logical.state_bytes)
-            / if local {
-                p.logical.state_bytes.max(6 << 20)
-            } else {
-                6 << 20
-            },
-    );
-    // Ordered, bounded projected batches preserve even floating point fold
-    // order and Track admission. The caller is one of the scanning threads.
-    for chunk in listing.segments.chunks(workers) {
-        if pace.expired() {
-            break;
-        }
-        std::thread::scope(|scope| {
-            if local {
-                let tasks: Vec<_> = chunk[1..]
-                    .iter()
-                    .map(|segment| {
-                        let from = source(segment);
-                        scope.spawn(move || {
-                            let mut partial = Engine::new(p);
-                            let ok = project_file(&from, p, pace, what, &mut Reduce(&mut partial));
-                            (partial, ok)
-                        })
-                    })
-                    .collect();
-                let from = source(&chunk[0]);
-                if !project_file(&from, p, pace, what, &mut Reduce(engine)) && !pace.expired() {
-                    damaged += 1;
-                }
-                for task in tasks {
-                    let (part, ok) = task.join().unwrap();
-                    damaged += usize::from(!ok && !pace.expired());
-                    engine.append(part);
-                }
-                return;
-            }
-            let mut pending = vec![];
-            for segment in &chunk[1..] {
-                let from = source(segment);
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let task = scope.spawn(move || {
-                    let mut batch = Vec::new();
-                    let mut size = 0;
-                    let mut forward = Forward(|t, row: &mut RowSlots| {
-                        size += 24
-                            + row.0.len() * 40
-                            + row
-                                .0
-                                .iter()
-                                .map(|s| {
-                                    if let vela_compute::Scalar::String(v) = s {
-                                        v.len()
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .sum::<usize>();
-                        batch.push((t, row.clone()));
-                        if size >= 128 * 1024 {
-                            let _ = tx.send(std::mem::take(&mut batch));
-                            size = 0;
-                        }
-                    });
-                    let ok = project_file(&from, p, pace, what, &mut forward);
-                    if !batch.is_empty() {
-                        let _ = tx.send(batch);
-                    }
-                    ok
-                });
-                pending.push((rx, task));
-            }
-            let from = source(&chunk[0]);
-            if !project_file(&from, p, pace, what, &mut Reduce(engine)) && !pace.expired() {
-                damaged += 1;
-            }
-            for (rx, task) in pending {
-                for batch in rx {
-                    if pace.batch(0) {
-                        for (t, mut row) in batch {
-                            engine.push(t, &mut row);
-                        }
-                    }
-                }
-                if !task.join().unwrap_or(false) && !pace.expired() {
-                    damaged += 1;
-                }
-            }
-        });
-    }
-    for path in listing.actives {
-        if pace.expired() {
-            break;
-        }
-        // It may have been sealed after it was listed, and is not counted then.
-        let sealed = match path.symlink_metadata() {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                layout::sealed_since(&path, Some(pace))
-            }
-            _ => None,
-        };
-        let (path, meta) = sealed.map_or((path, None), |(path, meta)| (path, Some(meta)));
-        let all = meta.as_ref().and_then(|meta| meta.blocks.as_ref());
-        let from = Source {
-            path: &path,
-            meta: meta.as_ref(),
-            keep: &all.map_or_else(Vec::new, |blocks| vec![true; blocks.parts.len()]),
-        };
-        let what = Scope {
-            counted: false,
-            ..what
-        };
-        if !project_file(&from, p, pace, what, &mut Reduce(engine)) && !pace.expired() {
-            damaged += 1;
-        }
-    }
-    let lower = spec.from_ms.unwrap_or(0).max(from(p));
-    Ok(reasons(dir, damaged, lower))
+    filtered_scan(dir, p, pace, &spec)
 }
 
 /// Physical offsets are in uncompressed bytes, unchanged by segment sealing.

@@ -21,6 +21,17 @@ impl Average {
         let old = self.0.load(Relaxed);
         self.0.store(old - old / 4 + x / 4, Relaxed);
     }
+    /// Follow the median instead, as another process can stop a thread for
+    /// longer than all of its work takes.
+    fn step(&self, x: u64) {
+        let old = self.0.load(Relaxed);
+        let new = if x > old {
+            old + old / 8
+        } else {
+            old - old / 8
+        };
+        self.0.store(new.clamp(10_000, 10_000_000), Relaxed);
+    }
     fn get(&self) -> u64 {
         self.0.load(Relaxed)
     }
@@ -80,6 +91,9 @@ struct Shared<'s, U, T> {
     todo: Condvar,
     done: Condvar,
     speed: &'s Speed,
+    /// What the units of this pool have weighed and taken. Other work of the
+    /// same kind can be many times as fast.
+    here: (AtomicU64, AtomicU64),
 }
 
 impl<U, T> Shared<'_, U, T> {
@@ -90,8 +104,24 @@ impl<U, T> Shared<'_, U, T> {
     fn run(&self, unit: Unit<U>, work: impl FnOnce(U) -> T) -> (u64, T) {
         let start = Instant::now();
         let result = work(unit.work);
-        self.speed.add(unit.weight, nanos(start.elapsed()));
+        self.took(unit.weight, nanos(start.elapsed()));
         (unit.number, result)
+    }
+    fn took(&self, weight: u64, nanos: u64) {
+        self.speed.add(weight, nanos);
+        self.here.0.fetch_add(weight, Relaxed);
+        self.here.1.fetch_add(nanos, Relaxed);
+    }
+    /// How long units of this weight take, going by those of this pool.
+    fn measured(&self, weight: u64) -> Option<u64> {
+        let (all, nanos) = (self.here.0.load(Relaxed), self.here.1.load(Relaxed));
+        let time = u128::from(nanos) * u128::from(weight);
+        let time = time.checked_div(u128::from(all))?;
+        Some(u64::try_from(time).unwrap_or(u64::MAX))
+    }
+    fn time(&self, weight: u64) -> u64 {
+        self.measured(weight)
+            .unwrap_or_else(|| self.speed.time(weight))
     }
 
     /// What a thread does that was started at `spawned`.
@@ -115,11 +145,10 @@ impl<U, T> Shared<'_, U, T> {
                 }
                 drop(state);
                 let (number, result) = if std::mem::take(&mut first) {
-                    let expected = self.speed.time(unit.weight);
                     let result = work(unit.work);
-                    let cost = nanos(spawned.elapsed()).saturating_sub(expected);
-                    // One unit that takes long says little about threads.
-                    START.add(cost.clamp(10_000, 4 * START.get().max(10_000)));
+                    if let Some(expected) = self.measured(unit.weight) {
+                        START.step(nanos(spawned.elapsed()).saturating_sub(expected));
+                    }
                     (unit.number, result)
                 } else {
                     self.run(unit, &mut work)
@@ -166,6 +195,7 @@ pub fn with_pool<U: Send, T: Send, S, R>(
         todo: Condvar::new(),
         done: Condvar::new(),
         speed,
+        here: (AtomicU64::new(0), AtomicU64::new(0)),
     };
     std::thread::scope(|scope| {
         let mut own = None;
@@ -256,10 +286,7 @@ impl<U, T> Pool<'_, U, T> {
 
     /// Start threads for what is left to do if they save more than they cost.
     fn grow(&mut self, mut state: MutexGuard<'_, State<U, T>>) {
-        let mut left = self
-            .shared
-            .speed
-            .time(state.weight.saturating_add(self.expected));
+        let mut left = self.shared.time(state.weight.saturating_add(self.expected));
         // Nobody knows how many units are still to come. Expect as much work as
         // there was so far.
         if self.more {

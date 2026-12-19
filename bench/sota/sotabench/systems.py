@@ -8,6 +8,7 @@ merges); peak RSS is the largest resident set seen for the scope's processes.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -103,8 +104,11 @@ class Server:
             try:
                 with open(os.path.join(self.cgroup, "cgroup.procs")) as f:
                     return [int(x) for x in f.read().split()]
-            except FileNotFoundError:
-                return []
+            except OSError as e:
+                # A scope that ends meanwhile fails the read with ENODEV.
+                if e.errno in (errno.ENOENT, errno.ENODEV):
+                    return []
+                raise
         return [self.proc.pid]
 
     def _rss(self, key="VmRSS") -> int:

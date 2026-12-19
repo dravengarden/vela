@@ -12,6 +12,7 @@ export default defineSpecChange({
     "specs/domains/query.md",
     "specs/domains/compute.md",
     "specs/domains/traces.md",
+    "specs/domains/sources.md",
   ],
   created: "2026-12-19T23:12:20.676Z",
 });

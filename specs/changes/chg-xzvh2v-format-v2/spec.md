@@ -100,7 +100,8 @@ can no longer be read by Vela**, also those that are columnar already.
   away or delete it, and start the new version, which begins with an empty one.
   A server that is upgraded without this step does not start.
 - A binary from before this change still reads the directory that was moved
-  away. It does not read a new one.
+  away. **It must never be started with a new one**: it ignores the format, so it
+  could write old segments there. The new version would then refuse the stream.
 - The change itself deploys nothing. Each deployment needs its own approval, and
   so does deleting the data of one.
 
@@ -424,14 +425,21 @@ or active raw), never multiple; when raw and
 Indexless `.col` payloads without a proven committed raw copy or durable
 pruning are preserved as unreadable with their generation reserved.
 
-The owner of a new stream writes `policy.json` before any generation. A stream
-is of another format if its `policy.json` has no `format` or another one, or if
-it has no readable `policy.json` and a file `seg-<n>.jsonl.zst` or
-`seg-<n>.blocks`. Check this before recovery. An owner refuses such a stream
-with an error that names it, and changes nothing in it. `vela serve` checks all
-streams and the raw metrics of its data directory before it opens any, and
-does not start if one is refused. A reader takes no record from it, and reports
-incomplete coverage with the reason `unsupported format`.
+A stream that has any generation, index or `.blocks` file, or an `active.jsonl`,
+needs a valid `policy.json` with `format: 2`. Without one, it is of another
+format, also if `policy.json` is missing or damaged. A directory without such
+files is a new stream, also after an interrupted creation: its owner replaces
+`policy.json` atomically and syncs it and its directory before the first
+generation. Configured policies always keep the member `format`.
+
+Check the format with reads alone, before node identity, access, locks, policy
+or recovery change anything. Every owner, also `vela maintain`, refuses a stream
+of another format with an error that names it, and changes nothing in it. `vela
+serve` checks all streams and the raw metrics of its data directory before it
+opens any, and does not start if one is refused. A reader takes no record from
+such a stream. If other streams of the source answer, coverage is incomplete
+with the reason `unsupported format`, and if none does, the source is
+unavailable with it.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
 - Verified-by: manual:Open streams and raw metrics of every older form, each alone and beside new ones, also with a pending seal. No byte changes, the server does not start and names them all, and answers are incomplete with the reason.
@@ -497,6 +505,22 @@ metadata, and orthogonal `coverage` and `trace_completeness` fields.
 - Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_first_error_after_observation_preserves_scan_and_ratio_jump`
 - Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_red_loss_and_silence_are_local_to_enrichment`
 - Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::mixed_sources_fallback_counts_once_and_correlates_only_the_winner`
+
+
+### MODIFIED req-p2m6x8 @ sha256:2b09fce4498d: Fallback
+
+Try sources in chain order until one returns records; an empty successful
+answer does not stop fallback. A complete fallback can remain complete
+after an earlier unavailable/error source, but preserve the failed attempt
+and reason. Earlier successful empty answers that were partial or
+truncated degrade the selected answer to at least partial. If every
+successful answer is empty, use the weakest coverage among those answers;
+if none answers, report unavailable.
+An answer of a later source stays incomplete, with the reason, if an earlier one
+has a store of an unsupported format. This also holds for `vela errors`.
+
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_prefers_records_over_an_empty_complete_source`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`
 
 ## Verification
 

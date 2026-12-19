@@ -113,6 +113,8 @@ pub(crate) struct StreamCore {
     def_key_bytes: usize,
     /// Weak pointer cache by `Arc` address; drops automatically when caller releases `Arc`.
     ptr_ids: HashMap<usize, (Weak<Definition>, u32)>,
+    /// How many of them were in use when that was last checked.
+    ptr_ids_checked: usize,
     /// Ids of the service-only definitions of the legacy-row write API.
     service_ids: HashMap<String, u32>,
     next_def_id: u64,
@@ -350,6 +352,7 @@ impl StreamCore {
             def_ids: HashMap::new(),
             def_key_bytes: 0,
             ptr_ids: HashMap::new(),
+            ptr_ids_checked: 0,
             service_ids: HashMap::new(),
             next_def_id: 1,
             file_defs: HashSet::new(),
@@ -882,7 +885,8 @@ impl StreamCore {
                     if line.len() > 2 {
                         buf.push(b',');
                     }
-                    buf.extend_from_slice(format!("\"res\":{id}}}").as_bytes());
+                    // Writing to a vector does not fail.
+                    let _ = write!(buf, "\"res\":{id}}}");
                 }
                 _ => buf.extend_from_slice(line),
             }
@@ -959,8 +963,10 @@ impl StreamCore {
     fn bound_def_maps(&mut self) {
         const MAX_DEFS: usize = 4096;
         const MAX_DEF_BYTES: usize = 8 * 1024 * 1024;
-        if self.ptr_ids.len() >= 1024 {
+        // Definitions that are in use stay, so look again only after as many more.
+        if self.ptr_ids.len() >= self.ptr_ids_checked.max(512) * 2 {
             self.ptr_ids.retain(|_, (weak, _)| weak.strong_count() > 0);
+            self.ptr_ids_checked = self.ptr_ids.len();
         }
         if self.def_ids.len() + self.service_ids.len() >= MAX_DEFS
             || self.ptr_ids.len() >= MAX_DEFS

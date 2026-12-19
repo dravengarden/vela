@@ -170,8 +170,33 @@ fn scrubbed(s: &str) -> Cow<'_, str> {
     match scan::suspect(s) {
         scan::Suspect::Nothing => Cow::Borrowed(s),
         scan::Suspect::Ipv4 => scan::scrub_ipv4(s),
-        scan::Suspect::Anything => Cow::Owned(scrub_every_rule(s)),
+        scan::Suspect::Anything => scrub_suspect(s),
     }
+}
+/// [`scrub_every_rule`], but not again for short text that had nothing to
+/// scrub. Places in code and the like repeat from record to record.
+fn scrub_suspect(s: &str) -> Cow<'_, str> {
+    use std::{cell::RefCell, collections::HashSet, hash::BuildHasherDefault};
+    const MAX_TEXTS: usize = 512;
+    const MAX_TEXT_BYTES: usize = 128;
+    thread_local! {
+        static CLEAN: RefCell<HashSet<Box<str>, BuildHasherDefault<KeyHasher>>> =
+            RefCell::default();
+    }
+    let short = s.len() <= MAX_TEXT_BYTES;
+    if short && CLEAN.with_borrow(|clean| clean.contains(s)) {
+        return Cow::Borrowed(s);
+    }
+    let scrubbed = scrub_every_rule(s);
+    if short && scrubbed == s {
+        CLEAN.with_borrow_mut(|clean| {
+            if clean.len() >= MAX_TEXTS {
+                clean.clear();
+            }
+            clean.insert(s.into());
+        });
+    }
+    Cow::Owned(scrubbed)
 }
 /// Apply every rule in order. [`scan::suspect`] decides which text needs it, so
 /// a new rule here also needs its necessary condition there.

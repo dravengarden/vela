@@ -1421,7 +1421,7 @@ fn borrowed_log_lines_equal_the_projected_records() {
             let line = match entry {
                 LogEntry::Line(line) => line,
                 LogEntry::Record(same) => {
-                    assert_eq!(same, record);
+                    assert_eq!(*same, record);
                     records += 1;
                     continue;
                 }
@@ -1441,4 +1441,54 @@ fn borrowed_log_lines_equal_the_projected_records() {
         }
     }
     assert!(lines > 12_000 && records > 2_000, "{lines} {records}");
+}
+
+#[test]
+fn a_known_definition_changes_nothing() {
+    let request = |service: &str| {
+        let mut resource = Definition::service(service);
+        resource.resource_schema_url = "https://example.com/resource".into();
+        let items: Vec<_> = ["a", "b"]
+            .into_iter()
+            .flat_map(|scope| {
+                let mut definition = resource.clone();
+                let mut fields = serde_json::Map::new();
+                fields.insert("name".into(), scope.into());
+                definition.scope = Some(fields);
+                let definition = Arc::new(definition);
+                [1, 2].map(|n| {
+                    let record = LogRecord {
+                        time_unix_nano: Some(n),
+                        body: Some("a body".into()),
+                        ..LogRecord::default()
+                    };
+                    (Arc::clone(&definition), record)
+                })
+            })
+            .collect();
+        encode_logs_protobuf(&items)
+    };
+    let decode = |wire: &[u8], budget| decode_logs_protobuf_with_budget(wire, 9, budget).unwrap();
+    let mut counts = std::collections::BTreeSet::new();
+    for budget in 0..2500 {
+        // A name that no request had before is not known.
+        let new = format!("new-{budget:05}");
+        let old = format!("old-{budget:05}");
+        let known = request(&old);
+        assert_eq!(decode(&known, 1 << 20).records.len(), 4);
+        let cold = decode(&request(&new), budget);
+        let warm = decode(&known, budget);
+        assert_eq!(cold.rejected, warm.rejected, "{budget}");
+        assert_eq!(cold.records.len(), warm.records.len(), "{budget}");
+        for ((cold, a), (warm, b)) in cold.records.iter().zip(&warm.records) {
+            assert_eq!(a, b);
+            let mut cold = Definition::clone(cold);
+            assert_eq!(cold.service_name(), Some(&*new));
+            cold.resource = warm.resource.clone();
+            assert_eq!(&cold, &**warm);
+            assert_eq!(warm.service_name(), Some(&*old));
+        }
+        counts.insert(warm.records.len());
+    }
+    assert_eq!(counts.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
 }

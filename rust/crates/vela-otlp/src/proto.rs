@@ -2,6 +2,8 @@
 //! `prost::encoding` so Vela supports standard `application/x-protobuf`
 //! OTLP/HTTP without pulling `protoc`, `tonic`, or duplicate `syn` versions.
 
+mod groups;
+
 use crate::attributes;
 use crate::estimate_metric_point_bytes;
 use crate::signals::{
@@ -669,294 +671,44 @@ impl FromWire for LogEntry {
             *budget = own;
             return Ok(Self::Line(line));
         }
-        decode_log_record_pb(buf, received, budget).map(Self::Record)
+        decode_log_record_pb(buf, received, budget).map(Self::from)
     }
 }
 
 fn decode_logs<R: FromWire>(
-    mut buf: &[u8],
+    buf: &[u8],
     received_unix_nano: u64,
     max_decoded_bytes: usize,
 ) -> Result<Decoded<R>, DecodeError> {
-    if buf.len() > MAX_LINE_BYTES {
-        return Err(DecodeError::TooLarge);
-    }
-    let budget_limit = max_decoded_bytes.min(MAX_DECODED_BYTES);
-    let ctx = DecodeContext::default();
     let mut out = Decoded {
         records: Vec::new(),
         rejected: 0,
         unknown_fields: 0,
     };
-    let mut def_bytes = 0_usize;
-    let mut decoded_bytes = 0_usize;
-    while !buf.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut buf)?;
-        if tag == 1 {
-            require_ld(
-                wire,
-                "expected length-delimited ExportLogsServiceRequest.resource_logs",
-            )?;
-            let sub = decode_len_delimited(&mut buf)?;
-            decode_resource_logs_pb(
-                sub,
-                received_unix_nano,
-                budget_limit,
-                &mut def_bytes,
-                &mut decoded_bytes,
-                &mut out,
-            )?;
-        } else {
-            encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
-        }
-    }
+    groups::decode(buf, received_unix_nano, max_decoded_bytes, &mut out)?;
     Ok(out)
 }
 
-fn decode_resource_logs_pb<R: FromWire>(
-    buf: &[u8],
-    received_unix_nano: u64,
-    budget_limit: usize,
-    def_bytes: &mut usize,
-    decoded_bytes: &mut usize,
-    out: &mut Decoded<R>,
-) -> Result<(), ProtoErr> {
-    let ctx = DecodeContext::default();
-    let mut resource = None;
-    let mut schema_url = String::new();
-    let mut has_scopes = false;
-    let mut meta_budget = DecodeBudget::new(
-        MAX_DEFINITION_BYTES
-            .saturating_sub(*def_bytes)
-            .min(budget_limit.saturating_sub(*decoded_bytes)),
-    );
-
-    // Pass 1: extract resource metadata; on definition-budget overflow, validate remaining wire
-    // bytes and child records rather than aborting valid siblings with HTTP 413 (R16#36).
-    let mut meta_over_budget = false;
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        match tag {
-            1 => {
-                require_ld(wire, "ResourceLogs.resource")?;
-                let sub = decode_len_delimited(&mut scan)?;
-                if meta_over_budget {
-                    validate_pb_resource_wire(sub)?;
-                } else {
-                    match merge_resource_pb(sub, &mut resource, &mut meta_budget) {
-                        Ok(()) => {}
-                        Err(ProtoErr::BudgetExceeded) => {
-                            meta_over_budget = true;
-                            validate_pb_resource_wire(sub)?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            2 => {
-                require_ld(wire, "ResourceLogs.scope_logs")?;
-                let _ = decode_len_delimited(&mut scan)?;
-                has_scopes = true;
-            }
-            3 => {
-                if meta_over_budget {
-                    validate_pb_string_wire(wire, &mut scan)?;
-                } else {
-                    let before = scan;
-                    match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
-                        Ok(url) => schema_url = url,
-                        Err(ProtoErr::BudgetExceeded) => {
-                            meta_over_budget = true;
-                            scan = before;
-                            validate_pb_string_wire(wire, &mut scan)?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
-        }
+impl<R: FromWire> groups::Sink for Decoded<R> {
+    type Item = R;
+    fn len(&self) -> usize {
+        self.records.len()
     }
-    if !has_scopes {
-        return Ok(());
+    fn reject(&mut self, members: u64) {
+        self.rejected += members;
     }
-    if meta_over_budget {
-        let mut vscan = buf;
-        while !vscan.is_empty() {
-            let (tag, wire) = encoding::decode_key(&mut vscan)?;
-            if tag == 2 {
-                require_ld(wire, "ResourceLogs.scope_logs")?;
-                out.rejected += validate_pb_scope_logs_wire(decode_len_delimited(&mut vscan)?)?;
-            } else {
-                encoding::skip_field(wire, tag, &mut vscan, ctx.clone())?;
-            }
-        }
-        return Ok(());
+    fn push(&mut self, definition: Arc<Definition>, record: R) {
+        self.records.push((definition, record));
     }
-    let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + schema_url.len();
-
-    // Pass 2: stream each ScopeLogs slice directly without collecting Vec<&[u8]>.
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        if tag == 2 {
-            require_ld(wire, "length-delimited field")?;
-            let sl = decode_len_delimited(&mut scan)?;
-            decode_scope_logs_pb(
-                sl,
-                resource.as_ref(),
-                res_cost,
-                &schema_url,
-                received_unix_nano,
-                budget_limit,
-                def_bytes,
-                decoded_bytes,
-                out,
-            )?;
-        } else {
-            encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
-        }
+    fn decode(raw: &[u8], received: u64, b: &mut DecodeBudget) -> Result<Option<R>, ProtoErr> {
+        R::decode(raw, received, b).map(Some)
     }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_scope_logs_pb<R: FromWire>(
-    buf: &[u8],
-    resource: Option<&Map<String, Value>>,
-    res_cost: usize,
-    resource_schema_url: &str,
-    received_unix_nano: u64,
-    budget_limit: usize,
-    def_bytes: &mut usize,
-    decoded_bytes: &mut usize,
-    out: &mut Decoded<R>,
-) -> Result<(), ProtoErr> {
-    let ctx = DecodeContext::default();
-    let mut scope = None;
-    let mut scope_schema_url = String::new();
-    let mut record_count = 0_u64;
-    let mut meta_budget = DecodeBudget::new(
-        MAX_DEFINITION_BYTES
-            .saturating_sub(*def_bytes)
-            .min(budget_limit.saturating_sub(*decoded_bytes)),
-    );
-
-    // Pass 1: extract scope metadata and count records; fall back to wire validation on budget overflow (R16#36).
-    let mut meta_over_budget = false;
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        match tag {
-            1 => {
-                require_ld(wire, "ScopeLogs.scope")?;
-                let sub = decode_len_delimited(&mut scan)?;
-                if meta_over_budget {
-                    validate_pb_scope_wire(sub)?;
-                } else {
-                    match merge_scope_pb(sub, &mut scope, &mut meta_budget) {
-                        Ok(()) => {}
-                        Err(ProtoErr::BudgetExceeded) => {
-                            meta_over_budget = true;
-                            validate_pb_scope_wire(sub)?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            2 => {
-                require_ld(wire, "ScopeLogs.log_records")?;
-                let _ = decode_len_delimited(&mut scan)?;
-                record_count += 1;
-            }
-            3 => {
-                if meta_over_budget {
-                    validate_pb_string_wire(wire, &mut scan)?;
-                } else {
-                    let before = scan;
-                    match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
-                        Ok(url) => scope_schema_url = url,
-                        Err(ProtoErr::BudgetExceeded) => {
-                            meta_over_budget = true;
-                            scan = before;
-                            validate_pb_string_wire(wire, &mut scan)?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
-        }
+    fn validate(raw: &[u8]) -> Result<(), ProtoErr> {
+        validate_pb_log_record_wire(raw)
     }
-    if record_count == 0 {
-        return Ok(());
+    fn validate_scope(raw: &[u8]) -> Result<u64, ProtoErr> {
+        validate_pb_scope_logs_wire(raw)
     }
-    let scope_cost = scope.as_ref().map_or(0, estimate_map_bytes) + scope_schema_url.len();
-    let def_cost = res_cost.saturating_add(scope_cost);
-    if meta_over_budget
-        || def_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
-        || decoded_bytes.saturating_add(def_cost) > budget_limit
-    {
-        // Even when definition budget is exhausted, validate nested wire bytes of every skipped
-        // record so malformed protobuf still returns HTTP 400 (R15#36).
-        let mut vscan = buf;
-        while !vscan.is_empty() {
-            let (tag, wire) = encoding::decode_key(&mut vscan)?;
-            if tag == 2 {
-                require_ld(wire, "ScopeLogs.log_records")?;
-                validate_pb_log_record_wire(decode_len_delimited(&mut vscan)?)?;
-            } else {
-                encoding::skip_field(wire, tag, &mut vscan, ctx.clone())?;
-            }
-        }
-        out.rejected += record_count;
-        return Ok(());
-    }
-    *def_bytes = def_bytes.saturating_add(def_cost);
-    *decoded_bytes = decoded_bytes.saturating_add(def_cost);
-    let def = Arc::new(Definition {
-        resource: resource.cloned(),
-        resource_schema_url: resource_schema_url.to_owned(),
-        scope,
-        scope_schema_url,
-    });
-
-    // Pass 2: stream each LogRecord directly with an upfront DecodeBudget.
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        if tag == 2 {
-            require_ld(wire, "length-delimited field")?;
-            let rec_bytes = decode_len_delimited(&mut scan)?;
-            if out.records.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                validate_pb_log_record_wire(rec_bytes)?;
-                out.rejected += 1;
-                continue;
-            }
-            let avail = budget_limit.saturating_sub(*decoded_bytes);
-            let mut item_budget = DecodeBudget::new(avail);
-            match R::decode(rec_bytes, received_unix_nano, &mut item_budget) {
-                Ok(rec) => {
-                    let cost = item_budget.spent(avail).max(128);
-                    if decoded_bytes.saturating_add(cost) > budget_limit {
-                        out.rejected += 1;
-                        continue;
-                    }
-                    *decoded_bytes = decoded_bytes.saturating_add(cost);
-                    out.records.push((Arc::clone(&def), rec));
-                }
-                Err(ProtoErr::BudgetExceeded) => {
-                    validate_pb_log_record_wire(rec_bytes)?;
-                    out.rejected += 1;
-                }
-                Err(err @ ProtoErr::Wire(_)) => return Err(err),
-            }
-        } else {
-            encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
-        }
-    }
-    Ok(())
 }
 
 /// A string field, charged as [`decode_string_bounded`] does.
@@ -1184,282 +936,39 @@ pub fn decode_traces_protobuf(
 
 /// Decode an OTLP/Protobuf `ExportTraceServiceRequest` within a caller-supplied budget.
 pub fn decode_traces_protobuf_with_budget(
-    mut buf: &[u8],
+    buf: &[u8],
     received_unix_nano: u64,
     max_decoded_bytes: usize,
 ) -> Result<DecodedSpans, DecodeError> {
-    if buf.len() > MAX_LINE_BYTES {
-        return Err(DecodeError::TooLarge);
-    }
-    let budget_limit = max_decoded_bytes.min(MAX_DECODED_BYTES);
-    let ctx = DecodeContext::default();
     let mut out = DecodedSpans::default();
-    let mut def_bytes = 0_usize;
-    let mut decoded_bytes = 0_usize;
-    while !buf.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut buf)?;
-        if tag == 1 {
-            require_ld(
-                wire,
-                "expected length-delimited ExportTraceServiceRequest.resource_spans",
-            )?;
-            let sub = decode_len_delimited(&mut buf)?;
-            decode_resource_spans_pb(
-                sub,
-                received_unix_nano,
-                budget_limit,
-                &mut def_bytes,
-                &mut decoded_bytes,
-                &mut out,
-            )?;
-        } else {
-            encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
-        }
-    }
+    groups::decode(buf, received_unix_nano, max_decoded_bytes, &mut out)?;
     Ok(out)
 }
 
-fn decode_resource_spans_pb(
-    buf: &[u8],
-    received_unix_nano: u64,
-    budget_limit: usize,
-    def_bytes: &mut usize,
-    decoded_bytes: &mut usize,
-    out: &mut DecodedSpans,
-) -> Result<(), ProtoErr> {
-    let ctx = DecodeContext::default();
-    let mut resource = None;
-    let mut schema_url = String::new();
-    let mut has_scopes = false;
-    let mut meta_budget = DecodeBudget::new(
-        MAX_DEFINITION_BYTES
-            .saturating_sub(*def_bytes)
-            .min(budget_limit.saturating_sub(*decoded_bytes)),
-    );
-
-    let mut meta_over_budget = false;
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        match tag {
-            1 => {
-                require_ld(wire, "ResourceSpans.resource")?;
-                let sub = decode_len_delimited(&mut scan)?;
-                if meta_over_budget {
-                    validate_pb_resource_wire(sub)?;
-                } else {
-                    match merge_resource_pb(sub, &mut resource, &mut meta_budget) {
-                        Ok(()) => {}
-                        Err(ProtoErr::BudgetExceeded) => {
-                            meta_over_budget = true;
-                            validate_pb_resource_wire(sub)?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            2 => {
-                require_ld(wire, "ResourceSpans.scope_spans")?;
-                let _ = decode_len_delimited(&mut scan)?;
-                has_scopes = true;
-            }
-            3 => {
-                if meta_over_budget {
-                    validate_pb_string_wire(wire, &mut scan)?;
-                } else {
-                    let before = scan;
-                    match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
-                        Ok(url) => schema_url = url,
-                        Err(ProtoErr::BudgetExceeded) => {
-                            meta_over_budget = true;
-                            scan = before;
-                            validate_pb_string_wire(wire, &mut scan)?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
-        }
+impl groups::Sink for DecodedSpans {
+    type Item = OtlpSpan;
+    fn len(&self) -> usize {
+        self.spans.len()
     }
-    if !has_scopes {
-        return Ok(());
+    fn reject(&mut self, members: u64) {
+        self.rejected += members;
     }
-    if meta_over_budget {
-        let mut vscan = buf;
-        while !vscan.is_empty() {
-            let (tag, wire) = encoding::decode_key(&mut vscan)?;
-            if tag == 2 {
-                require_ld(wire, "ResourceSpans.scope_spans")?;
-                out.rejected += validate_pb_scope_spans_wire(decode_len_delimited(&mut vscan)?)?;
-            } else {
-                encoding::skip_field(wire, tag, &mut vscan, ctx.clone())?;
-            }
-        }
-        return Ok(());
+    fn push(&mut self, definition: Arc<Definition>, span: OtlpSpan) {
+        self.spans.push((definition, span));
     }
-    let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + schema_url.len();
-
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        if tag == 2 {
-            require_ld(wire, "length-delimited field")?;
-            let ss = decode_len_delimited(&mut scan)?;
-            decode_scope_spans_pb(
-                ss,
-                resource.as_ref(),
-                res_cost,
-                &schema_url,
-                received_unix_nano,
-                budget_limit,
-                def_bytes,
-                decoded_bytes,
-                out,
-            )?;
-        } else {
-            encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
-        }
+    fn decode(
+        raw: &[u8],
+        received: u64,
+        budget: &mut DecodeBudget,
+    ) -> Result<Option<OtlpSpan>, ProtoErr> {
+        decode_span_pb(raw, received, budget)
     }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_scope_spans_pb(
-    buf: &[u8],
-    resource: Option<&Map<String, Value>>,
-    res_cost: usize,
-    resource_schema_url: &str,
-    received_unix_nano: u64,
-    budget_limit: usize,
-    def_bytes: &mut usize,
-    decoded_bytes: &mut usize,
-    out: &mut DecodedSpans,
-) -> Result<(), ProtoErr> {
-    let ctx = DecodeContext::default();
-    let mut scope = None;
-    let mut scope_schema_url = String::new();
-    let mut span_count = 0_u64;
-    let mut meta_budget = DecodeBudget::new(
-        MAX_DEFINITION_BYTES
-            .saturating_sub(*def_bytes)
-            .min(budget_limit.saturating_sub(*decoded_bytes)),
-    );
-
-    let mut meta_over_budget = false;
-    let mut cursor = buf;
-    while !cursor.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut cursor)?;
-        match tag {
-            1 => {
-                require_ld(wire, "ScopeSpans.scope")?;
-                let sub = decode_len_delimited(&mut cursor)?;
-                if meta_over_budget {
-                    validate_pb_scope_wire(sub)?;
-                } else {
-                    match merge_scope_pb(sub, &mut scope, &mut meta_budget) {
-                        Ok(()) => {}
-                        Err(ProtoErr::BudgetExceeded) => {
-                            meta_over_budget = true;
-                            validate_pb_scope_wire(sub)?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            2 => {
-                require_ld(wire, "ScopeSpans.spans")?;
-                let _ = decode_len_delimited(&mut cursor)?;
-                span_count += 1;
-            }
-            3 => {
-                if meta_over_budget {
-                    validate_pb_string_wire(wire, &mut cursor)?;
-                } else {
-                    let before = cursor;
-                    match decode_string_bounded(wire, &mut cursor, &mut meta_budget) {
-                        Ok(url) => scope_schema_url = url,
-                        Err(ProtoErr::BudgetExceeded) => {
-                            meta_over_budget = true;
-                            cursor = before;
-                            validate_pb_string_wire(wire, &mut cursor)?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            _ => encoding::skip_field(wire, tag, &mut cursor, ctx.clone())?,
-        }
+    fn validate(raw: &[u8]) -> Result<(), ProtoErr> {
+        validate_pb_span_wire(raw)
     }
-    if span_count == 0 {
-        return Ok(());
+    fn validate_scope(raw: &[u8]) -> Result<u64, ProtoErr> {
+        validate_pb_scope_spans_wire(raw)
     }
-    let scope_cost = scope.as_ref().map_or(0, estimate_map_bytes) + scope_schema_url.len();
-    let def_cost = res_cost.saturating_add(scope_cost);
-    if meta_over_budget
-        || def_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
-        || decoded_bytes.saturating_add(def_cost) > budget_limit
-    {
-        // Validate every skipped span's wire structure on definition budget exhaustion (R15#36).
-        let mut vscan = buf;
-        while !vscan.is_empty() {
-            let (tag, wire) = encoding::decode_key(&mut vscan)?;
-            if tag == 2 {
-                require_ld(wire, "ScopeSpans.spans")?;
-                validate_pb_span_wire(decode_len_delimited(&mut vscan)?)?;
-            } else {
-                encoding::skip_field(wire, tag, &mut vscan, ctx.clone())?;
-            }
-        }
-        out.rejected += span_count;
-        return Ok(());
-    }
-    *def_bytes = def_bytes.saturating_add(def_cost);
-    *decoded_bytes = decoded_bytes.saturating_add(def_cost);
-    let def = Arc::new(Definition {
-        resource: resource.cloned(),
-        resource_schema_url: resource_schema_url.to_owned(),
-        scope,
-        scope_schema_url,
-    });
-
-    let mut cursor = buf;
-    while !cursor.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut cursor)?;
-        if tag == 2 {
-            require_ld(wire, "length-delimited field")?;
-            let raw = decode_len_delimited(&mut cursor)?;
-            if out.spans.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                validate_pb_span_wire(raw)?;
-                out.rejected += 1;
-                continue;
-            }
-            let avail = budget_limit.saturating_sub(*decoded_bytes);
-            let mut item_budget = DecodeBudget::new(avail);
-            match decode_span_pb(raw, received_unix_nano, &mut item_budget) {
-                Ok(Some(span)) => {
-                    let cost = item_budget.spent(avail).max(128);
-                    if decoded_bytes.saturating_add(cost) > budget_limit {
-                        out.rejected += 1;
-                        continue;
-                    }
-                    *decoded_bytes = decoded_bytes.saturating_add(cost);
-                    out.spans.push((Arc::clone(&def), span));
-                }
-                Ok(None) => {
-                    out.rejected += 1;
-                }
-                Err(ProtoErr::BudgetExceeded) => {
-                    validate_pb_span_wire(raw)?;
-                    out.rejected += 1;
-                }
-                Err(err @ ProtoErr::Wire(_)) => return Err(err),
-            }
-        } else {
-            encoding::skip_field(wire, tag, &mut cursor, ctx.clone())?;
-        }
-    }
-    Ok(())
 }
 
 fn decode_span_pb(

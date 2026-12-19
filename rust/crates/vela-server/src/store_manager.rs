@@ -8,6 +8,7 @@ use crate::config::{
     EffectiveTraceSettings, ServiceSelector, StreamSignal, TraceMode, VelaConfig, parse_byte_size,
     parse_duration_ms,
 };
+use crate::definitions::{self, Definitions};
 use crate::limits::{Limits, LimitsStats};
 use crate::series_cache::{Points, SeriesCache};
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ use vela_fs::{
     try_lock_stream_dir, valid_interval, validate_otlp_job_record,
 };
 use vela_fs::{fs_security, raw};
-use vela_otlp::{OtlpMetricPoint, OtlpSpan, SpanProjection, service_name_from_def};
+use vela_otlp::{OtlpMetricPoint, OtlpSpan, SpanProjection};
 
 #[cfg(test)]
 use vela_core::{DataPoint, Number, PointValue};
@@ -795,35 +796,6 @@ fn sha256(input: &[u8]) -> [u8; 32] {
     Sha256::digest(input).into()
 }
 
-// Preserve sharing within a request without changing producer-owned definitions.
-type ServiceCache = HashMap<
-    usize,
-    (
-        Arc<str>,
-        Arc<str>,
-        Option<Box<vela_core::diagnostics::Redaction>>,
-    ),
->;
-fn scrub_definitions<T>(batch: &mut [(Arc<Definition>, T)]) -> ServiceCache {
-    let mut services = ServiceCache::new();
-    let mut cache = HashMap::new();
-    for (d, _) in batch {
-        let clean = cache.entry(Arc::as_ptr(d)).or_insert_with(|| {
-            let mut clean = (**d).clone();
-            let edits = vela_core::diagnostics::scrub_definition(&mut clean);
-            let clean = Arc::new(clean);
-            let slug = sanitize_service_slug(&service_name_from_def(d));
-            services.insert(
-                Arc::as_ptr(&clean) as usize,
-                (service_name_from_def(&clean).into(), slug.into(), edits),
-            );
-            clean
-        });
-        *d = Arc::clone(clean);
-    }
-    services
-}
-
 /// A raw metric request waiting for a group commit (req-g7c4m2).
 struct Request {
     id: u64,
@@ -905,6 +877,7 @@ pub struct StreamManager {
     pub(crate) fail_sync: AtomicBool,
     series: Mutex<SeriesCache>,
     metric_queue: MetricQueue,
+    definitions: Definitions,
     raw_watermark: raw::Watermark,
     compute: Option<crate::live::Worker>,
     retention: Option<(vela_compute::Retention, vela_compute::Program)>,
@@ -960,7 +933,7 @@ pub struct StreamManager {
 
 /// Each with its record, if something needs that once the line is stored.
 type GroupedLogs =
-    BTreeMap<Arc<str>, Vec<(Arc<str>, Arc<Definition>, StoredLine, Option<LogRecord>)>>;
+    BTreeMap<Arc<str>, Vec<(Arc<Definition>, StoredLine, Option<(Arc<str>, LogRecord)>)>>;
 
 type GroupedSpans = BTreeMap<Arc<str>, Vec<(Arc<Definition>, StoredLine, Option<LogRecord>)>>;
 
@@ -1241,6 +1214,7 @@ impl StreamManager {
             fail_sync: AtomicBool::new(false),
             series: Mutex::default(),
             metric_queue: MetricQueue::default(),
+            definitions: Definitions::default(),
             retention,
             compute: None,
             data_dir,
@@ -1962,7 +1936,6 @@ impl StreamManager {
         let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
         let mut dest_policies: HashMap<Arc<str>, Policy> = HashMap::new();
         let mut provisional_slugs: Vec<String> = Vec::new();
-        let mut def_len_cache: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut stream_def_uses: HashMap<(Arc<str>, usize), (u64, u64)> = HashMap::new();
         let mut stream_bytes: HashMap<Arc<str>, (u64, u64, u64)> = HashMap::new();
         let mut stream_def_counts: HashMap<Arc<str>, usize> = HashMap::new();
@@ -1973,11 +1946,11 @@ impl StreamManager {
         let mut batch = batch;
         let keep_records = self.keeps_log_records();
         let mut pull_gap = false;
-        let def_cache = scrub_definitions(&mut batch);
+        let def_cache = self.definitions.scrub(&mut batch);
         for (def, entry) in batch {
             let def_ptr = Arc::as_ptr(&def) as usize;
-            let (service, slug, edits) = &def_cache[&def_ptr];
-            let (service, slug) = (service.clone(), slug.clone());
+            let known = &def_cache[&def_ptr];
+            let (service, slug, edits) = (&known.service, &known.slug, &known.edits);
             // A line has no place for what its definition or its stream adds.
             let entry = match entry.into() {
                 LogEntry::Line(line)
@@ -1989,20 +1962,17 @@ impl StreamManager {
                         outcome.set_error("log record could not be read again");
                         continue;
                     };
-                    LogEntry::Record(record)
+                    LogEntry::Record(Box::new(record))
                 }
                 entry => entry,
             };
             let entry = match entry {
                 LogEntry::Record(record) => {
-                    LogEntry::Record(self.project_log(&def, &service, record))
+                    LogEntry::Record(Box::new(self.project_log(&def, service, *record)))
                 }
                 line @ LogEntry::Line(_) => line,
             };
-            let (bare_def_bytes, def_bytes) = *def_len_cache.entry(def_ptr).or_insert_with(|| {
-                let bare = serde_json::to_vec(def.as_ref()).map_or(u64::MAX, |v| v.len() as u64);
-                (bare, exact_def_disk_bytes(&def))
-            });
+            let (bare_def_bytes, def_bytes) = (known.json_bytes, known.line_bytes);
             if bare_def_bytes > max_def_bytes {
                 self.logs_dropped.fetch_add(1, Ordering::Relaxed);
                 outcome.rejected += 1;
@@ -2019,12 +1989,12 @@ impl StreamManager {
                         &self.log_streams,
                         &mut dest_cache,
                         &mut provisional_slugs,
-                        &slug,
+                        slug,
                         |_| line.take().map(Into::into).ok_or(RecordPrepError::Rejected),
                     )
                 }
                 LogEntry::Record(entry) => {
-                    let record = record.insert(entry);
+                    let record = record.insert(*entry);
                     if let Some(e) = edits {
                         e.attach(record);
                     }
@@ -2032,7 +2002,7 @@ impl StreamManager {
                         &self.log_streams,
                         &mut dest_cache,
                         &mut provisional_slugs,
-                        &slug,
+                        slug,
                         store_record(record, max_record_bytes),
                     )
                 }
@@ -2045,7 +2015,7 @@ impl StreamManager {
                             if dest_key.as_ref() == "_other" {
                                 self.logs_policy.clone()
                             } else {
-                                self.effective_logs_policy(&service).clone()
+                                self.effective_logs_policy(service).clone()
                             }
                         });
                     let rec_bytes = line.max_disk_bytes();
@@ -2065,12 +2035,12 @@ impl StreamManager {
                     exact_growth = exact_growth.saturating_add(rec_bytes);
                     entry.0 = entry.0.saturating_add(rec_bytes);
                     entry.2 = entry.2.saturating_add(1);
-                    grouped.entry(dest_key).or_default().push((
-                        service,
-                        def,
-                        line,
-                        record.filter(|_| keep_records),
-                    ));
+                    let record = record.filter(|_| keep_records);
+                    let record = record.map(|record| (Arc::clone(service), record));
+                    grouped
+                        .entry(dest_key)
+                        .or_default()
+                        .push((def, line, record));
                     eligible_count += 1;
                 }
                 Err(RecordPrepError::Rejected) => {
@@ -2203,8 +2173,9 @@ impl StreamManager {
             let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
             let (records, lines): (Vec<_>, Vec<_>) = group
                 .into_iter()
-                .map(|(service, def, line, record)| {
-                    let record = record.map(|record| (service, Arc::clone(&def), record));
+                .map(|(def, line, record)| {
+                    let record =
+                        record.map(|(service, record)| (service, Arc::clone(&def), record));
                     (record, (def, line))
                 })
                 .unzip();
@@ -2219,6 +2190,7 @@ impl StreamManager {
                     policy,
                     pull_gap && dest_key.as_ref() == "journald",
                     lines,
+                    &def_cache,
                     pinned_writers.remove(&dest_key),
                 )
             {
@@ -2324,7 +2296,7 @@ impl StreamManager {
         }
 
         let mut spans = spans;
-        let def_cache = scrub_definitions(&mut spans);
+        let def_cache = self.definitions.scrub(&mut spans);
         let batch_size = spans.len();
         let mut keep = Vec::with_capacity(batch_size);
         let mut tiers = Vec::with_capacity(batch_size);
@@ -2333,7 +2305,7 @@ impl StreamManager {
         let mut updates = self.red.as_ref().map(|_| Vec::with_capacity(batch_size));
         for (def, s) in &spans {
             let def_ptr = Arc::as_ptr(def) as usize;
-            let service = &def_cache[&def_ptr].0;
+            let service = &def_cache[&def_ptr].service;
             let settings = self.effective_trace_settings(service);
             modes.push(settings.mode);
             if settings.mode == TraceMode::Off {
@@ -2423,7 +2395,7 @@ impl StreamManager {
     fn store_trace_batch(
         &self,
         spans: Vec<(Arc<Definition>, OtlpSpan)>,
-        def_cache: &ServiceCache,
+        def_cache: &definitions::Batch,
         keep: Vec<bool>,
         tiers: Vec<SpanProjection>,
         modes: Vec<TraceMode>,
@@ -2435,7 +2407,6 @@ impl StreamManager {
         let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
         let mut dest_policies: HashMap<Arc<str>, Policy> = HashMap::new();
         let mut provisional_slugs: Vec<String> = Vec::new();
-        let mut def_len_cache: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut stream_def_uses: HashMap<(Arc<str>, usize), (u64, u64)> = HashMap::new();
         let mut stream_bytes: HashMap<Arc<str>, (u64, u64, u64)> = HashMap::new();
         let mut stream_def_counts: HashMap<Arc<str>, usize> = HashMap::new();
@@ -2467,10 +2438,8 @@ impl StreamManager {
                 continue;
             }
             let def_ptr = Arc::as_ptr(&def) as usize;
-            let (bare_def_bytes, def_bytes) = *def_len_cache.entry(def_ptr).or_insert_with(|| {
-                let bare = serde_json::to_vec(def.as_ref()).map_or(u64::MAX, |v| v.len() as u64);
-                (bare, exact_def_disk_bytes(&def))
-            });
+            let known = &def_cache[&def_ptr];
+            let (bare_def_bytes, def_bytes) = (known.json_bytes, known.line_bytes);
             if bare_def_bytes > max_def_bytes {
                 self.traces_dropped_overflow.fetch_add(1, Ordering::Relaxed);
                 outcome.rejected += 1;
@@ -2489,8 +2458,7 @@ impl StreamManager {
             } else {
                 span.into_projection(tier, Some((&def, sha256)), self.diagnostic_limit)
             };
-            let (service, slug, edits) = &def_cache[&def_ptr];
-            let (service, slug) = (service.clone(), slug.clone());
+            let (service, slug, edits) = (&known.service, &known.slug, &known.edits);
             if let Some(e) = edits {
                 e.attach(&mut record);
             }
@@ -2498,7 +2466,7 @@ impl StreamManager {
                 &self.trace_streams,
                 &mut dest_cache,
                 &mut provisional_slugs,
-                &slug,
+                slug,
                 store_record(&mut record, max_record_bytes),
             ) {
                 Ok((dest_key, line)) => {
@@ -2508,7 +2476,7 @@ impl StreamManager {
                             if dest_key.as_ref() == "_other" {
                                 self.traces_policy.clone()
                             } else {
-                                self.effective_traces_policy(&service).clone()
+                                self.effective_traces_policy(service).clone()
                             }
                         });
                     let rec_bytes = line.max_disk_bytes();
@@ -2675,6 +2643,7 @@ impl StreamManager {
                 policy,
                 false,
                 lines,
+                def_cache,
                 pinned_writers.remove(&dest_key),
             ) {
                 commit.commit_delta_releasing(
@@ -4953,6 +4922,7 @@ impl StreamManager {
         policy: &Policy,
         pull_gap: bool,
         items: Vec<(Arc<Definition>, StoredLine)>,
+        definitions: &definitions::Batch,
         pinned_writer: Option<(Arc<AsyncLogWriter>, bool)>,
     ) -> Result<PoolBatchWriteResult, ()> {
         let mut open_added = 0_u64;
@@ -5044,7 +5014,9 @@ impl StreamManager {
         {
             (vec![WriteOutcome::WriteError; items.len()], 0, None)
         } else {
-            writer.write_lines_sync(items)
+            writer.write_lines_sync(items, |definition| {
+                definitions[&(Arc::as_ptr(definition) as usize)].json_bytes
+            })
         };
         #[cfg(test)]
         let (outcomes, log_pos) = if self.fail_sync.load(Ordering::Relaxed) {
@@ -5164,11 +5136,6 @@ fn saturating_sub_atomic(atom: &AtomicU64, delta: u64) {
             Err(actual) => cur = actual,
         }
     }
-}
-
-/// Exact serialized NDJSON disk byte length for a `Definition` line (#8).
-fn exact_def_disk_bytes(def: &Definition) -> u64 {
-    def.to_line(u32::MAX).len() as u64 + 1
 }
 
 /// (name, kind, canonical attributes JSON, canonical `stream_meta` JSON, histogram `zero_threshold` bits)

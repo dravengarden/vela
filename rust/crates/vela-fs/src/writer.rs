@@ -826,30 +826,34 @@ impl AsyncLogWriter {
         items: &[(Arc<Definition>, vela_core::LogRecord)],
     ) -> (Vec<WriteOutcome>, u64, Option<LogPosition>) {
         let max_bytes = self.handle.max_record_bytes;
-        self.write_lines(items.iter().map(|(def, record)| {
+        let items = items.iter().map(|(def, record)| {
             let line = || StoredLine::new(record, max_bytes);
             (Arc::clone(def), line)
-        }))
+        });
+        self.write_lines(items, |def| estimate_def_bytes(def))
     }
 
     /// [`Self::write_batch_sync_with_position`] for records that are serialized
-    /// already.
+    /// already. `definition_bytes` is the length of the JSON of a definition.
     #[must_use]
     pub fn write_lines_sync(
         &self,
         items: Vec<(Arc<Definition>, StoredLine)>,
+        definition_bytes: impl Fn(&Arc<Definition>) -> u64,
     ) -> (Vec<WriteOutcome>, u64, Option<LogPosition>) {
         let max_bytes = self.handle.max_record_bytes;
-        self.write_lines(items.into_iter().map(|(def, line)| {
+        let items = items.into_iter().map(|(def, line)| {
             let fits = line.line.len() <= max_bytes;
             let line = move || fits.then_some(line).ok_or(WriteOutcome::TooLarge);
             (def, line)
-        }))
+        });
+        self.write_lines(items, definition_bytes)
     }
 
     fn write_lines<L: FnOnce() -> Result<StoredLine, WriteOutcome>>(
         &self,
         items: impl ExactSizeIterator<Item = (Arc<Definition>, L)>,
+        definition_bytes: impl Fn(&Arc<Definition>) -> u64,
     ) -> (Vec<WriteOutcome>, u64, Option<LogPosition>) {
         let count = items.len();
         let stats = &self.handle.stats;
@@ -874,7 +878,7 @@ impl AsyncLogWriter {
         for (idx, (def, line)) in items.enumerate() {
             let ptr = Arc::as_ptr(&def) as usize;
             let charge_res = def_charges.entry(ptr).or_insert_with(|| {
-                let dbytes = estimate_def_bytes(&def);
+                let dbytes = definition_bytes(&def);
                 if dbytes > self.handle.max_record_bytes as u64 {
                     stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
                     return Err(WriteOutcome::TooLarge);

@@ -65,12 +65,12 @@ impl LogLine {
 pub enum LogEntry {
     /// One that needed no copy.
     Line(LogLine),
-    Record(LogRecord),
+    Record(Box<LogRecord>),
 }
 
 impl From<LogRecord> for LogEntry {
     fn from(record: LogRecord) -> Self {
-        Self::Record(record)
+        Self::Record(Box::new(record))
     }
 }
 

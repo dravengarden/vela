@@ -50,53 +50,65 @@ records for each kind), on commit `90d5fd6`:
    have to hash what it looks for again for each segment. Nobody can hide
    records by choosing values whose keys are equal: that only adds false
    positives, which cost time and never an answer.
-4. **Keep the old readers in a separate tool** that converts old stores.
+4. **Read new stores that still have old files beside the new ones.**
+   *Rejected.* Files that cannot be decoded would need rules of their own in
+   recovery, numbering, sequence accounting, merges, snapshots, pins, retention
+   and disk limits. Each is a chance to lose or to hide a record.
+5. **Keep the old readers in a separate tool** that converts old stores.
    *Rejected*, as nobody needs the data.
 
 ## Decision & Invariants
 
-1. `VLC1` gets version 2, and the index of a segment version 9. Only these are
-   read. `CLB3` and `WAL2` keep their bytes; `CLB2`, format 1 and the JSON WAL
-   are no longer read.
-2. Filter keys use the hash that req-bk7x2m defines. It only has integer
+1. `VLC1` gets version 2, the index of a segment version 9, `policy.json` the
+   member `format: 2`, and the manifest of raw metrics version 2. `CLB3` and
+   `WAL2` keep their bytes. Nothing else is read.
+2. **A store has one format.** It is checked before anything in it is read or
+   changed. An owner does not open a store of another format, and leaves every
+   byte of it as it is. `vela serve` checks all stores of its data directory
+   first, and does not start if one is of another format. Its message names
+   each directory to move away. A query takes nothing from such a store and
+   says so: coverage is incomplete with the reason `unsupported format`.
+3. Filter keys use the hash that req-bk7x2m defines. It only has integer
    operations on little-endian words, so every platform gives the same keys,
    which golden vectors prove. SHA-256 and CRC32C still protect all content.
-3. A hash never decides that two values are equal where that could hide one.
-   The writer leaves out the words of a value that it has seen in the block
-   only after comparing the bytes. Filters can hold hashes alone, as a
-   collision there makes a block a candidate and never excludes it. Tables in
-   memory hash the keys again with a random state, so that chosen values cannot
-   make them slow.
-4. Bodies are in two columns, of records with a `severity_number` of 17 or more
-   and of all others. The first column has a bit for each row, which alone
-   says where the body of a row is. A query decides which rows it needs by the
-   level that it computes, as before, and reads those columns that the bits of
-   these rows ask for. So the split can never change an answer, whatever the
-   number and the text of a severity say.
-5. The order of records, their positions and their lines stay as they are.
+4. A hash never decides that two values are equal where that could hide one.
+   Filters can hold hashes alone, as a collision there makes a block a candidate
+   and never excludes it. The words of a value are left out only if its bytes
+   are those of an earlier value whose words were added.
+5. Keys in memory are hashed again with a random state, and a value that has
+   the key of another one is not remembered. So chosen values cannot make the
+   writer slow.
+6. Bodies are in two columns, of records with a `severity_number` of 17 or more
+   and of all others. A small column of its own says for each row which of them
+   has its body, or that it has none. A query decides which rows it needs by the
+   level that it computes, as before, and then reads the columns that these rows
+   are in. So the split can never change an answer, whatever the number and the
+   text of a severity say.
+7. Dictionary codes of both columns are made distinct, and codes of equal texts
+   are united, before anything is grouped or compared by them.
+8. The order of records, their positions and their lines stay as they are.
 
 **Not in scope:** rows in the form that was used before records (req-v8d2j4),
 which are input of file sources and not a storage format.
 
 ## Migration / Compatibility
 
-There is none. **Sealed logs and traces from before this change can no longer be
-queried**, also those that are columnar already, and neither can `CLB2` and
-older metric blocks. `CLB3` metric blocks stay readable.
+There is none. **Logs, traces and raw metrics that were stored before this change
+can no longer be read by Vela**, also those that are columnar already.
 
-- Nothing deletes old data at once. Old segments and blocks are listed, count
-  as unreadable with the reason `unsupported format`, and make answers for
-  their time incomplete. Retention removes them like any other, by the times
-  in their index or manifest, or by the time of the file if there is no index.
-- Merges never take a block of an unsupported format.
-- An active `.jsonl` file keeps its form and is sealed into the new one.
-- A binary from before this change reports new segments as unreadable. To go
-  back, stop the server and move the new segments away.
-- The change itself deploys nothing. Each deployment needs its own approval.
+- Nothing deletes them. To upgrade, stop the server, move its data directory
+  away or delete it, and start the new version, which begins with an empty one.
+  A server that is upgraded without this step does not start.
+- A binary from before this change still reads the directory that was moved
+  away. It does not read a new one.
+- The change itself deploys nothing. Each deployment needs its own approval, and
+  so does deleting the data of one.
 
-Order of work, each step with all gates green: (1) remove the old readers, the
-feature `legacy-writer` and their tests; (2) the new keys; (3) the two columns
-of bodies; (4) documentation and the benchmark.
+Order of work, each step with all gates green: (1) the check of the format, and
+the removal of the old readers, the feature `legacy-writer` and their tests,
+where tests of a property that still holds are moved to the new form first;
+(2) the new keys; (3) the two columns of bodies; (4) documentation and the
+benchmark.
 
 ## Delta
 
@@ -124,18 +136,14 @@ Validate stream directories per directory, refresh `.len`/`pruned.json`
 independently, and retry discovery up to 3 times on races before reporting
 a gap.
 
-Decode no segment of any other version or form. List it, report it as
-unreadable with the reason `unsupported format`, and leave it to retention,
-which takes the greatest timestamp of its index, or else the modification
-time of the file. Indexes may
-eliminate impossible matches only when trusted; invalid or incomplete
+A segment or an index of another version is unreadable, and its generation
+stays reserved. Indexes may eliminate impossible matches only when trusted; invalid or incomplete
 filters must never silently exclude matches. Integrity mismatches in any
 read chunk or frame are reported as unreadable.
 
-- Verified-by: manual:Mix segments with files of older forms, exceed filter budgets, corrupt header, metadata, trailer, footer and column chunks independently, and copy a same-length payload of another seal.
+- Verified-by: manual:Exceed filter budgets, corrupt header, metadata, trailer, footer and column chunks independently, and copy a same-length payload of another seal.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_same_length_payload_of_another_seal_is_not_trusted`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::frames_without_a_content_checksum_are_unreadable`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::trust_reads_no_chunk_and_verification_reads_all`
@@ -191,19 +199,21 @@ little-endian. The key of an id, code, word or trigram is `hash(domain, bytes)`,
 and that of a pair is `hash(hash(4, path), value)`, where the domains are 0 for trace
 ids, 1 for span ids, 2 for trigrams, 3 for words and 5 for codes. Tables of keys in
 memory hash them again with a random state. Leave out the
-tokens of a value that was seen before only if its bytes are equal.
+tokens of a value only if its bytes are equal to those of an earlier one whose
+tokens were added: a number or a nested value can have the same bytes, but no search
+finds it. Do not remember a value that has the key of another one.
 
-Store bodies in two columns: those of records with `severity_number >= 17`,
-with one bit for each row that has its body there, and all others. Leave out
-a column without any body. A reader finds the body of a row by these bits
-only, and reads a column only if a row that it needs is in it.
+Store bodies in two columns: those of records with `severity_number >= 17`, and
+all others. A column of its own has for each row whether it has no body, or in
+which of the two it is; an explicit null is a body. Leave out a column without
+any row. A reader finds a body only by this column, whatever the level of the
+record is, and reads a column of bodies only if a row that it needs is in it.
+Give the dictionary codes of both one common meaning before grouping by them.
 
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::every_block_decodes_alone_with_its_own_definitions`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::a_search_text_can_start_and_end_within_words`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::no_damage_to_the_index_changes_an_answer_or_panics`
-- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::an_index_of_another_payload_is_not_used`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::without_room_a_segment_is_sealed_without_an_index`
-- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::the_seal_trailer_is_skipped_by_decoders`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_never_exclude_a_matching_block`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::nested_and_typed_values_are_reachable_by_equality`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::keys_over_budget_are_marked_and_never_pruned`
@@ -215,7 +225,7 @@ only, and reads a column only if a row that it needs is in it.
 
 ### MODIFIED req-p2b004 @ sha256:39820a4f7d2d: Compact raw metric block wire format
 
-Within `raw-metrics-v1/`, keep manifest `version: 1` and existing names. Immutable blocks have the frame `format` `3` (`CLB3`), and active WAL segments use `WAL2` framing. A frame of any other format, or without one, stays in the manifest until retention prunes it by its times: never decode or merge it, and report its interval as a gap with the reason `unsupported format`. Require offset zero and `level` in `0..=2`. Reject inconsistent magic. Keep the frame limits; `len` is exact file length and `decoded` sums raw group and footer sizes. Check all arithmetic before seeking, allocating or converting to host sizes.
+Within `raw-metrics-v1/`, the manifest has `version: 2`. Refuse a manifest of another version before reading or changing anything else. Immutable blocks have the frame `format` `3` (`CLB3`), and active WAL segments use `WAL2` framing. Reject a manifest with a frame of any other format. Require offset zero and `level` in `0..=2`. Reject inconsistent magic. Keep the frame limits; `len` is exact file length and `decoded` sums raw group and footer sizes. Check all arithmetic before seeking, allocating or converting to host sizes.
 
 Use little-endian fixed integers, shortest unsigned LEB128 `V`, ZigZag `i64` as `S`, `V`-prefixed variable bytes/lists, UTF-8 strings, one-byte tags/booleans, 32-byte SHA-256 digests, and raw IEEE binary64 bits. Reject overflow, noncanonical encodings, unknown tags, trailing data and inconsistent lengths.
 
@@ -228,7 +238,6 @@ Use little-endian fixed integers, shortest unsigned LEB128 `V`, ZigZag `i64` as 
    - `Tag 3` **Bit-level Gorilla/Chimp XOR** packing leading/trailing zero runs for arbitrary non-decimal IEEE-754 doubles (preserving exact NaN payloads and `-0.0`);
    - `Tag 4` Histograms (preserving explicit/exponential schemas, bounds, zero thresholds, and exact bucket counts, with delta-encoded monotonic counts where smaller).
 
-- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_mixed_store_and_pinned_reclamation`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_histogram_payloads_preserve_nan_and_signed_zero`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::exact_columns_flags_predictors_and_decimal`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::corrupt_group_trailer_header_and_reauthenticated_footer`
@@ -243,8 +252,7 @@ SHA-256, every column chunk / frame content checksum, decoded lengths, and
 exact record count. It needs no owner lock, runs while the owner is live,
 reports each damaged generation, exits non-zero on damage without mutating
 disk state, and is mutually exclusive with `--force-compact`. `vela serve`
-does not reread sealed segments. A segment of an unsupported format is not
-verified, and is reported as such without counting as damaged.
+does not reread sealed segments.
 
 `vela maintain --force-compact` requires `--config` (or persisted validated
 policy) for authoritative global/metric disk caps, resident limits, block
@@ -268,7 +276,7 @@ Identify series by canonical resource, scope, metric name, unit, point labels, k
 
 Append self-framed CRC32C binary `WAL2` records (preallocated via `fallocate` where supported) with strictly increasing store-wide write sequences, writing each new `SeriesDef` strictly before any sample frame referencing it. Persist the high-water mark through restart and pruning. Honor configurable `[signals.metrics].sync_interval` (default `"1s"` grouped `fdatasync`, `"0s"` strict per-batch sync; overridable per stream, awaiting the strictest durability class in a mixed request). Under grouped sync, WAL frames become visible on write and update the manifest only on block seal, compaction, pruning, or clean shutdown; unclean recovery scans active `WAL2` frames forward by CRC32C, ignores uncommitted torn tails, and records a durable `power_loss_gap` for any lost acknowledged range. Use `CLB3` (req-p2b004) for immutable blocks. Never infer commitment from file size.
 
-Only the owner schedules maintenance. Seal bounded in-memory head buffers or committed WAL at threshold or partition rollover into L0 by event partition without reading historical blocks. Keep manifest `width_ns` fixed at 1–2 hours for admission, late accounting and L1 over half-open Unix epoch windows. Schedule L1 when eight L0 inputs accumulate or a partition ends with pending L0 data, merging all seals and existing L1 into one L1 (promoting a lone closed seal too; never taking a frame of an unsupported format, and splitting crossing inputs atomically). Once a UTC day ends plus configured lateness, combine its L1 data into one 24-hour L2, splitting non-dividing L1 windows at midnight and forcing straddling partitions before closing the day; include existing L2 when late/backfilled rows reopen a day. Drain eligible work oldest first in bounded slices between WAL commits. Prune whole blocks by actual max event time below cutoff or oldest first under byte pressure (allowing < 1 extra day at the age boundary for daily blocks). Record exact unique losses and bounds once even across overlap.
+Only the owner schedules maintenance. Seal bounded in-memory head buffers or committed WAL at threshold or partition rollover into L0 by event partition without reading historical blocks. Keep manifest `width_ns` fixed at 1–2 hours for admission, late accounting and L1 over half-open Unix epoch windows. Schedule L1 when eight L0 inputs accumulate or a partition ends with pending L0 data, merging all seals and existing L1 into one L1 (promoting a lone closed seal too; and splitting crossing inputs atomically). Once a UTC day ends plus configured lateness, combine its L1 data into one 24-hour L2, splitting non-dividing L1 windows at midnight and forcing straddling partitions before closing the day; include existing L2 when late/backfilled rows reopen a day. Drain eligible work oldest first in bounded slices between WAL commits. Prune whole blocks by actual max event time below cutoff or oldest first under byte pressure (allowing < 1 extra day at the age boundary for daily blocks). Record exact unique losses and bounds once even across overlap.
 
 Stream sorted cursors with a bounded fan-in heap, remap IDs by canonical identity, spill sorted runs of as few rows as possible when needed, and stream footer construction within combined resident memory and global/metric byte caps (preserving WAL headroom; never exceeding 4 MiB per manifest). On insufficient space or memory discard unpublished work and defer with a reason. Preserve epoch, high water, loss and pruning ledgers, ties and stale markers; collapse only identical sequence copies and abort on conflict or corruption. Fsync staged outputs, rename to fresh immutable names, sync the parent, then write, fsync, rename and directory-sync the versioned manifest; fsync temporary `CURRENT`, atomically replace `CURRENT` and sync its parent before `reclaim()` removes superseded files. Recheck pinned generation before publication, stop mutation on uncertain publication until recovery validates `CURRENT`, and clean orphans only after validation.
 
@@ -300,7 +308,6 @@ For each `CLB3` file check regular file size against manifest, bound trailer ran
 
 Merge authenticated run streams and WAL intervals across the entire snapshot including excluded times. Count skipped groups via authenticated counts reconciled to block runs. Count each sequence once and require union size equal to `retained = high - pruned - damaged` with all IDs in `1..=high`. For actual intersections decode all potentially contributing groups, compare canonical records bitwise per repeated sequence before filtering, and suppress conflicts with explicit gaps. Bound overlap state in passes and charge index, I/O, decoding, deduplication, evaluation and output against plan limits in both profiles; report exhaustion as incomplete. Preserve coverage, reasons, sources tried, privacy defaults and exits 0 complete, 3 partial or unverified, 1 unavailable and 2 usage.
 
-- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::indexed_mixed_store_matches_scan_and_skips_payload_ranges`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::daily_time_admission_reads_only_intersecting_groups`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::interleaved_index_passes_preserve_group_exclusions`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::repeated_block_fingerprints_cross_batch_boundary`
@@ -342,7 +349,6 @@ coverage, and compute-limit charges.
 - Verified-by: manual:Compare optimized and forced scans across VLC1 and raw generations for mixed alphanumeric infixes, CLP variable matches, nested/logical paths, noncanonical/attribute IDs, JSON escapes, Unicode, and BinaryFuse8 false positives.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::service_filter_matches_the_same_records_before_and_after_compression`
 - Verified-by: `test:rust/crates/vela-core/src/lib.rs::rfc3339_and_service_matching_work`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_suffix_retains_conservative_truncation_and_equal_time_order`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::attribute_equality_matches_full_scan_with_and_without_value_filters`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::absent_attribute_values_prune_every_block`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::plans_on_columns_equal_plans_on_lines`
@@ -393,9 +399,104 @@ trees for unreferenced fields:
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::projection_escapes_and_file_local_definitions`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
 - Verified-by: `test:rust/crates/vela-fs/src/prefilter.rs::skipped_lines_never_match`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::plans_on_columns_equal_plans_on_lines`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::streams_give_the_same_with_any_number_of_threads`
+
+
+### MODIFIED req-y4m7c2 @ sha256:04924a71dfc3: Generation lifecycle
+
+Each stream has `policy.json`, whose member `format` is 2, and numbered `active-<n>.jsonl` raw
+generations (zero-padded generation numbers), with committed-length
+sidecars (`.len`). Rotation on size, age or idleness (no record for
+`seal_idle_seconds`, default 60, `0` disables, in a generation of at least
+64 KiB; only between batches) seals a generation, reserving full peak bytes
+and publishing immutable columnar `seg-<n>.col` (`VLC1`) and its version 9
+`.idx.json` commit marker (preserving `EvidenceAccess`/ACLs via no-follow
+writers, syncing payload, index, and parent directory in order) before
+retiring raw input; retain raw on failure. `vela serve`'s `StreamManager`
+periodically invokes idle sealing on open log and trace streams so idle
+generations seal without waiting for offline `vela maintain`. Generation
+identity comes from filenames rather than trusting the index's file field.
+Readers select one verified representation per generation (`seg-<n>.col`
+or active raw), never multiple; when raw and
+`.col` coexist after a crash, retire or supersede raw only after full chunk
+`CRC32C` and `raw_prefix_sha256` replacement validation (`req-6p2t8d`).
+Indexless `.col` payloads without a proven committed raw copy or durable
+pruning are preserved as unreadable with their generation reserved.
+
+The owner of a new stream writes `policy.json` before any generation. A stream
+is of another format if its `policy.json` has no `format` or another one, or if
+it has no readable `policy.json` and a file `seg-<n>.jsonl.zst` or
+`seg-<n>.blocks`. Check this before recovery. An owner refuses such a stream
+with an error that names it, and changes nothing in it. `vela serve` checks all
+streams and the raw metrics of its data directory before it opens any, and
+does not start if one is refused. A reader takes no record from it, and reports
+incomplete coverage with the reason `unsupported format`.
+
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
+- Verified-by: manual:Open streams and raw metrics of every older form, each alone and beside new ones, also with a pending seal. No byte changes, the server does not start and names them all, and answers are incomplete with the reason.
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::idle_generations_are_sealed`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::recovery_completes_every_interrupted_seal`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::raw_is_only_retired_for_an_equal_and_intact_payload`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_seal_that_does_not_hold_never_retires_its_raw_generation`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_generation_with_two_copies_is_read_once`
+
+### MODIFIED req-e1d002 @ sha256:cd159f48f0de: Pre-drop low-cardinality span RED metrics
+
+When `signals.traces.red_metrics.enabled` is true, aggregate valid incoming
+OTLP spans asynchronously before `errors_slow` policy drops into
+`raw-metrics-v1` metrics under canonical synthetic identity
+`resource = { "service.name": <service> }` and
+`scope = { "name": "vela.span_red", "version": "1" }`. Emit monotonic
+`Cumulative` `Sum` (`i64`) `vela_span_calls_total` and `Cumulative` explicit
+`Histogram` `vela_span_duration_seconds` with fixed bucket bounds
+`[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]` seconds,
+anchored to collector process start time and flushed on a monotonic bounded
+interval (default `15 s`) and graceful shutdown. Restrict labels strictly to
+`{service, span_name, kind, status}`; never admit `trace_id`,
+`vela.error.group`, `user.id`, raw URLs, or `exception.message` as metric
+labels. Count both metric identities (2 series per tuple), reserve overflow
+capacity (`span_name = "__other__"` across bounded `(kind, status)` pairs)
+before admitting ordinary tuples, enforce per-service (default `2,000`),
+global series (`16,000`), global service (`64`, folding excess to
+`service = "__other__"`), and accumulator RAM (≤ 4 MiB, including at most one
+recent failing `[u8; 16]` `trace_id` exemplar per admitted failing tuple) caps
+prior to allocation. Record overflow drops and flush failures in `/stats` and
+the raw-metrics loss ledger without altering `/v1/traces` HTTP acknowledgment.
+
+- Verified-by: `test:rust/crates/vela-server/src/red.rs::red_preserves_http_operations_and_folds_raw_urls`
+- Verified-by: `test:rust/crates/vela-server/src/red.rs::red_storm_reserves_pairs_and_bounds_services_and_exemplars`
+- Verified-by: `test:rust/crates/vela-server/src/red.rs::red_rate_and_histogram_quantile_across_reset`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::red_timer_overflow_ack_and_shutdown_flush`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::red_pre_drop_raw_identity_monotonic_restart_and_fault`
+
+### MODIFIED req-e1d003 @ sha256:a022dd5c4fdd: Offline error diagnostics CLI and AI incident packets
+
+Provide lock-free offline subcommands `vela errors top`,
+`vela errors show <group>`, and
+`vela errors compare --release <A> --against <B>` operating directly over
+LogFs streams (and optional RED series when available) without creating a
+persistent issue-tracker state machine. Enforce bounded admission (`1,024`
+distinct groups in deterministic scan order, `32` distinct releases per group),
+continue counting admitted groups after the cap, and emit `omitted_groups`,
+`omitted_records`, and `coverage: "partial"` (CLI exit `3`) with explicit
+admission reasons whenever any group or release is omitted. `vela errors show`
+emits a versioned, bounded JSON incident packet (`contracts/`) containing group
+summary, release distribution, `first_observed` / `first_observed_release`
+(scoped explicitly to retained history), a scrubbed representative exception
+with bounded frames and breadcrumbs, correlated trace timeline and surrounding
+same-trace logs, optional RED baseline delta, untrusted-telemetry framing
+metadata, and orthogonal `coverage` and `trace_completeness` fields.
+
+- Verified-by: `test:rust/crates/vela-cli/src/errors.rs::representative_bounds_versioned_frames_and_recent_breadcrumbs`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::top_and_show_validate_schema_and_scrub_correlated_evidence`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::storm_admission_keeps_counting_and_exits_partial`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::compare_retained_release_counts_and_top_limit`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::unavailable_and_usage_exits`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_reads_raw_red_rate_ratio_and_latency_deltas`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_first_error_after_observation_preserves_scan_and_ratio_jump`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_red_loss_and_silence_are_local_to_enrichment`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::mixed_sources_fallback_counts_once_and_correlates_only_the_winner`
 
 ## Verification
 
@@ -403,7 +504,6 @@ trees for unreferenced fields:
 - Verified-by: check:bench-sota
 - Verified-by: manual:Compare every answer of the benchmark and of the differential tests with a scan of the raw lines. Records with every combination of number and text of a severity, with and without a body, give the same with each minimum level, plan and number of threads.
 - Verified-by: manual:Golden vectors of the hash for each length from 0 to 40 and each domain, and of a whole segment, are the same on x86-64 and ARM64.
-- Verified-by: manual:Open a store that has segments of versions 5 to 8, `CLB2` blocks and a JSON WAL. The owner starts and writes, answers name the gaps with `unsupported format`, nothing is merged or deleted, and retention removes the old files at their time.
 
 Measured with `bench/sota` against commit `90d5fd6`, the change has to reach all
 of the following. A step that does not is not merged.

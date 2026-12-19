@@ -26,6 +26,9 @@ const MAX_PLACES: usize = 40;
 /// Dictionaries, templates and places are nested only so deep.
 const DEPTH: u8 = 3;
 
+/// The number of different texts among so many tells how many to expect.
+const SAMPLE: usize = 64;
+
 /// The texts of a column, one after the other.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Flat {
@@ -87,7 +90,15 @@ fn nested(out: &mut Sink, all: &[&[u8]], depth: u8) {
     if all.len() > 1 && depth < DEPTH {
         let mut known: Map<&[u8], u64> = Map::default();
         codes.reserve(all.len());
-        for &text in all {
+        for (at, &text) in all.iter().enumerate() {
+            if at > 0 && all[at - 1] == text {
+                codes.push(codes[at - 1]);
+                continue;
+            }
+            if at == SAMPLE {
+                // Grow once only if most are different.
+                known.reserve(known.len() * (all.len() / SAMPLE));
+            }
             let next = known.len() as u64;
             codes.push(*known.entry(text).or_insert_with(|| {
                 distinct.push(text);
@@ -167,35 +178,57 @@ fn unique(out: &mut Sink, all: &[&[u8]], depth: u8) {
     numbers(out, &lens, None);
 }
 
+const WORD: u8 = 1;
+const DIGIT: u8 = 2;
+/// A letter that no hexadecimal number in lower case has.
+const LETTER: u8 = 4;
+const KINDS: [u8; 256] = {
+    let mut kinds = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        kinds[b] = match b as u8 {
+            b'0'..=b'9' => WORD | DIGIT,
+            b'a'..=b'f' => WORD,
+            b'g'..=b'z' | b'A'..=b'Z' => WORD | LETTER,
+            _ => 0,
+        };
+        b += 1;
+    }
+    kinds
+};
+
 /// Cut `text` into what stays and what varies: words with a digit, and
 /// hexadecimal ones. `false` if it cannot be a template.
 fn cut<'a>(text: &'a [u8], shape: &mut Vec<u8>, places: &mut Vec<&'a [u8]>) -> bool {
     shape.clear();
     places.clear();
+    if memchr::memchr(PLACE, text).is_some() {
+        return false;
+    }
+    // What stays from here on is not in the shape yet.
+    let mut kept = 0;
     let mut at = 0;
     while at < text.len() {
         let start = at;
-        let (mut digits, mut hex) = (false, true);
-        while at < text.len() && text[at].is_ascii_alphanumeric() {
-            digits |= text[at].is_ascii_digit();
-            hex &= matches!(text[at], b'0'..=b'9' | b'a'..=b'f');
-            at += 1;
-        }
-        let word = &text[start..at];
-        if places.len() < MAX_PLACES && (digits || hex && word.len() >= 4) {
-            places.push(word);
-            shape.push(PLACE);
-        } else {
-            shape.extend(word);
-        }
-        if let Some(&other) = text.get(at) {
-            if other == PLACE {
-                return false;
+        let mut kinds = 0;
+        while let Some(&b) = text.get(at) {
+            let kind = KINDS[usize::from(b)];
+            if kind == 0 {
+                break;
             }
-            shape.push(other);
+            kinds |= kind;
             at += 1;
         }
+        let varies = kinds & DIGIT > 0 || kinds & LETTER == 0 && at - start >= 4;
+        if varies && places.len() < MAX_PLACES {
+            places.push(&text[start..at]);
+            shape.extend_from_slice(&text[kept..start]);
+            shape.push(PLACE);
+            kept = at;
+        }
+        at += 1;
     }
+    shape.extend_from_slice(&text[kept..]);
     true
 }
 
@@ -494,6 +527,61 @@ mod tests {
         (0..3_000)
             .map(|n| text(crate::bloom::splitmix64(n)).into_bytes())
             .collect()
+    }
+
+    /// What [`cut`] has to return, a byte at a time.
+    fn cut_slowly(text: &[u8]) -> Option<(Vec<u8>, Vec<&[u8]>)> {
+        let (mut shape, mut places) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        while at < text.len() {
+            let rest = &text[at..];
+            let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric());
+            let word = &rest[..len.count()];
+            let hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+            let varies =
+                word.iter().any(u8::is_ascii_digit) || word.len() >= 4 && word.iter().all(hex);
+            if varies && places.len() < MAX_PLACES {
+                places.push(word);
+                shape.push(PLACE);
+            } else {
+                shape.extend(word);
+            }
+            at += word.len();
+            if let Some(&other) = text.get(at) {
+                if other == PLACE {
+                    return None;
+                }
+                shape.push(other);
+                at += 1;
+            }
+        }
+        Some((shape, places))
+    }
+
+    #[test]
+    fn shapes_and_places_are_those_of_the_words() {
+        let mut state = 7_u64;
+        let mut random = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        for round in 0..20_000 {
+            let chars: &[u8] = if round % 2 == 0 {
+                b"0afgzAFZ -.\xe9"
+            } else {
+                b"0123456789abcdef  \0"
+            };
+            let len = random(if round % 8 == 0 { 400 } else { 24 });
+            let text: Vec<u8> = (0..len)
+                // Few of the last one.
+                .map(|_| chars[random(chars.len() * 8).min(chars.len() * 8 - 8) / 8])
+                .collect();
+            let (mut shape, mut places) = (vec![1], vec![&b"old"[..]]);
+            let found = cut(&text, &mut shape, &mut places).then_some((shape, places));
+            assert_eq!(found, cut_slowly(&text), "{text:?}");
+        }
     }
 
     #[test]

@@ -61,10 +61,12 @@ fn runs(text: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
 }
 
 fn trigrams(run: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    run.windows(MIN).map(|part| {
-        part.iter()
-            .fold(0, |at, &b| at * 36 + usize::from(PLACES[usize::from(b)]))
-    })
+    let mut part = 0;
+    let all = run.iter().map(move |&b| {
+        part = part % (36 * 36) * 36 + usize::from(PLACES[usize::from(b)]);
+        part
+    });
+    all.skip(MIN - 1)
 }
 
 fn word(run: &[u8]) -> u64 {
@@ -73,6 +75,24 @@ fn word(run: &[u8]) -> u64 {
     } else {
         fuse::key(Domain::Word, run)
     }
+}
+
+const SEEN: usize = 1024;
+/// A word of up to 16 characters as a number, which no other word has.
+fn short(text: &[u8], start: usize, len: usize) -> Option<u128> {
+    if len > 16 {
+        return None;
+    }
+    if let Some(chunk) = text[start..].first_chunk() {
+        return Some(u128::from_le_bytes(*chunk) & (u128::MAX >> (128 - 8 * len)));
+    }
+    let mut chunk = [0; 16];
+    chunk[..len].copy_from_slice(&text[start..start + len]);
+    Some(u128::from_le_bytes(chunk))
+}
+fn place(word: u128) -> usize {
+    let folded = (word as u64).rotate_left(29) ^ (word >> 64) as u64;
+    (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize % SEEN
 }
 
 /// Most distinct words of a block, and bytes of them. With these, words and
@@ -85,6 +105,8 @@ pub(crate) struct Tokens {
     /// One bit for each part.
     parts: Box<[u64; TRIGRAMS.div_ceil(64)]>,
     words: Set<Box<[u8]>>,
+    /// Some of the last short words, all of which are in `words`, or 0.
+    seen: Box<[u128; SEEN]>,
     word_bytes: usize,
     /// More words than a filter can take.
     overflow: bool,
@@ -97,6 +119,7 @@ impl Default for Tokens {
         Self {
             parts: Box::new([0; TRIGRAMS.div_ceil(64)]),
             words: Set::default(),
+            seen: Box::new([0; SEEN]),
             word_bytes: 0,
             overflow: false,
             lower: Vec::new(),
@@ -109,7 +132,16 @@ impl Tokens {
         if self.overflow {
             return;
         }
-        for (_, run) in runs(text) {
+        for (start, run) in runs(text) {
+            // Most words are there already.
+            let short = short(text, start, run.len());
+            if let Some(word) = short {
+                let seen = &mut self.seen[place(word)];
+                if *seen == word {
+                    continue;
+                }
+                *seen = word;
+            }
             for part in trigrams(run) {
                 self.parts[part / 64] |= 1 << (part % 64);
             }
@@ -131,6 +163,7 @@ impl Tokens {
     /// there were too many: a filter without some of them would hide records.
     pub(crate) fn take(&mut self) -> Option<Vec<u64>> {
         self.word_bytes = 0;
+        self.seen.fill(0);
         if std::mem::take(&mut self.overflow) {
             self.parts.fill(0);
             return None;
@@ -197,6 +230,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Neither the words that are remembered nor their case make a difference.
+    #[test]
+    fn tokens_are_those_of_all_runs() {
+        let mut state = 7_u64;
+        let mut random = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let mut tokens = Tokens::default();
+        for _ in 0..200 {
+            let mut expected = std::collections::BTreeSet::new();
+            for _ in 0..random(40) {
+                let len = random(60);
+                let chars = b"aAbB1- ";
+                let some = 1 + random(chars.len());
+                let text: Vec<u8> = (0..len).map(|_| chars[random(some)]).collect();
+                tokens.add(&text);
+                for run in text.split(|b| !b.is_ascii_alphanumeric()) {
+                    let run = run.to_ascii_lowercase();
+                    let parts = run.windows(3).map(|part| {
+                        let part = trigram_of(part.try_into().unwrap());
+                        fuse::trigram(part.unwrap())
+                    });
+                    expected.extend(parts);
+                    if run.len() >= 3 {
+                        expected.insert(fuse::key(Domain::Word, &run));
+                    }
+                }
+            }
+            let found = tokens.take().unwrap();
+            assert_eq!(found.len(), expected.len());
+            assert_eq!(
+                found.into_iter().collect::<std::collections::BTreeSet<_>>(),
+                expected
+            );
         }
     }
 

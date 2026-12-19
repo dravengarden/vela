@@ -106,6 +106,10 @@ shares one lockstep version.
   went from 450 to 4 ms; the block index grows from 3.9 to 5.7 B per record.
 - Reading a stored record no longer copies it. Compressing a segment and every
   query that parses records needs less CPU time.
+- The resource and scope of a log or trace request are decoded and redacted once, not
+  for every request that repeats them. Log ingest with attributes needs about 20% less
+  CPU time. Metric ingest needs about 40% less, as more seals are merged at a time and
+  fewer rows twice.
 
 ### Removed
 
@@ -125,6 +129,9 @@ shares one lockstep version.
 
 ### Fixed
 
+- After a seal, a metric request was charged the labels of each series for each of
+  its rows. With many rows for few series, the write-ahead log was sealed several
+  times too early, and samples could be rejected for memory that was there.
 - AWS and Google API keys written in lower or mixed case were stored without
   redaction. Keys in their usual case were always redacted. Records that were stored
   before are not rewritten. No release had this fault.

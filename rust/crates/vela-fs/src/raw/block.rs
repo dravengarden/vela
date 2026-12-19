@@ -1666,6 +1666,10 @@ impl<W: Write> Write for Count<W> {
     }
 }
 
+/// What a reader of the footer of a sealed block has to keep. Many of them are
+/// merged at a time.
+pub(super) const SEAL_WINDOW: usize = 128 << 10;
+
 #[derive(Default)]
 struct Postings {
     pending: Vec<[u8; 36]>,
@@ -1929,7 +1933,11 @@ impl Builder<'_> {
             1
         };
         let mut z = zstd::Encoder::new(&mut self.output, zstd_level)?;
-        z.window_log(20)?;
+        z.window_log(if self.f.level == Some(0) {
+            SEAL_WINDOW.ilog2()
+        } else {
+            20
+        })?;
         let mut out = Count { inner: z, n: 0 };
         for x in bounds(&self.f) {
             var(&mut out, x)?;

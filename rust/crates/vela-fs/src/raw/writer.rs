@@ -159,18 +159,26 @@ impl Catalog {
     }
 }
 
+/// The services and partitions that a request has samples of.
+#[derive(Default)]
+struct Partitions {
+    all: BTreeSet<(Hash, u64)>,
+    last: Option<(Hash, u64)>,
+}
+
 // Record the old values only for keys changed by this WAL transaction.
 // Seals and promotions never mutate the catalog before publication.
 #[derive(Default)]
 struct Undo {
-    heads: Map<Hash, Option<Head>>,
+    /// The old values in the order of the changes, several for some series.
+    heads: Vec<(Hash, Option<Head>)>,
     late: BTreeMap<u64, Option<(usize, usize)>>,
     labels: Vec<Hash>,
     services: Vec<Hash>,
 }
 impl Undo {
     fn restore(self, c: &mut Catalog) {
-        for (key, old) in self.heads {
+        for (key, old) in self.heads.into_iter().rev() {
             if let Some(t) = old {
                 c.heads.insert(key, t);
             } else {
@@ -1378,7 +1386,7 @@ impl Writer {
         sample: &Sample,
         identity: &Identity,
         extra_series_bytes: usize,
-        parts: &mut BTreeSet<(Hash, u64)>,
+        parts: &mut Partitions,
         pending: usize,
         other_resident: usize,
         b: Budget,
@@ -1395,11 +1403,16 @@ impl Writer {
         let partition = sample.event_ns / self.m.width_ns;
         let catalog = &mut self.catalog;
         let limits = &self.limits;
-        if parts.len() >= 128 && !parts.contains(&(service, partition)) {
-            return Err("metric partition fanout");
-        }
-        if catalog.services.len() >= b.max_services && !catalog.services.contains(&service) {
-            return Err("metric service limit");
+        // The rows of a request are mostly of one service and partition.
+        let part = (service, partition);
+        let known_part = parts.last == Some(part);
+        if !known_part {
+            if parts.all.len() >= 128 && !parts.all.contains(&part) {
+                return Err("metric partition fanout");
+            }
+            if catalog.services.len() >= b.max_services && !catalog.services.contains(&service) {
+                return Err("metric service limit");
+            }
         }
         let mem = "raw resident byte limit";
         let bytes = size_of::<Record>()
@@ -1418,12 +1431,12 @@ impl Writer {
             return Err(mem);
         }
         let id = identity.id;
-        let last = catalog.heads.get(&id);
-        if last.is_none()
-            && (catalog.saturated
-                || catalog.heads.len() >= limits.max_series
-                || catalog.labels.len() > limits.max_labels)
-        {
+        let refused = catalog.saturated
+            || catalog.heads.len() >= limits.max_series
+            || catalog.labels.len() > limits.max_labels;
+        let mut head = catalog.heads.get_mut(&id);
+        let last = head.as_deref().copied();
+        if last.is_none() && refused {
             return Err("raw series limit");
         }
         // The labels of a known series are in the catalog already.
@@ -1458,18 +1471,28 @@ impl Writer {
                 .or_insert_with(|| catalog.late.get(&partition).copied());
             catalog.late.insert(partition, (n + 1, b + bytes));
         }
-        self.undo.heads.entry(id).or_insert(last.copied());
+        self.undo.heads.push((id, last));
         for key in labels {
             if catalog.labels.insert(key) {
                 self.undo.labels.push(key);
             }
         }
-        if catalog.services.insert(service) {
-            self.undo.services.push(service);
+        if !known_part {
+            if catalog.services.insert(service) {
+                self.undo.services.push(service);
+            }
+            parts.all.insert(part);
+            parts.last = Some(part);
         }
-        parts.insert((service, partition));
-        let head = catalog.heads.entry(id).or_default();
-        head.last = head.last.max(sample.event_ns);
+        if let Some(head) = &mut head {
+            head.last = head.last.max(sample.event_ns);
+        } else {
+            let head = Head {
+                last: sample.event_ns,
+                sealed: 0,
+            };
+            catalog.heads.insert(id, head);
+        }
         Ok(bytes)
     }
 }
@@ -2202,8 +2225,15 @@ impl Writer {
             let mut next_seq = self.current_high();
             let mut outcomes = Vec::new();
             let mut batch_rows: Vec<Record> = Vec::new();
-            let mut batch_identities: Vec<Arc<Identity>> = Vec::new();
+            // The number of the series of each row in the active WAL, and those
+            // that this has no definition of yet. Only the first row of each of
+            // them is charged for it, as the others share it.
+            let mut batch_numbers: Vec<u32> = Vec::new();
+            let mut new_series: Vec<(u32, Arc<Identity>)> = Vec::new();
             let mut newly_admitted_ids: Vec<Arc<Identity>> = Vec::new();
+            if let Some(w2) = &mut self.wal2 {
+                w2.encoder.clear_frames();
+            }
             // Where the rows of each request end, and what it has lost.
             let mut staged: Vec<(usize, Vec<Loss>)> = Vec::new();
             let mut touched = BTreeSet::new();
@@ -2234,31 +2264,38 @@ impl Writer {
                 {
                     let mut result = Outcome::default();
                     // The bound is that of a request, not of those it is grouped with.
-                    let mut partitions = BTreeSet::new();
+                    let mut partitions = Partitions::default();
                     let mut batch_losses: Vec<Loss> = Vec::new();
                     let mut handle_point = |w: &mut Self,
                                             losses_out: &mut Vec<Loss>,
                                             i: usize,
                                             item: Result<Incoming, Loss>|
                      -> io::Result<()> {
+                        let loss = |service: &str, time, cause: &str| Loss {
+                            source: format!("{:x}", Sha256::digest(service.as_bytes())),
+                            cause: cause.into(),
+                            from_ns: time,
+                            through_ns: time,
+                            count: 1,
+                        };
                         let loss = match item {
                             Err(loss) => loss,
                             Ok(point) => {
                                 let s = point.sample();
-                                let (service, time) = (Arc::clone(&s.series.service), s.event_ns);
-                                let cause = if time < b.cutoff_ns {
-                                    "expired raw metric"
+                                let time = s.event_ns;
+                                if time < b.cutoff_ns {
+                                    loss(&s.series.service, time, "expired raw metric")
                                 } else if time > b.now_ns.saturating_add(300_000_000_000) {
-                                    "future raw metric"
+                                    loss(&s.series.service, time, "future raw metric")
                                 } else {
                                     let sequence = next_seq.checked_add(1).ok_or_else(invalid)?;
                                     let (sample, identity, was_cached) =
                                         w.interned.lookup_or_build(point)?;
-                                    let new_in_encoder = w
+                                    let number = w
                                         .wal2
                                         .as_ref()
-                                        .is_some_and(|w2| !w2.encoder.contains(&identity.id));
-                                    let extra_series = if !was_cached || new_in_encoder {
+                                        .and_then(|w2| w2.encoder.number(&identity.id));
+                                    let extra_series = if !was_cached || number.is_none() {
                                         identity.text.len().saturating_add(128)
                                     } else {
                                         0
@@ -2279,7 +2316,14 @@ impl Writer {
                                             if !was_cached {
                                                 newly_admitted_ids.push(Arc::clone(&identity));
                                             }
-                                            batch_identities.push(identity);
+                                            batch_numbers.push(if let Some(number) = number {
+                                                number
+                                            } else {
+                                                let w2 = w.wal2.as_mut().ok_or_else(invalid)?;
+                                                let number = w2.encoder.define(identity.id)?;
+                                                new_series.push((number, identity));
+                                                number
+                                            });
                                             result.accepted.push(i);
                                             return Ok(());
                                         }
@@ -2291,16 +2335,9 @@ impl Writer {
                                             ) {
                                                 hit_pending_limit = true;
                                             }
-                                            cause
+                                            loss(&sample.series.service, time, cause)
                                         }
                                     }
-                                };
-                                Loss {
-                                    source: format!("{:x}", Sha256::digest(service.as_bytes())),
-                                    cause: cause.into(),
-                                    from_ns: time,
-                                    through_ns: time,
-                                    count: 1,
                                 }
                             }
                         };
@@ -2331,7 +2368,7 @@ impl Writer {
                         }
                     }
                     outcomes.push(result);
-                    touched.append(&mut partitions);
+                    touched.append(&mut partitions.all);
                     staged.push((batch_rows.len(), batch_losses));
                 }
                 Ok(())
@@ -2371,12 +2408,12 @@ impl Writer {
             // Encode binary WAL2 frames (SeriesDef strictly before SampleBatch, plus LossRecord).
             let enc_res = (|| -> io::Result<()> {
                 let w2 = self.wal2.as_mut().ok_or_else(invalid)?;
-                w2.encoder.clear_frames();
-                let id_refs: Vec<(Hash, &[u8])> = batch_identities
+                let defs: Vec<(u32, &[u8])> = new_series
                     .iter()
-                    .map(|id| (id.id, id.text.as_ref()))
+                    .map(|(number, identity)| (*number, &*identity.text))
                     .collect();
-                w2.encoder.encode_batch(&batch_rows, &id_refs, &staged)?;
+                w2.encoder
+                    .encode_batch(&batch_rows, &batch_numbers, &defs, &staged)?;
                 Ok(())
             })();
 

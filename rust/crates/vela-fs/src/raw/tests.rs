@@ -1557,7 +1557,7 @@ fn golden_mixed_store_and_pinned_reclamation() {
     );
     assert_eq!(
         format!("{:x}", golden.finalize()),
-        "e167ff27fa5b097994ff9a93f2e108b53f247e16b373cabf6305e0fbd0d7750a"
+        "7912cc72e86f2c3011dee1e998cbd9349badbce3b977f9b4ceef041de1dc5736"
     );
 }
 
@@ -5011,4 +5011,74 @@ fn losses_that_do_not_touch_stay_apart() {
         .unwrap();
     let between = read_raw(&dir.0, 50, 60);
     assert!(between.losses.is_empty(), "{:?}", between.losses);
+}
+
+#[test]
+fn rows_share_the_definition_of_their_series() {
+    let dir = Temp::new();
+    let limits = Limits {
+        resident_bytes: 4 << 20,
+        max_series: 1000,
+        max_labels: 1000,
+        ..Limits::default()
+    };
+    let mut w = Writer::open(&dir.0, EvidenceAccess::Private, limits, 10).unwrap();
+    // As much text as the limit, if each row was charged for it.
+    let mut first = point(100);
+    Arc::make_mut(&mut first.series)
+        .labels
+        .insert("pad".into(), "a".repeat(8 << 10).into());
+    append(&mut w, vec![first.clone()]);
+    // The next WAL has no definition of it.
+    w.compact(B).unwrap();
+    let rows: Vec<_> = (0..1000)
+        .map(|n| Sample {
+            event_ns: 101 + n,
+            ..first.clone()
+        })
+        .collect();
+    let out = append(&mut w, rows);
+    assert_eq!((out.accepted.len(), out.rejected), (1000, 0));
+    assert_eq!(dir.manifest().frames.len(), 1, "sealed early");
+    assert_eq!(dir.read().records.len(), 1001);
+}
+
+#[test]
+fn many_seals_merge_in_the_memory_there_is() {
+    for resident_bytes in [16 << 20, 32 << 20, 256 << 20] {
+        let dir = Temp::new();
+        let limits = Limits {
+            resident_bytes,
+            max_series: 1000,
+            max_labels: 1000,
+            ..Limits::default()
+        };
+        let mut w = Writer::open(&dir.0, EvidenceAccess::Private, limits, 10).unwrap();
+        w.quiet_ns = u64::MAX;
+        let mut time = 100;
+        for seal in 0..41_u64 {
+            // Of many sizes, in some order other than by size.
+            let rows = (0..=seal * 17 % 41 * 8).map(|n| {
+                let mut s = point(time + n);
+                Arc::make_mut(&mut s.series).name = format!("m{}", n % 7).into();
+                s
+            });
+            let rows: Vec<_> = rows.collect();
+            time += 3;
+            append(&mut w, rows);
+            w.compact(B).unwrap();
+        }
+        let before = dir.read();
+        assert_eq!(dir.manifest().frames.len(), 41);
+        assert_eq!(w.force_compact(B).unwrap().deferred, None);
+        assert_eq!(dir.manifest().frames.len(), 1);
+        let after = dir.read();
+        assert_eq!((&before.reasons, &after.reasons), (&vec![], &vec![]));
+        let sorted = |mut rows: Vec<Record>| {
+            rows.sort_by_key(|r| r.sequence);
+            let rows = rows.into_iter().map(|r| (r.sequence, r.sample));
+            rows.collect::<Vec<_>>()
+        };
+        assert_eq!(sorted(before.records), sorted(after.records));
+    }
 }

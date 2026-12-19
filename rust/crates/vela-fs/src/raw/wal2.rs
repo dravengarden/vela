@@ -172,7 +172,8 @@ pub(super) struct Encoder {
     /// Maps canonical series SHA-256 hash to dense per-WAL `u32` series ID.
     series_ids: Map<Hash, u32>,
     next_id: u32,
-    pending_defs: Vec<(Hash, u32)>,
+    /// Those that [`Self::commit_defs`] adds.
+    pending_defs: Map<Hash, u32>,
     payload_buf: Vec<u8>,
     frame_buf: Vec<u8>,
 }
@@ -182,7 +183,7 @@ impl Encoder {
         Self {
             series_ids: Map::default(),
             next_id: 0,
-            pending_defs: Vec::new(),
+            pending_defs: Map::default(),
             payload_buf: Vec::new(),
             frame_buf: Vec::new(),
         }
@@ -198,7 +199,7 @@ impl Encoder {
         Self {
             series_ids,
             next_id,
-            pending_defs: Vec::new(),
+            pending_defs: Map::default(),
             payload_buf: Vec::new(),
             frame_buf: Vec::new(),
         }
@@ -215,7 +216,7 @@ impl Encoder {
             self.payload_buf.shrink_to(64 << 10);
         }
         if self.pending_defs.capacity() > 256 {
-            self.pending_defs.shrink_to(0);
+            self.pending_defs.shrink_to_fit();
         }
     }
 
@@ -231,13 +232,13 @@ impl Encoder {
             self.payload_buf.shrink_to(max_keep);
         }
         if self.pending_defs.capacity() > 64 {
-            self.pending_defs.shrink_to(0);
+            self.pending_defs.shrink_to_fit();
         }
     }
 
     /// Commit newly assigned `SeriesDef` IDs after `write_all` succeeds.
     pub(super) fn commit_defs(&mut self) {
-        for (h, sid) in self.pending_defs.drain(..) {
+        for (h, sid) in self.pending_defs.drain() {
             self.series_ids.insert(h, sid);
             self.next_id = self.next_id.max(sid + 1);
         }
@@ -247,8 +248,20 @@ impl Encoder {
         &self.frame_buf
     }
 
-    pub(super) fn contains(&self, hash: &Hash) -> bool {
-        self.series_ids.contains_key(hash)
+    /// The number of a series, which may be defined since the last commit only.
+    pub(super) fn number(&self, hash: &Hash) -> Option<u32> {
+        let known = self.series_ids.get(hash);
+        known.or_else(|| self.pending_defs.get(hash)).copied()
+    }
+
+    /// Give a number to a series that has none, until the next commit.
+    pub(super) fn define(&mut self, hash: Hash) -> io::Result<u32> {
+        let more = u32::try_from(self.pending_defs.len()).map_err(|_| invalid())?;
+        let number = self.next_id.checked_add(more).ok_or_else(invalid)?;
+        // That of the next one has to fit too.
+        number.checked_add(1).ok_or_else(invalid)?;
+        self.pending_defs.insert(hash, number);
+        Ok(number)
     }
 
     /// Conservative resident memory retained by this encoder's series map and scratch buffers.
@@ -259,7 +272,7 @@ impl Encoder {
             .saturating_add(
                 self.pending_defs
                     .capacity()
-                    .saturating_mul(size_of::<(Hash, u32)>()),
+                    .saturating_mul(size_of::<(Hash, u32)>() + 16),
             )
             .saturating_add(self.frame_buf.capacity())
             .saturating_add(self.payload_buf.capacity())
@@ -267,40 +280,23 @@ impl Encoder {
 
     /// Encode new `SeriesDef` entries (strictly before `SampleBatch`) and a `SampleBatch`
     /// frame for `rows` (which must have strictly contiguous sequences `seq_base..`).
-    /// `identities` must have the exact same length as `rows`, providing `(hash, canonical_bytes)`.
+    /// `row_sids` has the number of the series of each row, and `new_defs` the
+    /// canonical text of every series that was defined since the last commit.
     /// `members` are the ascending ends of the requests in `rows`, and what each
     /// has lost. No frame is of two, so a torn one only loses those of one.
     pub(super) fn encode_batch(
         &mut self,
         rows: &[Record],
-        identities: &[(Hash, &[u8])],
+        row_sids: &[u32],
+        new_defs: &[(u32, &[u8])],
         members: &[(usize, Vec<Loss>)],
     ) -> io::Result<()> {
-        if members.last().map(|m| m.0) != Some(rows.len()) || rows.len() != identities.len() {
+        if members.last().map(|m| m.0) != Some(rows.len())
+            || rows.len() != row_sids.len()
+            || new_defs.len() != self.pending_defs.len()
+        {
             return Err(invalid());
         }
-        // 1. Assign dense per-WAL series IDs without mutating committed `series_ids` yet.
-        let mut temp_new: Map<Hash, u32> = Map::default();
-        let mut next_id = self.next_id;
-        let mut new_defs: Vec<(u32, &[u8])> = Vec::new();
-        let mut row_sids: Vec<u32> = Vec::with_capacity(rows.len());
-        self.pending_defs.clear();
-        for &(id_hash, canonical) in identities {
-            let sid = if let Some(&existing) = self.series_ids.get(&id_hash) {
-                existing
-            } else if let Some(&staged) = temp_new.get(&id_hash) {
-                staged
-            } else {
-                let sid = next_id;
-                next_id = next_id.checked_add(1).ok_or_else(invalid)?;
-                temp_new.insert(id_hash, sid);
-                self.pending_defs.push((id_hash, sid));
-                new_defs.push((sid, canonical));
-                sid
-            };
-            row_sids.push(sid);
-        }
-
         // Write SeriesDef strictly BEFORE SampleBatch.
         if !new_defs.is_empty() {
             // Split large SeriesDef batches if needed so no frame exceeds MAX_FRAME.
@@ -375,13 +371,19 @@ impl Encoder {
         let first_event = rows[0].sample.event_ns;
         let first_start = rows[0].sample.start_ns;
 
-        let common_event = rows.iter().all(|r| r.sample.event_ns == first_event);
-        let common_start = rows.iter().all(|r| r.sample.start_ns == first_start);
-        let all_exp_true = rows.iter().all(|r| r.sample.explicit_time);
-        let all_exp_false = !all_exp_true && rows.iter().all(|r| !r.sample.explicit_time);
-        let all_flags_zero = rows.iter().all(|r| r.sample.flags == 0);
-        let all_double = rows.iter().all(|r| matches!(r.sample.value, V::Double(_)));
-        let all_int = !all_double && rows.iter().all(|r| matches!(r.sample.value, V::Int(_)));
+        // One pass, as the rows take more than the nearest cache.
+        let (mut common_event, mut common_start) = (true, true);
+        let (mut all_exp_true, mut all_exp_false, mut all_flags_zero) = (true, true, true);
+        let (mut all_double, mut all_int) = (true, true);
+        for Record { sample, .. } in rows {
+            common_event &= sample.event_ns == first_event;
+            common_start &= sample.start_ns == first_start;
+            all_exp_true &= sample.explicit_time;
+            all_exp_false &= !sample.explicit_time;
+            all_flags_zero &= sample.flags == 0;
+            all_double &= matches!(sample.value, V::Double(_));
+            all_int &= matches!(sample.value, V::Int(_));
+        }
 
         let mut flags_byte = 0u8;
         if common_event {

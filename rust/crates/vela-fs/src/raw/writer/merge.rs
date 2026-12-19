@@ -1,6 +1,6 @@
 //! One publication per slice. Extra passes are unpublished CLB2 runs.
 use super::{Budget, Frame, Manifest, Record, Writer, boundary, fs, invalid, io};
-use crate::raw::block;
+use crate::raw::{block, codec::clb3};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashMap, hash_map::Entry},
@@ -11,9 +11,10 @@ use std::{
 use vela_core::raw::Series;
 
 pub(super) const DAY: u64 = 86_400_000_000_000;
+/// Inputs of a merge whatever it takes. If that is too much, it fails.
 const FAN_IN: usize = 4;
-/// All seals of a window and its existing block, if there is the memory.
-const MAX_FAN_IN: usize = 9;
+/// Inputs of a merge if there is the memory. Each more is an open file.
+const MAX_FAN_IN: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Job {
     start: u64,
@@ -228,20 +229,28 @@ impl Stage {
         .await?
         .ok_or_else(invalid)
     }
+    /// The memory to merge `inputs`, roughly.
     fn estimate(&self, inputs: &[Frame]) -> usize {
-        // Account for legacy whole-frame decoders separately. CLB2
-        // cursors retain a group, a footer decoder and sequence pages.
         inputs
             .iter()
-            .map(|f| {
-                if f.format == 1 {
-                    f.decoded.saturating_mul(4)
-                } else {
-                    let pages = (f.last / 4096 - f.first / 4096 + 1).min(8192).min(f.count);
-                    (2 << 20) + pages as usize * 640
-                }
-            })
+            .map(Self::input_bytes)
             .fold(self.catalog.saturating_add(6 << 20), usize::saturating_add)
+    }
+    fn input_bytes(f: &Frame) -> usize {
+        // Account for legacy whole-frame decoders separately. CLB2
+        // cursors retain a group, a footer decoder and sequence pages.
+        if f.format == 1 {
+            return f.decoded.saturating_mul(4);
+        }
+        let pages = (f.last / 4096 - f.first / 4096 + 1).min(8192).min(f.count);
+        // A seal has a small window, and often less than one full group.
+        let cursor = if f.format == 3 && f.level == Some(0) {
+            let rows = (f.count as usize).min(clb3::MAX_CHUNK_ROWS) * size_of::<Record>();
+            (block::SEAL_WINDOW + (512 << 10) + rows).saturating_add(2 * f.decoded.min(512 << 10))
+        } else {
+            2 << 20
+        };
+        cursor.min(2 << 20) + pages as usize * 640
     }
     async fn merge(&mut self, inputs: &[Frame], job: Job) -> io::Result<Frame> {
         if self.estimate(inputs) > self.memory {
@@ -301,18 +310,18 @@ impl Stage {
                 outputs.push(remainder);
             }
         }
+        // Merge as few rows as possible before all that is left fits.
         while inputs.len() > FAN_IN
             && (inputs.len() > MAX_FAN_IN || self.estimate(&inputs) > self.memory)
         {
-            let mut runs = vec![];
-            for batch in inputs.chunks(FAN_IN) {
-                if batch.len() == 1 {
-                    runs.push(batch[0].clone());
-                } else {
-                    runs.push(self.merge(batch, job).await?);
-                }
-            }
-            inputs = runs;
+            inputs.sort_by_key(|f| f.count);
+            let fit = (FAN_IN..=inputs.len().min(MAX_FAN_IN))
+                .take_while(|&n| self.estimate(&inputs[..n]) <= self.memory)
+                .last()
+                .unwrap_or(FAN_IN);
+            let few = fit.min(inputs.len() - fit + 1).max(2);
+            let run = self.merge(&inputs[..few], job).await?;
+            inputs.splice(..few, [run]);
         }
         let f = self.merge(&inputs, job).await?;
         outputs.push(f);

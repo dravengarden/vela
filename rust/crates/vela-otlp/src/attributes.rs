@@ -2,6 +2,7 @@
 //! decode their bytes once and share the result from then on.
 use serde_json::Value;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     hash::{BuildHasher, Hasher},
     num::NonZeroU64,
@@ -124,6 +125,12 @@ impl FromIterator<(String, Value)> for Attributes {
 /// For the whole process.
 const MAX_BYTES: usize = 8 << 20;
 
+/// The memory that an entry takes. The parsed form takes about what it costs in
+/// the budget of a request, and nodes of the tree.
+fn charge(wire: &[u8], attributes: &Pairs, cost: usize) -> usize {
+    512 + wire.len() + cost * 2 + attributes.len() * 64
+}
+
 struct Cache {
     known: HashMap<Box<[u8]>, (Attributes, usize), FastHashState>,
     names: u64,
@@ -150,9 +157,7 @@ impl Cache {
             pairs: Arc::new(pairs),
             name: None,
         };
-        // The parsed form takes about what it costs in the budget of a request,
-        // and nodes of the tree.
-        let charge = 512 + wire.len() + cost * 2 + attributes.len() * 64;
+        let charge = charge(wire, &attributes, cost);
         if self.used + charge > MAX_BYTES {
             // Keep what is there until as many others were wanted. Producers that
             // send too many different ones do not push out everything each time.
@@ -174,6 +179,94 @@ impl Cache {
 }
 static CACHE: RwLock<Option<Cache>> = RwLock::new(None);
 
+/// For one thread.
+const MAX_LOCAL_BYTES: usize = 512 << 10;
+
+/// Copies of some attributes that only one thread uses. Threads that decode the
+/// same attributes at a time would otherwise wait for each other at every point,
+/// as each copy of shared attributes is counted.
+#[derive(Default)]
+struct Local {
+    places: HashMap<Arc<[u8]>, usize, FastHashState>,
+    entries: Vec<LocalEntry>,
+    /// The entry that was wanted last.
+    last: usize,
+    used: usize,
+    refused: usize,
+}
+struct LocalEntry {
+    wire: Arc<[u8]>,
+    attributes: Attributes,
+    cost: usize,
+    /// The entry that was wanted after this one the last time.
+    next: usize,
+}
+impl Local {
+    fn get(&mut self, wire: &[u8]) -> Option<(Attributes, usize)> {
+        let place = *self.places.get(wire)?;
+        self.entries[self.last].next = place;
+        Some(self.at(place))
+    }
+    fn at(&mut self, place: usize) -> (Attributes, usize) {
+        self.last = place;
+        let entry = &self.entries[place];
+        (entry.attributes.clone(), entry.cost)
+    }
+    fn insert(&mut self, wire: &[u8], attributes: &Attributes, cost: usize) {
+        if attributes.name.is_none() {
+            return;
+        }
+        let charge = charge(wire, attributes, cost);
+        if self.used + charge > MAX_LOCAL_BYTES {
+            // As for the cache of the process.
+            self.refused += 1;
+            if self.refused <= self.entries.len() || charge > MAX_LOCAL_BYTES {
+                return;
+            }
+            *self = Self::default();
+        }
+        self.used += charge;
+        let wire = Arc::<[u8]>::from(wire);
+        let place = self.entries.len();
+        if let Some(last) = self.entries.get_mut(self.last) {
+            last.next = place;
+        }
+        self.last = place;
+        self.places.insert(Arc::clone(&wire), place);
+        self.entries.push(LocalEntry {
+            wire,
+            attributes: Attributes {
+                pairs: Arc::new(Pairs::clone(&attributes.pairs)),
+                name: attributes.name,
+            },
+            cost,
+            next: 0,
+        });
+    }
+}
+thread_local! {
+    static LOCAL: RefCell<Local> = RefCell::default();
+}
+
+/// Producers send the same points in the same order. So `message` mostly starts
+/// with the attributes that followed the last ones before, which neither have to
+/// be parsed nor looked up. `ends` tells if they end at a place. Also returns what
+/// decoding them costs, and their length.
+pub(crate) fn following(
+    message: &[u8],
+    ends: impl FnOnce(usize) -> bool,
+) -> Option<(Attributes, usize, usize)> {
+    LOCAL.with_borrow_mut(|local| {
+        let place = local.entries.get(local.last)?.next;
+        let wire = &local.entries[place].wire;
+        let len = wire.len();
+        (message.starts_with(wire) && ends(len)).then(|| {
+            let (attributes, cost) = local.at(place);
+            (attributes, cost, len)
+        })
+    })
+}
+
 /// The attributes with these bytes and what decoding them costs. The result of
 /// `decode` must depend on nothing but the bytes.
 pub(crate) fn decoded<E>(
@@ -183,6 +276,17 @@ pub(crate) fn decoded<E>(
     if wire.is_empty() {
         return Ok((Attributes::empty(), 0));
     }
+    if let Some(known) = LOCAL.with_borrow_mut(|local| local.get(wire)) {
+        return Ok(known);
+    }
+    let (attributes, cost) = shared(wire, decode)?;
+    LOCAL.with_borrow_mut(|local| local.insert(wire, &attributes, cost));
+    Ok((attributes, cost))
+}
+fn shared<E>(
+    wire: &[u8],
+    decode: impl FnOnce() -> Result<(Pairs, usize), E>,
+) -> Result<(Attributes, usize), E> {
     if let Some(known) = CACHE
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -222,5 +326,47 @@ mod tests {
         let before = known.clone();
         known.insert("other".into(), 1.into());
         assert!(known.name().is_none() && known != before);
+    }
+
+    #[test]
+    fn a_guess_is_only_taken_if_it_is_right() {
+        let decode = |wire: &[u8]| {
+            let number = wire[0].into();
+            decoded(wire, || {
+                Ok::<_, ()>((Pairs::from([("k".to_owned(), number)]), 40))
+            })
+            .unwrap()
+        };
+        let all: Vec<_> = (0..9_u8).map(|i| vec![i; 1 + usize::from(i)]).collect();
+        let first: Vec<_> = all.iter().map(|wire| decode(wire)).collect();
+        decode(&all[0]);
+        for (wire, (attributes, cost)) in all.iter().zip(&first).skip(1).cycle().take(8) {
+            let message = [wire, &b"rest"[..]].concat();
+            assert!(following(&message, |_| false).is_none());
+            assert!(following(&message[..wire.len() - 1], |_| true).is_none());
+            assert!(following(&[b"x", &message[..]].concat(), |_| true).is_none());
+            let (found, found_cost, len) = following(&message, |len| len == wire.len()).unwrap();
+            assert_eq!((&found, found.name()), (attributes, attributes.name()));
+            assert_eq!((found_cost, len), (*cost, wire.len()));
+        }
+        // Another thread shares the name.
+        let wire = &all[3];
+        let other = std::thread::scope(|s| s.spawn(|| decode(wire)).join().unwrap());
+        assert_eq!((&other.0, other.0.name()), (&first[3].0, first[3].0.name()));
+    }
+
+    #[test]
+    fn local_copies_are_bounded() {
+        let mut local = Local::default();
+        for i in (0..3000_u32).chain(0..3000) {
+            let mut attributes = Attributes::from(Pairs::from([("k".into(), i.into())]));
+            attributes.name = NonZeroU64::new(2 + u64::from(i));
+            let wire = i.to_le_bytes();
+            let known = local.get(&wire);
+            assert!(known.is_none_or(|(known, cost)| known == attributes && cost == 40));
+            local.insert(&wire, &attributes, 40);
+            assert!(local.used <= MAX_LOCAL_BYTES);
+        }
+        assert!(local.entries.len() > 100);
     }
 }

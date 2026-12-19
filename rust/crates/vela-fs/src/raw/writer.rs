@@ -115,6 +115,8 @@ impl Limits {
 }
 /// The most requests that one transaction commits together.
 pub const MAX_GROUP: usize = 16;
+/// Rows that a group can have for its memory to be kept.
+const MAX_SPARE: usize = 16 << 10;
 /// Unsealed WAL frames at which the WAL is sealed.
 const SEAL_FRAMES: usize = 64;
 
@@ -537,6 +539,8 @@ pub struct Writer {
     m: Manifest,
     /// The records of the WAL frames (or active WAL2 head buffer), unless they have to be read.
     wal: Vec<Record>,
+    /// Empty, for the memory of the rows of the next group.
+    spare: Vec<Record>,
     /// Active binary WAL2 segment.
     wal2: Option<Wal2State>,
     /// Configured grouped sync interval (`0` = strict per-batch sync).
@@ -680,6 +684,7 @@ impl Writer {
             _owner: owner,
             m,
             wal: vec![],
+            spare: vec![],
             wal2: None,
             sync_interval: Duration::ZERO,
             interned: SeriesInterner::new(intern_cap, intern_bytes),
@@ -2223,7 +2228,7 @@ impl Writer {
             let peak = b.peak.min(b.cap);
             let mut next_seq = self.current_high();
             let mut outcomes = Vec::new();
-            let mut batch_rows: Vec<Record> = Vec::new();
+            let mut batch_rows = std::mem::take(&mut self.spare);
             // The number of the series of each row in the active WAL, and those
             // that this has no definition of yet. Only the first row of each of
             // them is charged for it, as the others share it.
@@ -2543,6 +2548,9 @@ impl Writer {
                 return Err(WriteError::Visible(e));
             }
             self.wal.append(&mut batch_rows);
+            if batch_rows.capacity() <= MAX_SPARE {
+                self.spare = batch_rows;
+            }
 
             let group_pos = (next_seq > 0).then(|| Position {
                 epoch: self.m.epoch.clone(),

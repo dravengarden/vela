@@ -447,16 +447,26 @@ impl PointAttributes {
         buf: &mut &'a [u8],
         budget: &mut DecodeBudget,
     ) -> Result<(), ProtoErr> {
+        let ends = |mut next: &[u8]| {
+            Ok::<_, ProtoErr>(
+                next.is_empty()
+                    || encoding::decode_key(&mut next)? != (tag, WireType::LengthDelimited),
+            )
+        };
+        if self.shared.is_none()
+            && self.pairs.is_empty()
+            && let Some((attributes, cost, len)) =
+                attributes::following(first, |len| ends(&first[len..]).unwrap_or(false))
+        {
+            budget.charge(cost)?;
+            self.shared = Some(attributes);
+            *buf = &first[len..];
+            return Ok(());
+        }
         decode_len_delimited(buf)?;
-        loop {
-            let mut next = *buf;
-            if next.is_empty()
-                || encoding::decode_key(&mut next)? != (tag, WireType::LengthDelimited)
-            {
-                break;
-            }
-            decode_len_delimited(&mut next)?;
-            *buf = next;
+        while !ends(buf)? {
+            encoding::decode_key(buf)?;
+            decode_len_delimited(buf)?;
         }
         let run = &first[..first.len() - buf.len()];
         if self.shared.is_none() && self.pairs.is_empty() {

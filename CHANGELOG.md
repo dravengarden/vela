@@ -107,9 +107,11 @@ shares one lockstep version.
 - Reading a stored record no longer copies it. Compressing a segment and every
   query that parses records needs less CPU time.
 - The resource and scope of a log or trace request are decoded and redacted once, not
-  for every request that repeats them. Log ingest with attributes needs about 20% less
-  CPU time. Metric ingest needs about 40% less, as more seals are merged at a time and
-  fewer rows twice.
+  for every request that repeats them, and one pass over a text finds whether any
+  redaction rule can apply to it. Ingest needs about 25% less CPU time for logs with
+  attributes, 45% less for plain texts, and 12% less for spans.
+- Metric ingest needs about 55% less CPU time. More seals are merged at a time, so that
+  fewer rows are merged twice, and no step copies the rows or the labels of a series.
 
 ### Removed
 

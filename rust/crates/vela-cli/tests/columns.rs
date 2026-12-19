@@ -96,6 +96,14 @@ fn record(random: &mut Random, i: u64, special: bool) -> LogRecord {
     if random.below(3) == 0 {
         rec.attributes.insert("mixed".into(), random.value());
     }
+    // A text of digits, and the integer that is stored as the same number.
+    let number = 1000 + i / 8 * 2;
+    let digits = if random.below(2) == 0 {
+        json!(number.to_string())
+    } else {
+        json!(number / 2)
+    };
+    rec.attributes.insert("digits".into(), digits);
     for key in ["rare.one", "rare.two"] {
         if random.below(60) == 0 {
             rec.attributes.insert(key.into(), random.value());
@@ -171,15 +179,102 @@ fn plans() -> Vec<PhysicalPlan> {
         json!({"fields": {"ts": int("ts_ms"), "a": int("attributes.status")}, "select": "a == 503",
             "reduce": {"first": {"op": "min", "expr": "ts"}, "last": {"op": "max", "expr": "ts"}, "sum": {"op": "sum", "expr": "a"}}}),
         json!({"fields": {"a": string("attributes.cache")}, "group_by": ["a"], "reduce": count, "windows": windows, "evaluation_ms": evaluation}),
+        json!({"fields": {"d": {"attr": "attributes.digits", "type": "string", "invalid": "default", "default": "int"}},
+            "group_by": ["d"], "max_groups": 1024, "reduce": count}),
+        json!({"fields": {"d": {"attr": "attributes.digits", "type": "int", "invalid": "exclude"}},
+            "group_by": ["d"], "max_groups": 1024, "reduce": count}),
         json!({"fields": {"x": string("attributes.never")}, "group_by": ["x"], "reduce": count}),
         json!({"fields": {"o": {"attr": "attributes.otel.span", "type": "string"}}, "reduce": count}),
     ]
     .into_iter()
+    .chain(predicates())
     .map(|mut plan| {
         plan["version"] = json!(1);
         vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap()
     })
     .collect()
+}
+
+/// Predicates that one field can fail, with fields beside it that can and that
+/// cannot be missing or invalid.
+fn predicates() -> Vec<Value> {
+    let count = json!({"n": {"op": "count"}});
+    let field = |attr: &str, kind: &str, policy: &str| {
+        let mut field = json!({"attr": attr, "type": kind});
+        if policy == "default" {
+            let default = match kind {
+                "string" => json!("v1"),
+                "bool" => json!(false),
+                "double" => json!(3.0),
+                _ => json!(3),
+            };
+            field["default"] = default;
+        }
+        for member in ["missing", "invalid"] {
+            if policy != "unknown" {
+                field[member] = json!(policy);
+            }
+        }
+        field
+    };
+    let mut plans = Vec::new();
+    for policy in ["unknown", "exclude", "default"] {
+        for (attr, kind, select) in [
+            ("attributes.mixed", "string", "m == 'v2'"),
+            ("attributes.mixed", "string", "m != 'v2'"),
+            ("attributes.mixed", "string", "m >= 'v' && m < 'v3'"),
+            ("attributes.mixed", "int", "m == 2"),
+            ("attributes.mixed", "double", "m > 0.5"),
+            ("attributes.mixed", "bool", "m == true"),
+            ("attributes.cache", "string", "m == 'none'"),
+            ("attributes.never", "string", "m == 'none'"),
+            ("attributes.rare.one", "string", "m <= 'v'"),
+            ("attributes.span_id", "string", "m == '0000000000000007'"),
+            (
+                "trace_id",
+                "string",
+                "m == '00000000000000000000000000000007'",
+            ),
+            ("msg", "string", "m > 'GET /cart/1'"),
+            ("msg", "string", "m.contains('cart/1')"),
+            (
+                "attributes.mixed",
+                "string",
+                "m.startsWith('v') && !(m == 'v1')",
+            ),
+            (
+                "attributes.mixed",
+                "string",
+                "m.startsWith('v') && m.endsWith('1')",
+            ),
+            (
+                "attributes.cache",
+                "string",
+                "m.contains('s') && m != 'bypass'",
+            ),
+            ("event_name", "string", "m == 'otel.span'"),
+        ] {
+            let m = field(attr, kind, policy);
+            plans.push(json!({"fields": {"m": m}, "select": select, "reduce": count}));
+            let service = field("service", "string", policy);
+            let level = field("level", "string", policy);
+            plans.push(
+                json!({"fields": {"l": level, "m": m, "s": service}, "group_by": ["s"],
+                "select": format!("{select} && l != 'info'"), "reduce": count}),
+            );
+            let other = field("attributes.rare.two", "string", "unknown");
+            plans.push(json!({"fields": {"m": m, "o": other}, "select": select, "reduce": count}));
+            // The tested value is used once more, or beside a count that is not.
+            plans.push(
+                json!({"fields": {"m": m}, "select": select, "group_by": ["m"], "reduce": count}),
+            );
+            plans.push(
+                json!({"fields": {"m": m, "s": service}, "select": select, "group_by": ["s"],
+                "reduce": {"n": {"op": "count"}, "top": {"op": "max", "expr": "m"}}}),
+            );
+        }
+    }
+    plans
 }
 
 fn specs() -> Vec<QuerySpec> {
@@ -339,7 +434,12 @@ fn outputs(dir: &std::path::Path, plans: &[PhysicalPlan], pace: &Pacer) -> Vec<V
     for (number, spec) in specs().iter().enumerate() {
         for (at, plan) in plans.iter().enumerate() {
             // Not every combination.
-            if number > 3 && (number + at) % 5 != 0 {
+            let step = if at < plans.len() - predicates().len() {
+                5
+            } else {
+                23
+            };
+            if number > [3, 0][usize::from(step > 5)] && (number + at) % step != 0 {
                 continue;
             }
             let output = filtered_scan(dir, plan, pace, spec).unwrap();

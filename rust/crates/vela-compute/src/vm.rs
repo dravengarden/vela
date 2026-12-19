@@ -95,16 +95,30 @@ pub enum Code {
 }
 use Code as C;
 use Scalar as S;
-fn compare(c: C, a: &S, b: &S) -> S {
-    S::Bool(match c {
+fn compare_order<T: PartialOrd + ?Sized>(c: C, a: &T, b: &T) -> Option<bool> {
+    Some(match c {
         C::Eq => a == b,
         C::Ne => a != b,
         C::Lt => a < b,
         C::Le => a <= b,
         C::Gt => a > b,
         C::Ge => a >= b,
-        _ => return S::Error,
+        _ => return None,
     })
+}
+fn compare_text(c: C, a: &str, b: &str) -> Option<bool> {
+    Some(match c {
+        C::Starts => a.starts_with(b),
+        C::Ends => a.ends_with(b),
+        C::Contains => a.contains(b),
+        _ => return compare_order(c, a, b),
+    })
+}
+fn compare(c: C, a: &S, b: &S) -> S {
+    if let (S::String(a), S::String(b)) = (a, b) {
+        return compare_text(c, a, b).map_or(S::Error, S::Bool);
+    }
+    compare_order(c, a, b).map_or(S::Error, S::Bool)
 }
 fn time(n: i128, stamp: bool) -> S {
     if stamp && (-62_135_596_800_000_000_000..253_402_300_800_000_000_000).contains(&n) {
@@ -197,6 +211,15 @@ impl Program {
                         false
                     }
                 }
+                Apply(c @ (C::Starts | C::Ends | C::Contains), a, b) => {
+                    match (&code[a as usize], &code[b as usize]) {
+                        (Load(slot), Const(v @ S::String(_))) => {
+                            tests.push(Test(*slot, c, v.clone()));
+                            true
+                        }
+                        _ => false,
+                    }
+                }
                 _ => false,
             }
         }
@@ -217,6 +240,46 @@ impl Program {
             dependencies,
         }
     }
+    /// Whether a part of this only depends on one slot.
+    #[must_use]
+    pub fn tests_slot(&self, slot: usize) -> bool {
+        self.tests.iter().any(|test| usize::from(test.0) == slot)
+    }
+    /// Whether the tests of a slot hold for a value. This is false for every row
+    /// that has a value for which they do not. For one for which they do, the
+    /// other slots decide. `None` for what is not a value.
+    #[must_use]
+    pub fn test(&self, slot: usize, value: &S) -> Option<bool> {
+        value.ty()?;
+        Some(self.tests.iter().all(|Test(id, c, constant)| {
+            usize::from(*id) != slot || compare(*c, value, constant) != S::Bool(false)
+        }))
+    }
+    /// [`Self::test`] for an integer in a slot for integers.
+    #[must_use]
+    pub fn test_int(&self, slot: usize, value: i64) -> bool {
+        self.tests.iter().all(|Test(id, c, constant)| {
+            let S::Int(constant) = constant else {
+                return true;
+            };
+            usize::from(*id) != slot || compare_order(*c, &value, constant) != Some(false)
+        })
+    }
+    /// [`Self::test`] for a text in a slot for strings, which is not copied.
+    #[must_use]
+    pub fn test_text(&self, slot: usize, value: &str) -> Option<bool> {
+        if value.len() > MAX_TEXT {
+            return None;
+        }
+        Some(self.tests.iter().all(|Test(id, c, constant)| {
+            usize::from(*id) != slot
+                || match constant {
+                    S::String(constant) => compare_text(*c, value, constant) != Some(false),
+                    _ => true,
+                }
+        }))
+    }
+    #[must_use]
     pub fn eval(&self, row: &RowSlots, regs: &mut Registers) -> S {
         self.eval_bound(row, regs, 0)
     }

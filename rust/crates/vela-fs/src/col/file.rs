@@ -19,6 +19,7 @@ use crate::raw::crc32c::crc32c;
 use crate::raw::fold::Map;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::OnceLock;
 
 const MAGIC: &[u8; 4] = b"VLC1";
 const END: &[u8; 8] = b"VLC1END\0";
@@ -158,6 +159,9 @@ pub(crate) struct Footer {
     pub(crate) blocks: Vec<(Counted, Parts)>,
     catalog: Option<Chunk>,
     pub(crate) raw_len: u64,
+    /// [`Self::defined`] by the id, once a plan needed it. `None` if a line is
+    /// not a definition.
+    pub(crate) parsed: OnceLock<Option<crate::compute::columns::Definitions>>,
 }
 
 // Writing.
@@ -770,6 +774,7 @@ impl Footer {
         Ok(Self {
             services,
             definitions,
+            parsed: OnceLock::new(),
             defined,
             names,
             paths,
@@ -791,7 +796,9 @@ impl Footer {
     /// About how much memory this takes.
     pub(crate) fn size(&self) -> usize {
         let texts = self.services.iter().map(String::len);
-        let texts = texts.chain(self.definitions.iter().map(|text| text.len()));
+        // Once parsed, a definition takes a few times its text.
+        let parsed = self.definitions.iter().map(|text| text.len() * 8 + 512);
+        let texts = texts.chain(parsed);
         let texts = texts.chain(self.names.iter().map(|name| name.text.len()));
         let texts = texts.chain(self.paths.keys().map(|path| path.len()));
         let blocks = self.blocks.iter().map(|(counted, parts)| {

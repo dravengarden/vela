@@ -315,7 +315,18 @@ fn unpack_bits(bytes: &[u8], count: usize, width: u32, least: u64) -> io::Result
     }
     let mask = u64::MAX >> (64 - width);
     let mut all = Vec::with_capacity(count);
-    for number in 0..count {
+    // The numbers whose bits are in the 8 bytes from that of their first one, as
+    // far as there are 8.
+    let whole = match bytes.len().checked_sub(8) {
+        Some(end) if width <= 57 => count.min((end * 8 + 7) / width as usize + 1),
+        _ => 0,
+    };
+    all.extend((0..whole).map(|number| {
+        let bit = number * width as usize;
+        let word = bytes[bit / 8..].first_chunk().expect("8 bytes follow");
+        (u64::from_le_bytes(*word) >> (bit % 8) & mask).wrapping_add(least)
+    }));
+    for number in whole..count {
         let bit = number * width as usize;
         let mut word = [0_u8; 16];
         let rest = &bytes[bit / 8..];
@@ -383,7 +394,7 @@ mod tests {
             state = crate::bloom::splitmix64(state);
             state
         };
-        for count in [0, 1, 2, 3, 100, 5_000] {
+        for count in [0, 1, 2, 3, 7, 8, 9, 17, 100, 5_000] {
             for width in 0..=64 {
                 let mask = u64::MAX.checked_shr(64 - width).unwrap_or(0);
                 let all: Vec<u64> = (0..count).map(|_| random() & mask).collect();

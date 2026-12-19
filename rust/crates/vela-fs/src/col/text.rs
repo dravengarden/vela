@@ -364,14 +364,10 @@ fn read_nested(input: &mut Source<'_>, count: usize, depth: u8) -> io::Result<Te
 
 fn read_codes(input: &mut Source<'_>, count: usize, size: usize) -> io::Result<Vec<u32>> {
     let codes = read_numbers(input, count, None)?;
-    codes
-        .into_iter()
-        .map(|code| {
-            (code < size as u64)
-                .then_some(code as u32)
-                .ok_or_else(damaged)
-        })
-        .collect()
+    if codes.iter().max().is_some_and(|&most| most >= size as u64) {
+        return Err(damaged());
+    }
+    Ok(codes.into_iter().map(|code| code as u32).collect())
 }
 
 fn read_template(

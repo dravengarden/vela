@@ -13,12 +13,15 @@ pub struct Population {
 }
 impl Population {
     pub(crate) fn observe(&mut self, v: &S) {
-        self.matched += 1;
+        self.observe_many(v, 1);
+    }
+    fn observe_many(&mut self, v: &S, n: u64) {
+        self.matched += n;
         match v {
-            S::Excluded => self.excluded += 1,
-            S::Double(n) if !n.is_finite() => self.unknown += 1,
-            _ if v.ty().is_none() => self.unknown += 1,
-            _ => self.valid += 1,
+            S::Excluded => self.excluded += n,
+            S::Double(x) if !x.is_finite() => self.unknown += n,
+            _ if v.ty().is_none() => self.unknown += n,
+            _ => self.valid += n,
         }
     }
     fn merge(&mut self, p: Self) {
@@ -26,12 +29,6 @@ impl Population {
         self.valid += p.valid;
         self.excluded += p.excluded;
         self.unknown += p.unknown;
-    }
-    fn times(&mut self, n: u64) {
-        self.matched *= n;
-        self.valid *= n;
-        self.excluded *= n;
-        self.unknown *= n;
     }
 }
 #[derive(Default, Serialize)]
@@ -90,8 +87,12 @@ impl State {
         }
     }
     pub(crate) fn add(&mut self, op: Op, t: u64, v: S, bounds: &[f64]) {
+        self.add_many(op, t, v, bounds, 1);
+    }
+    /// [`Self::add`] for `count` equal values, of which no sum depends on the order.
+    fn add_many(&mut self, op: Op, t: u64, v: S, bounds: &[f64], count: u64) {
         let before = self.pop.valid;
-        self.pop.observe(&v);
+        self.pop.observe_many(&v, count);
         if self.pop.valid == before {
             return;
         }
@@ -103,10 +104,17 @@ impl State {
                     S::Int(i) => bounds.partition_point(|b| (b.floor() as i128) < i128::from(i)),
                     _ => unreachable!(),
                 };
-                self.buckets[index] += 1;
+                self.buckets[index] += count;
             }
-            (Op::CountIf, S::Bool(b)) => self.fold(op, t, S::Int(i64::from(b))),
+            (Op::CountIf, S::Bool(b)) => self.count(op, t, i64::from(b), count),
+            (Op::Count, S::Int(one)) => self.count(op, t, one, count),
             (_, v) => self.fold(op, t, v),
+        }
+    }
+    fn count(&mut self, op: Op, t: u64, one: i64, count: u64) {
+        match i64::try_from(count).ok().and_then(|n| one.checked_mul(n)) {
+            Some(all) => self.fold(op, t, S::Int(all)),
+            None => self.failed = true,
         }
     }
     pub(crate) fn scalar(&self, op: Op) -> S {
@@ -176,33 +184,6 @@ fn merge(plan: &PhysicalPlan, target: &mut Group, from: Group) {
                 a.add_exact(n);
             } else if let Some(v) = b.value {
                 a.fold(r.op, b.time, v);
-            }
-        }
-    }
-}
-/// Turn the state after one row into that after `n` rows like it.
-fn times(plan: &PhysicalPlan, group: &mut Group, n: u64) {
-    for window in group {
-        for pop in window.qualified.iter_mut().chain(&mut window.post) {
-            pop.times(n);
-        }
-        for (state, r) in window
-            .reductions
-            .iter_mut()
-            .zip(plan.logical.plan.reduce.values())
-        {
-            state.pop.times(n);
-            for bucket in &mut state.buckets {
-                *bucket *= n;
-            }
-            if matches!(r.op, Op::Count | Op::CountIf)
-                && let Some(S::Int(one)) = state.value
-            {
-                state.value = i64::try_from(n)
-                    .ok()
-                    .and_then(|n| one.checked_mul(n))
-                    .map(S::Int);
-                state.failed |= state.value.is_none();
             }
         }
     }
@@ -299,8 +280,8 @@ impl<'a> Engine<'a> {
             values: vec![],
         }
     }
-    fn rejected(&mut self, t: u64, value: &S) {
-        self.selection.observe(value);
+    fn rejected(&mut self, t: u64, value: &S, count: u64) {
+        self.selection.observe_many(value, count);
         if *value != S::Excluded {
             for (index, &(start, end)) in self.plan.logical.ranges.values().enumerate() {
                 if (start..=end).contains(&t) {
@@ -310,6 +291,15 @@ impl<'a> Engine<'a> {
         }
     }
     pub fn push(&mut self, t: u64, row: &mut RowSlots) {
+        self.push_weighted(t, row, 1);
+    }
+    /// [`Self::push`] for `n` equal rows, when the engine [ignores](Self::ignores_time)
+    /// their times.
+    pub fn push_many(&mut self, t: u64, row: &mut RowSlots, n: u64) {
+        debug_assert!(n == 1 || self.ignores_time());
+        self.push_weighted(t, row, n);
+    }
+    fn push_weighted(&mut self, t: u64, row: &mut RowSlots, n: u64) {
         let p = self.plan;
         if !p.intersects(t, t) {
             return;
@@ -331,14 +321,14 @@ impl<'a> Engine<'a> {
         {
             let policy = if *slot == S::Missing {
                 missing |= 1 << i;
-                drift.missing += 1;
+                drift.missing += n;
                 b.missing
             } else {
-                *slot = slot.clone().typed(b.ty);
+                *slot = std::mem::replace(slot, S::Missing).typed(b.ty);
                 if *slot != S::Invalid {
                     continue;
                 }
-                drift.invalid += 1;
+                drift.invalid += n;
                 b.invalid
             };
             match policy {
@@ -352,7 +342,7 @@ impl<'a> Engine<'a> {
                 S::Bool(true) => {}
                 S::Bool(false) => return,
                 v => {
-                    self.rejected(t, &v);
+                    self.rejected(t, &v, n);
                     return;
                 }
             }
@@ -370,11 +360,11 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.reduce(t, row, missing);
+        self.reduce(t, row, missing, n);
     }
     fn expire(&mut self, t: u64) {
         while let Some((time, row, missing)) = self.tracker.expire(t) {
-            self.reduce(time, &row, missing);
+            self.reduce(time, &row, missing, 1);
         }
     }
 
@@ -403,20 +393,6 @@ impl<'a> Engine<'a> {
                 .values()
                 .all(|r| !matches!(r.op, Op::First | Op::Last))
     }
-    /// [`Self::push`] for `n` equal rows.
-    pub fn push_many(&mut self, t: u64, row: &mut RowSlots, n: u64) {
-        let mut one = Engine::new(self.plan);
-        one.push(t, row);
-        one.selection.times(n);
-        for drift in &mut one.drift {
-            drift.missing *= n;
-            drift.invalid *= n;
-        }
-        for group in one.groups.values_mut().chain(&mut one.overflow) {
-            times(self.plan, group, n);
-        }
-        self.append(one);
-    }
     pub fn append(&mut self, other: Self) {
         assert!(std::ptr::eq(self.plan, other.plan) && self.mergeable());
         self.selection.merge(other.selection);
@@ -433,18 +409,18 @@ impl<'a> Engine<'a> {
             merge(p, self.overflow.get_or_insert_with(|| group(p)), g);
         }
     }
-    fn reduce(&mut self, t: u64, row: &RowSlots, missing: u64) {
+    fn reduce(&mut self, t: u64, row: &RowSlots, missing: u64, count: u64) {
         let p = self.plan;
         let mut key = Key(Vec::with_capacity(p.keys.len()));
         for &i in &p.keys {
             let v = &row.0[i as usize];
             if v.ty().is_none() {
-                self.rejected(t, v);
+                self.rejected(t, v, count);
                 return;
             }
             key.0.push(v.clone());
         }
-        self.selection.observe(&S::Bool(true));
+        self.selection.observe_many(&S::Bool(true), count);
         self.values.clear();
         for r in &p.reductions {
             self.values.push(r.as_ref().map_or(S::Int(1), |expr| {
@@ -476,7 +452,7 @@ impl<'a> Engine<'a> {
                 .enumerate()
             {
                 let old = s.pop;
-                s.add(r.op, t, v.clone(), &r.bounds);
+                s.add_many(r.op, t, v.clone(), &r.bounds, count);
                 if old.unknown != s.pop.unknown {
                     unknown |= 1 << i;
                 }
@@ -489,13 +465,14 @@ impl<'a> Engine<'a> {
             let n = p.reductions.len();
             let mask = (1_u64 << n) - 1;
             let observe = |pop: &mut Population, deps: u64| {
-                pop.observe(&if unknown & deps != 0 {
+                let joint = if unknown & deps != 0 {
                     S::Error
                 } else if excluded & deps != 0 {
                     S::Excluded
                 } else {
                     S::Bool(true)
-                });
+                };
+                pop.observe_many(&joint, count);
             };
             for ((pop, qualified), expr) in states
                 .post

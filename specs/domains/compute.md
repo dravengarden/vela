@@ -50,6 +50,9 @@ trees for unreferenced fields:
   grouping keys preserve exact missing/invalid semantics, and reducers are
   associative; otherwise feed ordered projected `RowSlots` preserving
   global group admission and overflow accounting.
+- Drop a row in a column before its projection only if the predicate rejects it
+  for a valid value of the only field that can be missing or invalid, so that
+  no count of missing, invalid, unknown or excluded rows changes.
 - For pure `MetricPlanV1` `sum|count|avg|min|max` over `rate|increase|*_over_time`
   of a single `select` node (excluding subqueries, binary joins, histograms,
   and classic `le`-labeled counter buckets), fuse evaluation in bounded

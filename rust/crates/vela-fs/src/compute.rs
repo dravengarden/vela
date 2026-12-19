@@ -1,7 +1,7 @@
 //! Offline scans. Index hints are necessary conditions only. No substring
 //! test is sound for arbitrary escaped JSON keys or values.
 mod catalog;
-mod columns;
+pub(crate) mod columns;
 mod project;
 use super::{
     FsError, MetaTrust, TaggedFile,

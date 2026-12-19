@@ -887,14 +887,20 @@ impl Values {
             }
         })
     }
+    /// The texts, if all values are texts that are stored as such.
+    pub(crate) fn texts(&self) -> Option<&Texts> {
+        self.plain
+            .as_ref()
+            .filter(|_| self.kinds == Ok(0) && self.near.is_none())
+    }
+    /// Where an integer is, if all are.
+    pub(crate) fn integers(&self) -> Option<impl Fn(usize) -> i64 + '_> {
+        matches!(self.kinds, Ok(1)).then_some(|at: usize| unzigzag(self.ints[at]))
+    }
     /// A small number for a value, which no other value of the column has, or
     /// an integer that has none.
     pub(crate) fn code(&self, at: usize) -> Result<u32, u64> {
         let (kind, at) = self.place(at);
-        let plain = self
-            .plain
-            .as_ref()
-            .map_or(0, |texts| texts.distinct.len() as u32);
         match kind {
             0 => match &self.plain {
                 Some(plain) => Ok(2 + plain.code(at)),
@@ -902,7 +908,11 @@ impl Values {
             },
             1 => Err(self.ints[at]),
             2 | 3 => Ok(u32::from(kind == 3)),
-            _ => Ok(2 + plain + self.other.as_ref().map_or(0, |other| other.code(at))),
+            _ => {
+                let plain = self.plain.as_ref();
+                let plain = plain.map_or(0, |texts| texts.distinct.len() as u32);
+                Ok(2 + plain + self.other.as_ref().map_or(0, |other| other.code(at)))
+            }
         }
     }
     /// Distinct codes of [`Self::code`].

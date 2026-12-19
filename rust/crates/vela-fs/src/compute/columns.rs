@@ -11,10 +11,11 @@ use crate::col::file::{Footer, Reader};
 use crate::col::shred::{Column, ColumnId, Got, Part, Places, SPAN, Value, Values};
 use crate::col::text::Texts;
 use crate::prefilter::IgnoreCase;
+use crate::raw::fold::{Map, State};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use vela_compute::{Pacer, PhysicalPlan, RowSlots, Scalar as S};
+use vela_compute::{Pacer, PhysicalPlan, RowSlots, Scalar as S, Type};
 use vela_core::{Line, QuerySpec, Severity, classify, compact, severity_from_number};
 
 /// Combinations of two values up to this are numbered without hashing.
@@ -70,13 +71,26 @@ pub(super) struct Columnar<'a> {
     origins: Vec<Origin>,
     equal: Vec<(Origin, &'a str)>,
     contains: Option<IgnoreCase>,
+    decisive: Option<Decisive>,
     /// The definition of each id.
-    definitions: HashMap<u64, Definition>,
+    definitions: &'a Definitions,
     reader: Reader,
 }
 
+/// The only field of a plan that can be missing or invalid, if the predicate
+/// tests its value alone. A record that fails a test changes nothing.
+struct Decisive {
+    slot: usize,
+    ty: Type,
+    /// The plan has no other use for it, so records that pass are alike.
+    only: bool,
+}
+
+pub(crate) type Definitions = Map<u64, Definition>;
+
 /// What the records with one definition have because of it.
-struct Definition {
+#[derive(Debug)]
+pub(crate) struct Definition {
     number: u32,
     service: String,
     fields: BTreeMap<String, serde_json::Value>,
@@ -118,6 +132,7 @@ fn parse(bytes: &[u8]) -> io::Result<serde_json::Value> {
 /// A value as decoding its line gives it.
 enum Decoded<'a> {
     Text(Cow<'a, str>),
+    Int(i64),
     Other(serde_json::Value),
 }
 impl<'a> Decoded<'a> {
@@ -125,7 +140,7 @@ impl<'a> Decoded<'a> {
         Ok(match value {
             Got::Digits(number) => Self::Text(number.to_string().into()),
             Got::Value(Value::Text(bytes)) => Self::Text(text(bytes)?.into()),
-            Got::Value(Value::Int(number)) => Self::Other(number.into()),
+            Got::Value(Value::Int(number)) => Self::Int(number),
             Got::Value(Value::Bool(bool)) => Self::Other(bool.into()),
             Got::Value(Value::Float(bytes) | Value::Json(bytes)) => match parse(bytes)? {
                 serde_json::Value::String(text) => Self::Text(text.into()),
@@ -136,6 +151,7 @@ impl<'a> Decoded<'a> {
     fn scalar(&self) -> S {
         match self {
             Self::Text(text) => S::text(text),
+            Self::Int(number) => S::Int(*number),
             Self::Other(value) => S::from_json(value),
         }
     }
@@ -143,6 +159,7 @@ impl<'a> Decoded<'a> {
     fn message(self) -> Cow<'a, str> {
         match self {
             Self::Text(text) => text,
+            Self::Int(number) => number.to_string().into(),
             Self::Other(serde_json::Value::Null) => "".into(),
             Self::Other(value) => value.to_string().into(),
         }
@@ -166,25 +183,29 @@ impl Cells<'_> {
     /// Equal numbers for equal values of these rows, and 0 for none. Rows can
     /// have another number in spite of an equal value.
     fn codes(&self, rows: &[u32]) -> Vec<u32> {
-        let mut known: HashMap<u64, u32> = HashMap::new();
-        rows.iter()
-            .map(|&row| {
-                let Some(at) = self.places.get(row as usize) else {
-                    return 0;
-                };
-                match self.data {
-                    Data::Texts(texts) => texts.code(at) + 1,
-                    Data::Values(values) => match values.code(at) {
-                        Ok(code) => code + 1,
-                        // Numbers, which have no dictionary.
-                        Err(number) => {
-                            let next = values.codes() + known.len() as u32 + 1;
-                            *known.entry(number).or_insert(next)
-                        }
-                    },
+        let places = rows.iter().map(|&row| self.places.get(row as usize));
+        match self.data {
+            Data::Texts(texts) => match (&*self.places, &texts.codes) {
+                (Places::All, Some(codes)) => {
+                    rows.iter().map(|&row| codes[row as usize] + 1).collect()
                 }
-            })
-            .collect()
+                _ => places
+                    .map(|at| at.map_or(0, |at| texts.code(at) + 1))
+                    .collect(),
+            },
+            Data::Values(values) => {
+                let mut known: Map<u64, u32> = Map::default();
+                let mut code = |at| match values.code(at) {
+                    Ok(code) => code + 1,
+                    // Numbers, which have no dictionary.
+                    Err(number) => {
+                        let next = values.codes() + known.len() as u32 + 1;
+                        *known.entry(number).or_insert(next)
+                    }
+                };
+                places.map(|at| at.map_or(0, &mut code)).collect()
+            }
+        }
     }
 
     /// Drop those rows whose value fails `test`, which runs once for each
@@ -195,24 +216,44 @@ impl Cells<'_> {
         missing: bool,
         mut test: impl FnMut(Decoded<'_>) -> bool,
     ) -> io::Result<()> {
-        let codes = self.codes(rows);
         let mut known: Vec<Option<bool>> = Vec::new();
         let mut result = Ok(());
-        let mut at = 0;
+        let mut check = |at: usize| match self.data.get(at) {
+            Ok(value) => test(value),
+            Err(err) => {
+                result = Err(err);
+                false
+            }
+        };
+        if let Data::Texts(texts) = self.data {
+            known.resize(texts.distinct.len(), None);
+            let mut check = |at, code: u32| *known[code as usize].get_or_insert_with(|| check(at));
+            if let (Places::All, Some(codes)) = (&*self.places, &texts.codes) {
+                rows.retain(|&row| check(row as usize, codes[row as usize]));
+            } else {
+                rows.retain(|&row| {
+                    let at = self.places.get(row as usize);
+                    at.map_or(missing, |at| check(at, texts.code(at)))
+                });
+            }
+            return result;
+        }
+        let Data::Values(values) = self.data else {
+            unreachable!()
+        };
         rows.retain(|&row| {
-            let code = codes[at] as usize;
-            at += 1;
+            let Some(at) = self.places.get(row as usize) else {
+                return missing;
+            };
+            // A number is as fast to test as to look up.
+            let Ok(code) = values.code(at) else {
+                return check(at);
+            };
+            let code = code as usize;
             if known.len() <= code {
                 known.resize(code + 1, None);
             }
-            *known[code].get_or_insert_with(|| match self.get(row as usize) {
-                Ok(Some(value)) => test(value),
-                Ok(None) => missing,
-                Err(err) => {
-                    result = Err(err);
-                    false
-                }
-            })
+            *known[code].get_or_insert_with(|| check(at))
         });
         result
     }
@@ -233,7 +274,11 @@ impl Block {
     fn cells(&self, id: ColumnId) -> Option<Cells<'_>> {
         let (places, data) = match self.column(id)? {
             Column::Texts(places, texts) => (places, Data::Texts(texts)),
-            Column::Values(places, values) => (places, Data::Values(values)),
+            Column::Values(places, values) => (
+                places,
+                // The common column of texts is told apart once, not for each row.
+                values.texts().map_or(Data::Values(values), Data::Texts),
+            ),
             _ => return None,
         };
         Some(Cells {
@@ -242,7 +287,12 @@ impl Block {
         })
     }
     fn number(&self, part: Part, row: usize) -> Option<u64> {
-        match self.column((part, 0))? {
+        self.numbers(part)(row)
+    }
+    /// [`Self::number`] for many rows.
+    fn numbers(&self, part: Part) -> impl Fn(usize) -> Option<u64> + '_ {
+        let column = self.column((part, 0));
+        move |row| match column? {
             Column::Numbers(all) => Some(all[row]),
             Column::Optional(places, all) => places.get(row).map(|at| all[at]),
             _ => None,
@@ -268,26 +318,39 @@ impl Block {
 
     /// The event name that a compact record leaves out.
     fn implied_event(&self, row: usize) -> bool {
-        self.number(Part::Compact, row)
-            .is_some_and(|mask| mask & u64::from(compact::EVENT) != 0)
+        self.implied_events()(row)
+    }
+    fn implied_events(&self) -> impl Fn(usize) -> bool + '_ {
+        let masks = self.numbers(Part::Compact);
+        move |row| masks(row).is_some_and(|mask| mask & u64::from(compact::EVENT) != 0)
     }
 
     fn level(&self, row: usize) -> Severity {
-        if let Some(number) = self.number(Part::Severity, row).filter(|&n| n > 0) {
-            return severity_from_number(number as u8);
+        self.levels()(row)
+    }
+    fn levels(&self) -> impl Fn(usize) -> Severity + '_ {
+        let numbers = self.numbers(Part::Severity);
+        let texts = self.column((Part::SeverityText, 0));
+        move |row| {
+            if let Some(number) = numbers(row).filter(|&n| n > 0) {
+                return severity_from_number(number as u8);
+            }
+            let Some(Column::Texts(places, texts)) = texts else {
+                return Severity::Info;
+            };
+            let text = places.get(row).map(|at| texts.get(at));
+            text.and_then(|text| std::str::from_utf8(text).ok())
+                .and_then(|text| Severity::parse(&text.to_ascii_lowercase()))
+                .unwrap_or(Severity::Info)
         }
-        let Some(Column::Texts(places, texts)) = self.column((Part::SeverityText, 0)) else {
-            return Severity::Info;
-        };
-        let text = places.get(row).map(|at| texts.get(at));
-        text.and_then(|text| std::str::from_utf8(text).ok())
-            .and_then(|text| Severity::parse(&text.to_ascii_lowercase()))
-            .unwrap_or(Severity::Info)
     }
     /// The time of a row, or one that does as well if it was not read.
     fn ms(&self, row: usize) -> u64 {
-        self.number(Part::Time, row)
-            .map_or(self.first_ms, |ns| ns / 1_000_000)
+        self.times()(row)
+    }
+    fn times(&self) -> impl Fn(usize) -> u64 + '_ {
+        let times = self.numbers(Part::Time);
+        move |row| times(row).map_or(self.first_ms, |ns| ns / 1_000_000)
     }
 }
 
@@ -328,7 +391,7 @@ impl<'a> Columnar<'a> {
         {
             return None;
         }
-        let origins = plan
+        let origins: Vec<Origin> = plan
             .logical
             .plan
             .fields
@@ -348,10 +411,43 @@ impl<'a> Columnar<'a> {
             .iter()
             .map(|(name, value)| Some((Origin::field(footer, name)?, value.as_str())))
             .collect::<Option<_>>()?;
+        let parse = || {
+            let defined = footer.defined.iter().map(|&(_, id, number)| {
+                let line = &footer.definitions[number as usize];
+                Some((u64::from(id), Definition::parse(number, line)?))
+            });
+            defined.collect()
+        };
+        let definitions: &Definitions = footer.parsed.get_or_init(parse).as_ref()?;
+        let types: Vec<Type> = plan.logical.plan.fields.values().map(|b| b.ty).collect();
+        let always_valid = |slot: &usize| {
+            types[*slot] == Type::String
+                && match origins[*slot] {
+                    Origin::Level => true,
+                    Origin::Service => definitions
+                        .values()
+                        .all(|d| d.service.len() <= vela_compute::MAX_TEXT),
+                    _ => false,
+                }
+        };
+        let mut uncertain = (0..types.len()).filter(|slot| !always_valid(slot));
+        let decisive = match (uncertain.next(), uncertain.next(), &plan.predicate) {
+            (Some(slot), None, Some(test)) if plan.track.is_none() && test.tests_slot(slot) => {
+                let used = plan.reductions.iter().flatten().chain(&plan.populations);
+                Some(Decisive {
+                    slot,
+                    ty: types[slot],
+                    only: !plan.keys.iter().any(|&key| usize::from(key) == slot)
+                        && used.fold(0, |all, program| all | program.dependencies) & 1 << slot == 0,
+                })
+            }
+            _ => None,
+        };
         Some(Self {
             footer,
             plan,
             spec,
+            decisive,
             origins,
             equal,
             contains: match spec.contains.as_deref() {
@@ -359,14 +455,7 @@ impl<'a> Columnar<'a> {
                 Some("") => return None,
                 Some(needle) => Some(IgnoreCase::new(needle)),
             },
-            definitions: footer
-                .defined
-                .iter()
-                .map(|&(_, id, number)| {
-                    let line = &footer.definitions[number as usize];
-                    Some((u64::from(id), Definition::parse(number, line)?))
-                })
-                .collect::<Option<_>>()?,
+            definitions,
             reader: blocks.open_columns().ok()?,
         })
     }
@@ -462,10 +551,55 @@ impl<'a> Columnar<'a> {
         {
             return Ok(None);
         }
-        let rows = self.matching(&block, bounds)?;
+        let mut rows = self.matching(&block, bounds)?;
+        let alike = if push.counts() {
+            self.decide(&block, &mut rows)?
+        } else {
+            None
+        };
         let dense = dense && self.same_windows(&block, bounds, &rows);
-        self.push(&block, dense, &rows, push)?;
+        self.push(&block, dense, &rows, alike, push)?;
         Ok(Some(()))
+    }
+
+    /// Drop the rows that the predicate of the plan rejects for the value of
+    /// the decisive field. Returns its slot if the others are alike in it.
+    fn decide(&self, block: &Block, rows: &mut Vec<u32>) -> io::Result<Option<usize>> {
+        let (Some(field), Some(predicate)) = (&self.decisive, &self.plan.predicate) else {
+            return Ok(None);
+        };
+        let (slot, ty) = (field.slot, field.ty);
+        let cells = match self.origins[slot] {
+            Origin::Message => block.cells((Part::Body, 0)),
+            Origin::Trace => block.cells((Part::Trace, 0)),
+            Origin::Span => block.cells((Part::Span, 0)),
+            Origin::Attribute(Some(name)) => block.attribute(name),
+            _ => None,
+        };
+        let Some(cells) = cells else {
+            return Ok(None);
+        };
+        let is_message = self.origins[slot] == Origin::Message;
+        let has_value = |row: &u32| cells.places.get(*row as usize).is_some();
+        let mut alike = field.only && rows.iter().all(has_value);
+        if let Data::Values(values) = cells.data
+            && let Some(integer) = values.integers().filter(|_| ty == Type::Int)
+        {
+            let value = |row: u32| cells.places.get(row as usize).map(&integer);
+            rows.retain(|&row| value(row).is_none_or(|n| predicate.test_int(slot, n)));
+            return Ok(alike.then_some(slot));
+        }
+        cells.retain(rows, true, |value| {
+            let passes = match value {
+                Decoded::Text(text) if ty == Type::String => predicate.test_text(slot, &text),
+                Decoded::Int(_) | Decoded::Other(_) if is_message => None,
+                value => predicate.test(slot, &value.scalar().typed(ty)),
+            };
+            // What has no valid value is left to the policies of the plan.
+            alike &= passes.is_some();
+            passes.unwrap_or(true)
+        })?;
+        Ok(alike.then_some(slot))
     }
 
     /// The rows that match the query.
@@ -473,25 +607,25 @@ impl<'a> Columnar<'a> {
         let spec = self.spec;
         let mut rows: Vec<u32> = (0..block.rows as u32).collect();
         if spec.from_ms.is_some_and(|from| first < from) || spec.to_ms.is_some_and(|to| last > to) {
+            let times = block.times();
             rows.retain(|&row| {
-                let ms = block.ms(row as usize);
+                let ms = times(row as usize);
                 spec.from_ms.is_none_or(|from| ms >= from) && spec.to_ms.is_none_or(|to| ms <= to)
             });
         }
         if let Some(min) = spec.min_level {
-            rows.retain(|&row| block.level(row as usize) >= min);
+            let levels = block.levels();
+            rows.retain(|&row| levels(row as usize) >= min);
         }
         if let Some(want) = &spec.service {
-            let known: HashMap<u64, bool> = self
+            let known: Map<u64, bool> = self
                 .definitions
                 .iter()
                 .map(|(&id, def)| (id, vela_core::service_matches(&def.service, want)))
                 .collect();
             let none = vela_core::service_matches(NO_SERVICE, want);
-            rows.retain(|&row| {
-                let id = block.number(Part::Definition, row as usize);
-                id.map_or(none, |id| known[&id])
-            });
+            let ids = block.numbers(Part::Definition);
+            rows.retain(|&row| ids(row as usize).map_or(none, |id| known[&id]));
         }
         if let Some(code) = &spec.code {
             self.retain(
@@ -504,6 +638,7 @@ impl<'a> Columnar<'a> {
         for (origin, expected) in &self.equal {
             self.retain(block, origin, &mut rows, |value| match value {
                 Decoded::Text(text) => text == *expected,
+                Decoded::Int(number) => number.to_string() == *expected,
                 Decoded::Other(value) => {
                     let json = value.to_string();
                     json == *expected
@@ -531,8 +666,9 @@ impl<'a> Columnar<'a> {
                 let implied = test(Decoded::Text(SPAN.into()));
                 let cells = block.cells((Part::Event, 0));
                 let mut result = Ok(());
+                let is_implied = block.implied_events();
                 rows.retain(|&row| {
-                    if block.implied_event(row as usize) {
+                    if is_implied(row as usize) {
                         return implied;
                     }
                     let value = cells.as_ref().map(|cells| cells.get(row as usize));
@@ -547,9 +683,10 @@ impl<'a> Columnar<'a> {
                 return result;
             }
             Origin::Defined(name) => {
-                let mut known: HashMap<u64, bool> = HashMap::new();
+                let mut known: Map<u64, bool> = Map::default();
+                let ids = block.numbers(Part::Definition);
                 rows.retain(|&row| {
-                    let Some(id) = block.number(Part::Definition, row as usize) else {
+                    let Some(id) = ids(row as usize) else {
                         return false;
                     };
                     *known.entry(id).or_insert_with(|| {
@@ -595,7 +732,7 @@ impl<'a> Columnar<'a> {
             cells
                 .ok_or_else(damaged)?
                 .retain(&mut hit, false, |value| match value {
-                    Decoded::Other(_) if id.0 != Part::Body => false,
+                    Decoded::Int(_) | Decoded::Other(_) if id.0 != Part::Body => false,
                     value => needle.is_in(value.message().as_bytes()),
                 })?;
             for row in hit {
@@ -619,7 +756,7 @@ impl<'a> Columnar<'a> {
             }
         }
         let implied = needle.is_in(SPAN.as_bytes());
-        let defined: HashMap<u64, bool> = self
+        let defined: Map<u64, bool> = self
             .definitions
             .iter()
             .map(|(&id, definition)| {
@@ -628,13 +765,11 @@ impl<'a> Columnar<'a> {
                 (id, texts.any(|text| needle.is_in(text.as_bytes())))
             })
             .collect();
+        let is_implied = block.implied_events();
+        let ids = block.numbers(Part::Definition);
         rows.retain(|&row| {
             let row = row as usize;
-            found[row]
-                || implied && block.implied_event(row)
-                || block
-                    .number(Part::Definition, row)
-                    .is_some_and(|id| defined[&id])
+            found[row] || implied && is_implied(row) || ids(row).is_some_and(|id| defined[&id])
         });
         Ok(())
     }
@@ -645,6 +780,7 @@ impl<'a> Columnar<'a> {
         block: &Block,
         dense: bool,
         rows: &[u32],
+        alike: Option<usize>,
         push: &mut impl Push,
     ) -> io::Result<()> {
         let fields: Vec<Option<Cells<'_>>> = self
@@ -668,7 +804,7 @@ impl<'a> Columnar<'a> {
             }
             return Ok(());
         }
-        for (row, count) in self.groups(block, &fields, rows) {
+        for (row, count) in self.groups(block, &fields, rows, alike) {
             let row = row as usize;
             self.project(block, &fields, row, &mut slots)?;
             push.many(block.ms(row), &mut slots, count);
@@ -695,32 +831,52 @@ impl<'a> Columnar<'a> {
             if (from <= first && last <= to) || last < from || first > to {
                 return true;
             }
+            let times = block.times();
             let mut rows = rows
                 .iter()
-                .map(|&row| (from..=to).contains(&block.ms(row as usize)));
+                .map(|&row| (from..=to).contains(&times(row as usize)));
             let first = rows.next();
             rows.all(|row| Some(row) == first)
         })
     }
 
     /// One of the rows for each combination of values, and how many rows have
-    /// it, in the order of the first ones.
-    fn groups(&self, block: &Block, fields: &[Option<Cells<'_>>], rows: &[u32]) -> Vec<(u32, u64)> {
+    /// it, in the order of the first ones. The values of the field `alike` are
+    /// not told apart.
+    fn groups(
+        &self,
+        block: &Block,
+        fields: &[Option<Cells<'_>>],
+        rows: &[u32],
+        alike: Option<usize>,
+    ) -> Vec<(u32, u64)> {
         let mut group = vec![0_u32; rows.len()];
         let mut groups = 1;
-        for (origin, cells) in self.origins.iter().zip(fields) {
+        for (slot, (origin, cells)) in self.origins.iter().zip(fields).enumerate() {
+            if alike == Some(slot) {
+                continue;
+            }
             let mut codes = match origin {
-                Origin::Service | Origin::Defined(_) => rows
-                    .iter()
-                    .map(|&row| {
-                        let id = block.number(Part::Definition, row as usize);
-                        id.map_or(0, |id| self.definitions[&id].number + 1)
-                    })
-                    .collect(),
-                Origin::Level => rows
-                    .iter()
-                    .map(|&row| block.level(row as usize) as u32)
-                    .collect(),
+                Origin::Service | Origin::Defined(_) => {
+                    let ids = block.numbers(Part::Definition);
+                    let code =
+                        |id: Option<u64>| id.map_or(0, |id| self.definitions[&id].number + 1);
+                    let mut last = (None, code(None));
+                    rows.iter()
+                        .map(|&row| {
+                            let id = ids(row as usize);
+                            if id != last.0 {
+                                last = (id, code(id));
+                            }
+                            last.1
+                        })
+                        .collect()
+                }
+                Origin::Level => {
+                    let levels = block.levels();
+                    let level = |&row: &u32| levels(row as usize) as u32;
+                    rows.iter().map(level).collect()
+                }
                 _ => match cells {
                     Some(cells) => cells.codes(rows),
                     None if *origin == Origin::Event => vec![0; rows.len()],
@@ -729,8 +885,9 @@ impl<'a> Columnar<'a> {
             };
             let mut size = codes.iter().max().map_or(0, |most| *most as usize + 1);
             if *origin == Origin::Event {
+                let is_implied = block.implied_events();
                 for (code, &row) in codes.iter_mut().zip(rows) {
-                    if block.implied_event(row as usize) {
+                    if is_implied(row as usize) {
                         *code = size as u32;
                     }
                 }
@@ -750,7 +907,7 @@ impl<'a> Columnar<'a> {
                     *group = number(&mut known[*group as usize * size + code as usize]);
                 }
             } else {
-                let mut known = HashMap::with_capacity(rows.len());
+                let mut known = Map::with_capacity_and_hasher(rows.len(), State);
                 for (group, &code) in group.iter_mut().zip(&codes) {
                     *group = number(known.entry((*group, code)).or_insert(u32::MAX));
                 }

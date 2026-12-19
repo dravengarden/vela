@@ -5122,7 +5122,8 @@ fn copies_of_a_series_take_memory_once() {
             let (held, copies, bytes) = w.series_copies();
             assert_eq!((held, copies), (rows, 1));
             let text = bytes - rows * size_of::<Record>();
-            assert!((8 << 10..32 << 10).contains(&text), "{known} {text}");
+            let one = serde_json::to_vec(&copy(0).series).unwrap().len() + 128;
+            assert_eq!(text, one, "{known}");
         };
         takes_once(&w, 1000);
         drop(w);

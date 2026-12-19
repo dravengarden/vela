@@ -343,6 +343,12 @@ impl SeriesInterner {
         Ok((s, identity, false))
     }
 
+    /// Whether there is room for an identity besides `more` bytes of others.
+    fn has_room(&self, identity: &Identity, more: usize) -> bool {
+        let bytes = self.bytes.saturating_add(more);
+        self.count < self.cap && bytes.saturating_add(Self::entry_bytes(identity)) <= self.max_bytes
+    }
+
     /// Retain an admitted identity if within both count and resident-byte caps.
     fn insert_admitted(&mut self, identity: &Arc<Identity>) {
         let eb = Self::entry_bytes(identity);
@@ -2253,8 +2259,9 @@ impl Writer {
             // them is charged for it, as the others share it.
             let mut batch_numbers: Vec<u32> = Vec::new();
             let mut new_series: Vec<(u32, Arc<Identity>)> = Vec::new();
-            // Those to intern, each of them charged once too.
+            // Those to intern, and their memory.
             let mut newly_admitted_ids: BTreeMap<Hash, Arc<Identity>> = BTreeMap::new();
+            let mut interning = 0_usize;
             if let Some(w2) = &mut self.wal2 {
                 w2.encoder.clear_frames();
             }
@@ -2319,9 +2326,11 @@ impl Writer {
                                         .wal2
                                         .as_ref()
                                         .and_then(|w2| w2.encoder.number(&identity.id));
-                                    let new_id = !was_cached
-                                        && !newly_admitted_ids.contains_key(&identity.id);
-                                    let extra_series = if new_id || number.is_none() {
+                                    let new_id = (!was_cached
+                                        && !newly_admitted_ids.contains_key(&identity.id)
+                                        && w.interned.has_room(&identity, interning))
+                                    .then(|| SeriesInterner::entry_bytes(&identity));
+                                    let extra_series = if number.is_none() {
                                         series_mem_bytes(identity.text.len())
                                     } else {
                                         0
@@ -2332,13 +2341,16 @@ impl Writer {
                                         extra_series,
                                         &mut partitions,
                                         pending,
-                                        other_resident,
+                                        other_resident
+                                            .saturating_add(interning)
+                                            .saturating_add(new_id.unwrap_or(0)),
                                         b,
                                     ) {
                                         Ok(bytes) => {
                                             pending = pending.saturating_add(bytes);
                                             next_seq = sequence;
-                                            if new_id {
+                                            if let Some(bytes) = new_id {
+                                                interning = interning.saturating_add(bytes);
                                                 newly_admitted_ids
                                                     .insert(identity.id, Arc::clone(&identity));
                                             }

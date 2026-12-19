@@ -413,7 +413,6 @@ impl<'r, 'a> Reduction<'r, 'a> {
         let counts = self.engine.ignores_time();
         for file in listed.segments {
             let units = file.units(self.p, what, counts);
-            self.indexes += file.blocks().map_or(0, Blocks::size);
             let file = Arc::new(file);
             for (weight, blocks) in units {
                 let file = file.clone();
@@ -436,6 +435,11 @@ impl<'r, 'a> Reduction<'r, 'a> {
         blocks: Option<Range<usize>>,
         what: Scope<'r>,
     ) {
+        // The units of a file follow each other.
+        let held = self.held.last();
+        if !held.is_some_and(|(_, unit)| Arc::ptr_eq(&unit.file, &file)) {
+            self.indexes += file.blocks().map_or(0, Blocks::size);
+        }
         let unit = Unit {
             stream,
             file,

@@ -16,6 +16,8 @@ pub struct Stored {
     /// Its length as JSON, and as a line of a file.
     pub json_bytes: u64,
     pub line_bytes: u64,
+    /// The length of what is kept, which can be the original definition too.
+    kept_bytes: u64,
 }
 
 impl Stored {
@@ -27,12 +29,20 @@ impl Stored {
         } else {
             Arc::new(clean)
         };
-        let json = serde_json::to_vec(&*clean);
+        let json_bytes = |definition: &Definition| {
+            serde_json::to_vec(definition).map_or(u64::MAX, |json| json.len() as u64)
+        };
+        let json = json_bytes(&clean);
         Self {
             service: service_name_from_def(&clean).into(),
             slug: sanitize_service_slug(&service_name_from_def(definition)).into(),
             edits,
-            json_bytes: json.map_or(u64::MAX, |json| json.len() as u64),
+            json_bytes: json,
+            kept_bytes: if Arc::ptr_eq(&clean, definition) {
+                json
+            } else {
+                json.saturating_add(json_bytes(definition))
+            },
             line_bytes: clean.to_line(u32::MAX).len() as u64 + 1,
             definition: clean,
         }
@@ -89,7 +99,7 @@ impl Definitions {
         if !new.is_empty() {
             let mut known = lock();
             for (address, definition, stored) in new {
-                let bytes = stored.json_bytes;
+                let bytes = stored.kept_bytes;
                 if bytes > Self::MAX_BYTES / 64 {
                     continue;
                 }
@@ -169,6 +179,20 @@ mod tests {
             let attributes = &clean.resource.as_ref().unwrap()["attributes"];
             assert_eq!(attributes["host.name"], Value::from(host));
             assert!(stored.contains_key(&(Arc::as_ptr(clean) as usize)));
+        }
+        // What is stored of a definition can be much less than what is kept.
+        let secret = |i: usize| {
+            let mut secret = Definition::service("api");
+            let text = format!("{i}").repeat(2 * Definitions::MAX_BYTES as usize / 64);
+            let resource = secret.resource.as_mut().unwrap();
+            resource.insert("attributes".into(), json!({ "password": text }));
+            Arc::new(secret)
+        };
+        let secrets: Vec<_> = (0..4).map(secret).collect();
+        for secret in &secrets {
+            let stored = known.scrub(&mut [(secret.clone(), ())]);
+            assert!(stored.values().all(|stored| stored.json_bytes < 1000));
+            assert_eq!(Arc::strong_count(secret), 1);
         }
         let known = known.0.lock().unwrap();
         assert!(known.by_address.len() <= Definitions::MAX_ENTRIES);

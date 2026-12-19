@@ -14,6 +14,7 @@ pub(super) use canonical::{Parts, parts};
 use identities::Checker;
 pub(super) use identities::{known, parsed_bytes, series};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io::{Read, Write},
     sync::{
@@ -1302,6 +1303,11 @@ impl Cursor {
         self.finish(allowance).await?;
         Ok(None)
     }
+    /// The canonical bytes of the series of the last row, if they are known.
+    pub(super) fn text(&self) -> Option<&[u8]> {
+        let read = self.selected.is_none() && self.cached_footer.is_none() && self.started;
+        read.then_some(&self.name)
+    }
     /// The next chunk. It has one series, and it is not empty.
     fn next_rows(&mut self) -> io::Result<Option<Vec<Record>>> {
         if self.done {
@@ -2018,7 +2024,7 @@ pub(super) fn write(
     file: u64,
     level: u8,
     space: u64,
-    rows: impl Iterator<Item = io::Result<Record>>,
+    rows: impl Rows,
 ) -> io::Result<Option<Frame>> {
     let slice = Slice::new(Arc::default());
     slice.allowance.start(space);
@@ -2044,6 +2050,10 @@ pub(super) fn write_v2(
 }
 pub(super) trait Rows {
     async fn read_row(&mut self, allowance: &Allowance) -> io::Result<Option<Record>>;
+    /// The canonical bytes of the series of the last row, if they are known.
+    fn text(&self) -> Option<&[u8]> {
+        None
+    }
 }
 impl<I: Iterator<Item = io::Result<Record>>> Rows for I {
     async fn read_row(&mut self, _: &Allowance) -> io::Result<Option<Record>> {
@@ -2121,7 +2131,7 @@ async fn stream_format(
         256
     };
     let mut chunk: Vec<Record> = vec![];
-    let mut previous = None;
+    let mut previous: Option<(Arc<str>, Arc<str>, Vec<u8>)> = None;
     let mut n = 0u64;
     let mut last_series: Option<Arc<Series>> = None;
     let mut checker: Option<Checker> = None;
@@ -2139,8 +2149,13 @@ async fn stream_format(
         }
         let s = &r.sample.series;
         if last_series.as_ref().is_none_or(|a| !Arc::ptr_eq(a, s)) {
-            let key = (s.name.clone(), s.service.clone(), serde_json::to_vec(s)?);
-            if previous.as_ref() != Some(&key) {
+            let text = match rows.text() {
+                Some(text) => Cow::Borrowed(text),
+                None => serde_json::to_vec(s)?.into(),
+            };
+            debug_assert_eq!(*text, *serde_json::to_vec(s)?);
+            if previous.as_ref().is_none_or(|(.., p)| **p != *text) {
+                let key = (s.name.clone(), s.service.clone(), text.into_owned());
                 check(previous.as_ref().is_none_or(|p| p < &key))?;
                 if !chunk.is_empty() {
                     if format == 3 {

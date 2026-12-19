@@ -984,7 +984,6 @@ impl Writer {
                                             .saturating_sub(manifest_room)
                                     });
                                 for (i, rows) in parts.into_values().enumerate() {
-                                    let sorted = merge::sort_records(rows)?;
                                     let frame = super::block::write(
                                         &self.root,
                                         self.access,
@@ -992,7 +991,7 @@ impl Writer {
                                         start_file.checked_add(i as u64 + 1).ok_or_else(invalid)?,
                                         0,
                                         remaining_space,
-                                        sorted.into_iter().map(Ok),
+                                        merge::Sorted::new(&rows)?,
                                     )?
                                     .ok_or_else(invalid)?;
                                     remaining_space = remaining_space.saturating_sub(frame.len);

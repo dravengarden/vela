@@ -1,14 +1,14 @@
 //! One publication per slice. Extra passes are unpublished CLB2 runs.
 use super::{Budget, Frame, Manifest, Record, Writer, boundary, fs, invalid, io};
-use crate::raw::{block, codec::clb3};
+use crate::raw::{block, codec::clb3, fold};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BinaryHeap, hash_map::Entry},
     path::PathBuf,
     sync::Arc,
     task::{Context, Poll, Waker},
 };
-use vela_core::raw::Series;
+use vela_core::raw::{Sample, Series};
 
 pub(super) const DAY: u64 = 86_400_000_000_000;
 /// Inputs of a merge whatever it takes. If that is too much, it fails.
@@ -94,48 +94,121 @@ pub struct Compaction {
     pub deferred: Option<String>,
 }
 
+/// The order of series in a block.
 type Key = (Arc<str>, Arc<str>, Arc<[u8]>);
-fn key(r: &Record) -> io::Result<Key> {
-    let s = &r.sample.series;
-    Ok((
-        s.name.clone(),
-        s.service.clone(),
-        serde_json::to_vec(s)?.into(),
-    ))
+fn key(s: &Series, text: Option<&[u8]>) -> io::Result<Key> {
+    let text = match text {
+        Some(text) => text.into(),
+        None => serde_json::to_vec(s)?.into(),
+    };
+    Ok((s.name.clone(), s.service.clone(), text))
 }
-/// By series, time and sequence. Equal series share one copy afterwards, which
-/// the block writer then encodes once.
-pub(super) fn sort_records(rows: Vec<Record>) -> io::Result<Vec<Record>> {
-    sort(rows)
+/// Rows by series, time and sequence. Equal series share one copy.
+pub(super) struct Sorted<'a> {
+    rows: &'a [Record],
+    /// Places of rows by series.
+    order: Vec<u32>,
+    next: usize,
+    /// The series that are left, from the last, and where the rows of each end.
+    series: Vec<(Arc<Series>, Arc<[u8]>, usize)>,
 }
-fn sort(mut rows: Vec<Record>) -> io::Result<Vec<Record>> {
-    let mut places = HashMap::<*const Series, usize>::new();
-    let mut keys = vec![];
-    for r in &rows {
-        if let Entry::Vacant(e) = places.entry(Arc::as_ptr(&r.sample.series)) {
-            e.insert(keys.len());
-            keys.push((key(r)?, keys.len(), r.sample.series.clone()));
+impl<'a> Sorted<'a> {
+    pub(super) fn new(rows: &'a [Record]) -> io::Result<Self> {
+        Self::some(
+            rows,
+            (0..u32::try_from(rows.len()).map_err(|_| invalid())?).collect(),
+        )
+    }
+    /// Only the rows at `picks`.
+    fn some(rows: &'a [Record], mut picks: Vec<u32>) -> io::Result<Self> {
+        let mut places = fold::Map::<*const Series, u32>::default();
+        // Each copy of a series, and the number of its rows.
+        let mut copies: Vec<(Key, &Arc<Series>, usize)> = vec![];
+        let mut place_of = Vec::with_capacity(picks.len());
+        for &i in &picks {
+            let series = &rows[i as usize].sample.series;
+            let place = match places.entry(Arc::as_ptr(series)) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    copies.push((key(series, None)?, series, 0));
+                    *e.insert(copies.len() as u32 - 1)
+                }
+            };
+            copies[place as usize].2 += 1;
+            place_of.push(place);
+        }
+        let mut by_key: Vec<usize> = (0..copies.len()).collect();
+        by_key.sort_by(|&a, &b| copies[a].0.cmp(&copies[b].0));
+        // Where the rows of each copy go.
+        let mut starts = vec![0; copies.len()];
+        let mut series: Vec<(Arc<Series>, Arc<[u8]>, usize)> = vec![];
+        let mut end = 0;
+        for place in by_key {
+            let (key, copy, count) = &copies[place];
+            starts[place] = end;
+            end += count;
+            match series.last_mut() {
+                Some((_, text, last)) if *text == key.2 => *last = end,
+                _ => series.push((Arc::clone(copy), Arc::clone(&key.2), end)),
+            }
+        }
+        series.reverse();
+        let mut order = vec![0; picks.len()];
+        for (i, place) in picks.drain(..).zip(place_of) {
+            let start = &mut starts[place as usize];
+            order[*start] = i;
+            *start += 1;
+        }
+        let mut sorted = Self {
+            rows,
+            order,
+            next: 0,
+            series,
+        };
+        sorted.sort_series();
+        Ok(sorted)
+    }
+    /// The rows of one series are mostly in order already.
+    fn sort_series(&mut self) {
+        let Some(&(.., end)) = self.series.last() else {
+            return;
+        };
+        let rows = self.rows;
+        let key = |i: &u32| rows[*i as usize].key();
+        let order = &mut self.order[self.next..end];
+        if !order.is_sorted_by_key(key) {
+            order.sort_unstable_by_key(key);
         }
     }
-    keys.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-    let mut ranks = vec![0; keys.len()];
-    let mut shared: Vec<&Arc<Series>> = vec![];
-    for (i, (key, place, series)) in keys.iter().enumerate() {
-        if i == 0 || keys[i - 1].0 != *key {
-            shared.push(series);
+    fn next(&mut self) -> Option<Record> {
+        if self.series.last()?.2 == self.next {
+            self.series.pop();
+            self.sort_series();
         }
-        ranks[*place] = shared.len() - 1;
+        let (series, ..) = self.series.last()?;
+        let row = &self.rows[self.order[self.next] as usize];
+        self.next += 1;
+        Some(Record {
+            sequence: row.sequence,
+            sample: Sample {
+                series: Arc::clone(series),
+                value: row.sample.value.clone(),
+                ..row.sample
+            },
+        })
     }
-    let mut ranked: Vec<_> = rows
-        .drain(..)
-        .map(|r| (ranks[places[&Arc::as_ptr(&r.sample.series)]], r))
-        .collect();
-    ranked.sort_unstable_by_key(|(rank, r)| (*rank, r.key()));
-    rows.extend(ranked.into_iter().map(|(rank, mut r)| {
-        r.sample.series = Arc::clone(shared[rank]);
-        r
-    }));
-    Ok(rows)
+}
+impl block::Rows for Sorted<'_> {
+    async fn read_row(&mut self, _: &block::Allowance) -> io::Result<Option<Record>> {
+        Ok(self.next())
+    }
+    fn text(&self) -> Option<&[u8]> {
+        self.series.last().map(|(_, text, _)| &**text)
+    }
+}
+fn sort(rows: &[Record]) -> io::Result<Vec<Record>> {
+    let mut rows = Sorted::new(rows)?;
+    Ok(std::iter::from_fn(|| rows.next()).collect())
 }
 type HeapEntry = Reverse<(Key, (u64, u64), usize)>;
 enum Input {
@@ -149,12 +222,30 @@ impl Input {
             Self::Binary(cursor) => cursor.read_row(allowance).await,
         }
     }
+    /// That of the last row.
+    fn key(&self, row: &Record) -> io::Result<Key> {
+        let text = match self {
+            Self::Legacy(_) => None,
+            Self::Binary(cursor) => cursor.text(),
+        };
+        key(&row.sample.series, text)
+    }
+}
+/// The input that the next rows are from, which is not in the heap.
+struct Run {
+    input: usize,
+    series: Key,
+    /// The first row of the same series in another input.
+    end: Option<(u64, u64)>,
 }
 #[derive(Default)]
 struct Merge {
     inputs: Vec<Input>,
     heads: Vec<Option<Record>>,
     heap: BinaryHeap<HeapEntry>,
+    run: Option<Run>,
+    /// Of the last row.
+    text: Option<Arc<[u8]>>,
 }
 impl Merge {
     async fn push(&mut self, rows: Input, allowance: &block::Allowance) -> io::Result<()> {
@@ -162,21 +253,39 @@ impl Merge {
         self.inputs.push(rows);
         self.heads.push(None);
         if let Some(r) = self.inputs[i].read(allowance).await? {
-            self.heap.push(Reverse((key(&r)?, r.key(), i)));
+            let series = self.inputs[i].key(&r)?;
+            self.heap.push(Reverse((series, r.key(), i)));
             self.heads[i] = Some(r);
         }
         Ok(())
     }
     async fn pop(&mut self, allowance: &block::Allowance) -> io::Result<Option<Record>> {
-        let Some(Reverse((mut series, _, i))) = self.heap.pop() else {
-            return Ok(None);
+        let run = if let Some(run) = self.run.take() {
+            run
+        } else {
+            let Some(Reverse((series, _, input))) = self.heap.pop() else {
+                return Ok(None);
+            };
+            let other = self.heap.peek();
+            let end = other.and_then(|Reverse((s, k, _))| (s.2 == series.2).then_some(*k));
+            self.text = Some(Arc::clone(&series.2));
+            Run { input, series, end }
         };
+        let i = run.input;
         let head = self.heads[i].take().ok_or_else(invalid)?;
         if let Some(r) = self.inputs[i].read(allowance).await? {
-            if !Arc::ptr_eq(&head.sample.series, &r.sample.series) {
-                series = key(&r)?;
+            let same = Arc::ptr_eq(&head.sample.series, &r.sample.series);
+            if same && run.end.is_none_or(|end| r.key() < end) {
+                // The heap would return it next.
+                self.run = Some(run);
+            } else {
+                let series = if same {
+                    run.series
+                } else {
+                    self.inputs[i].key(&r)?
+                };
+                self.heap.push(Reverse((series, r.key(), i)));
             }
-            self.heap.push(Reverse((series, r.key(), i)));
             self.heads[i] = Some(r);
         }
         Ok(Some(head))
@@ -198,6 +307,9 @@ impl block::Rows for Merge {
             }
         }
         Ok(Some(head))
+    }
+    fn text(&self) -> Option<&[u8]> {
+        self.text.as_deref()
     }
 }
 
@@ -263,7 +375,7 @@ impl Stage {
         let mut merge = Merge::default();
         for f in inputs {
             let rows = if f.format == 1 {
-                Input::Legacy(sort(f.read(&self.root)?)?.into_iter())
+                Input::Legacy(sort(&f.read(&self.root)?)?.into_iter())
             } else {
                 let file = super::secure::open_regular_file_read(&self.root.join(f.name()))?;
                 Input::Binary(Box::new(block::Cursor::open(file, f)?))
@@ -297,7 +409,7 @@ impl Stage {
                 }
                 for rows in suffixes.into_values() {
                     self.slice.range = 0..=u64::MAX;
-                    let suffix = self.write(sort(rows)?.into_iter().map(Ok), 0).await?;
+                    let suffix = self.write(Sorted::new(&rows)?, 0).await?;
                     outputs.push(suffix);
                 }
             } else if f.max_ns > job.end {
@@ -498,19 +610,31 @@ impl Writer {
             })
     }
     pub(super) fn seal(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
+        // Keep `self.wal` intact until the transaction commits, so that a retryable
+        // failure (e.g. StorageFull or injected block fault) never loses buffered
+        // WAL2 rows.
+        let buffered = std::mem::take(&mut self.wal);
+        let sealed = self.seal_rows(b, &buffered);
+        self.wal = buffered;
+        sealed?;
+        self.used.set(None);
+        boundary("compacted")?;
+        self.prune(b, over_cap)
+    }
+    /// Seal what is committed but not in a block. `buffered` has the same if
+    /// nothing failed.
+    fn seal_rows(&mut self, b: Budget, buffered: &[Record]) -> io::Result<()> {
         let w = self;
-        let mut parts = BTreeMap::<u64, Vec<Record>>::new();
-        // Keep `w.wal` intact until transaction commits so a retryable failure
-        // (e.g. StorageFull or injected block fault) never loses buffered WAL2 rows.
-        let mut wal: Vec<Record> = Vec::new();
+        let mut read: Vec<Record> = Vec::new();
+        let mut wal = buffered;
         if let Some(active) = w.m.active_wal.take() {
             let expected_count = w.wal2.as_ref().map_or(0, |w2| w2.count);
             let mem_matches = w.wal2.as_ref().is_some_and(|w2| {
                 w2.file_id == active.file
-                    && w.wal.len() as u64 == expected_count
+                    && buffered.len() as u64 == expected_count
                     && (expected_count == 0
-                        || (w.wal.first().map(|r| r.sequence) == Some(w2.base_sequence)
-                            && w.wal.last().map(|r| r.sequence) == Some(w2.written_high)))
+                        || (buffered.first().map(|r| r.sequence) == Some(w2.base_sequence)
+                            && buffered.last().map(|r| r.sequence) == Some(w2.written_high)))
             });
             if !mem_matches {
                 let path = w.root.join(active.name());
@@ -525,13 +649,13 @@ impl Writer {
                     None,
                     None,
                 )?;
-                wal = scanned.rows;
+                read = scanned.rows;
+                wal = &[];
                 for loss in scanned.losses {
                     w.m.loss(loss);
                 }
                 w.m.high = w.m.high.max(scanned.last_seq);
             } else if let Some(w2) = &w.wal2 {
-                wal.clone_from(&w.wal);
                 for loss in &w2.losses {
                     w.m.loss(loss.clone());
                 }
@@ -540,45 +664,51 @@ impl Writer {
             w.m.synced_high = Some(w.m.high);
             // Also drain any legacy format-1 WAL frames if mixed.
             for f in w.m.frames.iter().filter(|f| !f.block) {
-                wal.append(&mut f.read(&w.root)?);
+                read.append(&mut f.read(&w.root)?);
             }
         } else {
             let committed = || w.m.frames.iter().filter(|f| !f.block);
             let (first, last) = (committed().next(), committed().next_back());
-            if w.wal.len() as u64 == committed().map(|f| f.count).sum::<u64>()
-                && w.wal.first().map(|r| r.sequence) == first.map(|f| f.first)
-                && w.wal.last().map(|r| r.sequence) == last.map(|f| f.last)
+            if buffered.len() as u64 != committed().map(|f| f.count).sum::<u64>()
+                || buffered.first().map(|r| r.sequence) != first.map(|f| f.first)
+                || buffered.last().map(|r| r.sequence) != last.map(|f| f.last)
             {
-                wal.clone_from(&w.wal);
-            } else {
+                wal = &[];
                 for f in committed() {
-                    wal.append(&mut f.read(&w.root)?);
+                    read.append(&mut f.read(&w.root)?);
                 }
             }
         }
-        for r in wal {
-            parts
-                .entry(r.sample.event_ns / w.m.width_ns)
-                .or_default()
-                .push(r);
+        if !read.is_empty() {
+            if !wal.is_empty() {
+                read.extend_from_slice(wal);
+            }
+            wal = &read;
+        }
+        let mut parts = BTreeMap::<u64, Vec<u32>>::new();
+        let width = w.m.width_ns;
+        let mut start = 0;
+        for rows in wal.chunk_by(|a, b| a.sample.event_ns / width == b.sample.event_ns / width) {
+            let end = start + u32::try_from(rows.len()).map_err(|_| invalid())?;
+            let part = parts.entry(rows[0].sample.event_ns / width).or_default();
+            part.extend(start..end);
+            start = end;
         }
         w.m.frames.retain(|f| f.block);
         let start_file = w.max_block_file_for_gen(w.m.generation)?;
         for (i, rows) in parts.into_values().enumerate() {
             let file_num = start_file.checked_add(i as u64 + 1).ok_or_else(invalid)?;
-            let f = w.seal_partition(b, file_num, sort(rows)?.into_iter().map(Ok))?;
+            let f = w.seal_partition(b, file_num, Sorted::some(wal, rows)?)?;
             w.m.frames.push(f);
         }
-        w.used.set(None);
-        boundary("compacted")?;
-        w.prune(b, over_cap)
+        Ok(())
     }
 
     pub(super) fn seal_partition(
         &self,
         b: Budget,
         file: u64,
-        rows: impl Iterator<Item = io::Result<Record>>,
+        rows: impl block::Rows,
     ) -> io::Result<Frame> {
         block::write(
             &self.root,

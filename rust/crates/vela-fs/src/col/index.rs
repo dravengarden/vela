@@ -109,6 +109,8 @@ pub(crate) struct Index {
     /// More paths than [`MAX_PATHS`].
     overflow: bool,
     services: Map<Box<str>, u32>,
+    /// Memory for the text of a value.
+    text: Vec<u8>,
 }
 
 impl Index {
@@ -184,7 +186,8 @@ impl Index {
                     }
                 }
                 FieldView::Other(value) => {
-                    self.json(key, value);
+                    let mut path = key.to_owned();
+                    self.json(&mut path, value);
                     if let Some(longest) = longest(key, value) {
                         self.reach(longest);
                     }
@@ -244,15 +247,25 @@ impl Index {
     /// A value as `QuerySpec::field_equals` and filter paths compare it: a
     /// string by its text, anything else by its JSON text. The fields of an
     /// object are also reachable under their keys joined with `.`.
-    fn json(&mut self, path: &str, value: &Value) {
+    /// `path` is the same afterwards.
+    fn json(&mut self, path: &mut String, value: &Value) {
         if let Value::String(text) = value {
             self.insert(path, text.as_bytes(), false);
             return;
         }
-        self.insert(path, value.to_string().as_bytes(), false);
+        let mut text = std::mem::take(&mut self.text);
+        text.clear();
+        // Writing to memory does not fail.
+        let _ = serde_json::to_writer(&mut text, value);
+        self.insert(path, &text, false);
+        self.text = text;
         if let Value::Object(fields) = value {
+            let len = path.len();
             for (name, value) in fields {
-                self.json(&format!("{path}.{name}"), value);
+                path.push('.');
+                path.push_str(name);
+                self.json(path, value);
+                path.truncate(len);
             }
         }
     }

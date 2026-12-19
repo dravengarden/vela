@@ -347,7 +347,7 @@ impl Blocks {
     }
 
     /// About how much memory this takes.
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         let texts = self.services.iter().map(String::len);
         let texts = texts.chain(self.definitions.iter().map(|text| text.len()));
         let parts = self.parts.iter();

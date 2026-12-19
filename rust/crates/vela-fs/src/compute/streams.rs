@@ -26,6 +26,8 @@ const LINES: u64 = 2;
 const UNIT: u64 = 64 * 1024;
 /// A pool learns of this much work at once, to know how many threads are worth it.
 const HELD: u64 = 64 * UNIT;
+/// The memory of indexes that units can hold before they go to the pool.
+const INDEXES: usize = 8 << 20;
 /// What a thread needs besides a partial state.
 const BUFFERS: usize = 6 << 20;
 
@@ -73,8 +75,10 @@ impl File {
                 start = number + 1;
             }
         }
-        if weight > 0 || units.is_empty() {
-            units.push((weight, start..all.end));
+        match units.last_mut() {
+            // Records can match in blocks that have none of the columns.
+            Some((_, last)) if weight == 0 => last.end = all.end,
+            _ => units.push((weight, start..all.end)),
         }
         units
     }
@@ -280,6 +284,8 @@ struct Reduction<'r, 'a> {
     /// Units for the pool with their weights, and the sum of these.
     held: Vec<(u64, Unit<'r>)>,
     weight: u64,
+    /// The memory of the indexes that they hold.
+    indexes: usize,
 }
 
 /// Open streams with `discover` and reduce the records of all of them.
@@ -300,6 +306,7 @@ pub(super) fn reduce(
         damaged: BTreeSet::new(),
         held: vec![],
         weight: 0,
+        indexes: 0,
     };
     let limits = &pace.limits;
     let state = p.logical.state_bytes;
@@ -406,6 +413,7 @@ impl<'r, 'a> Reduction<'r, 'a> {
         let counts = self.engine.ignores_time();
         for file in listed.segments {
             let units = file.units(self.p, what, counts);
+            self.indexes += file.blocks().map_or(0, Blocks::size);
             let file = Arc::new(file);
             for (weight, blocks) in units {
                 let file = file.clone();
@@ -436,12 +444,13 @@ impl<'r, 'a> Reduction<'r, 'a> {
         };
         self.held.push((weight, unit));
         self.weight = self.weight.saturating_add(weight);
-        if self.weight >= HELD || self.held.len() >= 1024 {
+        if self.weight >= HELD || self.held.len() >= 1024 || self.indexes >= INDEXES {
             self.release(pool);
         }
     }
     fn release(&mut self, pool: &mut Pool<'_, Unit<'r>, Partial<'a>>) {
         pool.expect(std::mem::take(&mut self.weight));
+        self.indexes = 0;
         for (weight, unit) in std::mem::take(&mut self.held) {
             if self.pace.expired() {
                 break;

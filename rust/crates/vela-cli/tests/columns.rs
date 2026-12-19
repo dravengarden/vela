@@ -550,3 +550,45 @@ fn a_segment_file_is_read_on_its_own_as_its_lines_are() {
     assert_eq!(records.len(), 300);
     assert_eq!(records, query(&lines));
 }
+
+/// Blocks can match without any of the columns that a plan reads.
+#[test]
+fn blocks_without_the_columns_of_a_plan_are_counted() {
+    let root = Temp::new("absent");
+    let mut random = Random(5);
+    for stream in 0..3_u64 {
+        let dir = root.0.join("logs").join(format!("s{stream}"));
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        let mut store = LogFsStore::open(&dir, None).unwrap();
+        // Enough in the last block with texts for a thread of its own.
+        for i in 0..20_000_u64 {
+            let mut record = LogRecord {
+                time_unix_nano: Some((T0 + i / 100) * 1_000_000),
+                ..LogRecord::default()
+            };
+            if i < 8000 {
+                let text: String = (0..6).map(|_| random.below(u64::MAX).to_string()).collect();
+                record.body = Some(json!(text));
+            }
+            store.write(&record, None).unwrap();
+        }
+        store.flush().unwrap();
+        store.rotate_now(T0).unwrap();
+    }
+    let plan = json!({"version": 1, "fields": {"m": {"attr": "msg", "type": "string", "missing": "default", "default": ""}},
+        "select": "m == ''", "reduce": {"n": {"op": "count"}}});
+    let plan = vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap();
+    for threads in [1, 2, 5] {
+        let limits = json!({"profile": "performance", "max_threads": threads, "max_memory_bytes": "256 MiB"});
+        let limits: Limits = serde_json::from_value(limits).unwrap();
+        let pace = Pacer::new(limits.resolve().unwrap(), false);
+        let output =
+            vela_fs::compute::data_scan(&root.0, &plan, &pace, &QuerySpec::default()).unwrap();
+        let output = json!(output);
+        assert_eq!(output["coverage"], "complete", "{output}");
+        assert_eq!(
+            output["results"][0]["values"]["n"]["value"], 36_000,
+            "{threads}"
+        );
+    }
+}

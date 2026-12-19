@@ -9,7 +9,7 @@ use super::{
     BTreeSet, COUNTER, ControlFlow, Coverage, EXHAUSTED, Grid, Input, Interner, Labels, Observed,
     Output, Point, Quality, Range, Result, Rollup, Row, SPEED, Samples, Step, WINDOWS, Window, ops,
     ops::{greatest, least},
-    sort_key, with_pool,
+    with_pool,
 };
 
 /// Steps that one thread takes at a time.
@@ -130,7 +130,7 @@ impl<'a> Input<'a> {
             rows.push((nameless, *data, from.bytes() as u64 + 128));
         }
         if !rows.is_sorted_by(|a, b| *a.0 <= *b.0) {
-            rows.sort_by_cached_key(|row| sort_key(&row.0));
+            rows.sort_by(|a, b| a.0.order().cmp(b.0.order()));
         }
         // Whether this is an error depends on the steps that have both.
         if rows.windows(2).any(|two| two[0].0.id() == two[1].0.id()) {
@@ -157,7 +157,7 @@ impl<'a> Input<'a> {
             });
         }
         let mut order: Vec<usize> = (0..groups.len()).collect();
-        order.sort_by_cached_key(|&group| sort_key(&groups[group]));
+        order.sort_by(|&a, &b| groups[a].order().cmp(groups[b].order()));
         let mut places = vec![0; groups.len()];
         for (place, &group) in order.iter().enumerate() {
             places[group] = place;

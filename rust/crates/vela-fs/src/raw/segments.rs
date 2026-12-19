@@ -4,7 +4,6 @@ use super::{
     Frame, IO_BYTES, Record, block::Part, fold::Map, io, read_plan::Read, selector::Filter,
 };
 use std::{
-    collections::BTreeMap,
     ops::ControlFlow,
     sync::{
         Arc,
@@ -13,7 +12,7 @@ use std::{
 };
 use vela_compute::{
     Pacer,
-    metric::{Distributions, Numbers, Reading, SAMPLE_BYTES, SeriesData},
+    metric::{Distributions, Identity, Numbers, Reading, SAMPLE_BYTES, SeriesData, identity},
     pool::{Speed, with_pool},
 };
 use vela_core::raw::{SampleValue, Series};
@@ -96,20 +95,30 @@ impl Segments {
             }
             shared[place].push((order, part));
         }
+        let mut named: Vec<_> = shared
+            .into_iter()
+            .map(|parts| (identity(parts[0].1.series()), parts))
+            .collect();
+        named.sort_by(|a, b| name(a).cmp(name(b)));
         // Equal series of two blocks are not always shared.
-        let mut series = BTreeMap::<Vec<u8>, Vec<(usize, Part)>>::new();
-        for mut parts in shared {
-            let name = serde_json::to_vec(parts[0].1.series().as_ref()).expect("series");
-            let all = series.entry(name).or_default();
-            let merge = !all.is_empty();
-            all.append(&mut parts);
-            if merge {
-                all.sort_unstable_by_key(|(order, _)| *order);
+        let mut series: Vec<Named> = Vec::with_capacity(named.len());
+        for mut next in named {
+            match series.last_mut() {
+                Some(last) if name(last) == name(&next) => {
+                    last.1.append(&mut next.1);
+                    last.1.sort_unstable_by_key(|(order, _)| *order);
+                }
+                _ => series.push(next),
             }
         }
         let parts = |all: Vec<(usize, Part)>| all.into_iter().map(|(_, part)| part).collect();
-        series.into_values().map(|all| join(parts(all))).collect()
+        series.into_iter().map(|all| join(parts(all.1))).collect()
     }
+}
+/// The parts of a series, with their places.
+type Named = (Arc<Identity>, Vec<(usize, Part)>);
+fn name((identity, parts): &Named) -> &[u8] {
+    identity.json(parts[0].1.series())
 }
 /// All records of one series, in order. Parts are in the order of their frames
 /// and of their places in them. Of two records at the same time, the one in the
@@ -122,6 +131,11 @@ fn join(mut parts: Vec<Part>) -> SeriesData {
         {
             rows.sort_unstable_by_key(Record::key);
         }
+    }
+    if let [Part::Numbers { .. }] = parts.as_slice()
+        && let Some(Part::Numbers { numbers, .. }) = parts.pop()
+    {
+        return SeriesData::Numbers(numbers);
     }
     let mut ends: Vec<_> = parts.iter().map(Part::ends).collect();
     ends.sort_unstable();

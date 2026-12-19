@@ -202,28 +202,14 @@ fn header(format: u8, level: u8) -> io::Result<[u8; 8]> {
 // Full pages collapse to a sentinel as soon as all bits are set.
 #[derive(Default)]
 struct Sequences(BTreeMap<u64, Page>);
+/// A cursor has no more of these at a time.
+const MAX_PAGES: usize = 8192;
 #[derive(Default)]
 struct Page {
     words: Option<Box<[u64; 64]>>,
     count: u16,
 }
 impl Sequences {
-    // In sequence order, regardless of the event order in a selected group.
-    fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.0.iter().flat_map(|(&page, p)| {
-            (0..64).flat_map(move |i| {
-                let mut bits = p.words.as_ref().map_or(u64::MAX, |words| words[i]);
-                std::iter::from_fn(move || {
-                    if bits == 0 {
-                        return None;
-                    }
-                    let id = page * 4096 + (i as u64) * 64 + u64::from(bits.trailing_zeros());
-                    bits &= bits - 1;
-                    Some(id)
-                })
-            })
-        })
-    }
     fn insert(&mut self, n: u64) -> io::Result<()> {
         self.extend(n / 4096, [n])
     }
@@ -246,52 +232,168 @@ impl Sequences {
     }
     fn runs(&self, mut visit: impl FnMut(u64, u64) -> io::Result<()>) -> io::Result<u64> {
         let mut count = 0;
-        let mut state = (0, 0, 0);
-        self.visit(&mut state, |gap, len| {
+        let mut runs = Runs::default();
+        self.visit(&mut runs, |gap, len| {
             count += 1;
             visit(gap, len)
         })?;
-        let (first, last, prev) = state;
+        let Runs { first, last, prev } = runs;
         check(first != 0)?;
         visit(first - prev - 1, last - first + 1)?;
         Ok(count + 1)
     }
     fn visit(
         &self,
-        state: &mut (u64, u64, u64),
+        runs: &mut Runs,
         mut visit: impl FnMut(u64, u64) -> io::Result<()>,
     ) -> io::Result<()> {
-        let (mut first, mut last, mut prev) = *state;
         for (&page, p) in &self.0 {
-            let mut add = |start: u64, end: u64| -> io::Result<()> {
-                if first != 0 && start != last + 1 {
-                    visit(first - prev - 1, last - first + 1)?;
-
-                    prev = last;
-                    first = 0;
-                }
-                if first == 0 {
-                    first = start;
-                }
-                last = end;
-                Ok(())
-            };
             let base = page * 4096;
             if let Some(words) = &p.words {
                 for (i, &word) in words.iter().enumerate() {
-                    let mut w = word;
-                    while w != 0 {
-                        let n = base + i as u64 * 64 + u64::from(w.trailing_zeros());
-                        add(n, n)?;
-                        w &= w - 1;
-                    }
+                    runs.word(base + i as u64 * 64, word, &mut visit)?;
                 }
             } else {
-                add(base, base + 4095)?;
+                runs.add(base, base + 4095, &mut visit)?;
             }
         }
-        *state = (first, last, prev);
         Ok(())
+    }
+}
+/// The sequences of a frame, with a bit for each one from the first to the last.
+struct Dense {
+    base: u64,
+    words: Vec<u64>,
+}
+impl Dense {
+    /// `None` if that takes more memory than [`Sequences`] may.
+    fn new(first: u64, last: u64) -> Option<Self> {
+        let base = first / 64;
+        let words = (last / 64).checked_sub(base)? + 1;
+        let words = usize::try_from(words)
+            .ok()
+            .filter(|&n| n <= MAX_PAGES * 64)?;
+        Some(Self {
+            base,
+            // Pages of memory that are not needed are never touched.
+            words: vec![0; words],
+        })
+    }
+    fn insert(&mut self, all: &[u64]) -> io::Result<()> {
+        let mut again = 0;
+        for &n in all {
+            let at = (n / 64).checked_sub(self.base).map(|at| at as usize);
+            let word = at.and_then(|at| self.words.get_mut(at));
+            let word = word.ok_or_else(invalid)?;
+            let bit = 1 << (n % 64) as u32;
+            again |= *word & bit;
+            *word |= bit;
+        }
+        check(again == 0 && !all.contains(&0))
+    }
+    fn is_empty(&self) -> bool {
+        self.words.iter().all(|&word| word == 0)
+    }
+    fn words(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let words = (self.base..).zip(&self.words);
+        words.map(|(at, &word)| (at * 64, word))
+    }
+}
+
+/// Finds the runs of sequences that come in order.
+#[derive(Clone, Copy, Default)]
+struct Runs {
+    first: u64,
+    last: u64,
+    prev: u64,
+}
+impl Runs {
+    fn add(
+        &mut self,
+        start: u64,
+        end: u64,
+        visit: &mut impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.first != 0 && start != self.last + 1 {
+            visit(self.first - self.prev - 1, self.last - self.first + 1)?;
+            self.prev = self.last;
+            self.first = 0;
+        }
+        if self.first == 0 {
+            self.first = start;
+        }
+        self.last = end;
+        Ok(())
+    }
+    fn word(
+        &mut self,
+        base: u64,
+        mut word: u64,
+        visit: &mut impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while word != 0 {
+            let start = word.trailing_zeros();
+            let len = (word >> start).trailing_ones();
+            self.add(
+                base + u64::from(start),
+                base + u64::from(start + len - 1),
+                visit,
+            )?;
+            if start + len == 64 {
+                break;
+            }
+            word &= u64::MAX << (start + len);
+        }
+        Ok(())
+    }
+}
+
+/// What a cursor has seen. A frame with few sequences in a wide range has pages.
+enum Seen {
+    Dense(Dense),
+    Pages(Sequences),
+}
+impl Seen {
+    fn new(f: &Frame) -> Self {
+        Dense::new(f.first, f.last).map_or_else(|| Self::Pages(Sequences::default()), Self::Dense)
+    }
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Dense(all) => all.is_empty(),
+            Self::Pages(all) => all.0.is_empty(),
+        }
+    }
+    /// Bits for 64 sequences each, with the first of these.
+    fn words(&self) -> Box<dyn Iterator<Item = (u64, u64)> + '_> {
+        match self {
+            Self::Dense(all) => Box::new(all.words()),
+            Self::Pages(all) => Box::new(all.0.iter().flat_map(|(&page, p)| {
+                (0..64).map(move |i| {
+                    let word = p.words.as_ref().map_or(u64::MAX, |words| words[i]);
+                    (page * 4096 + i as u64 * 64, word)
+                })
+            })),
+        }
+    }
+    // In sequence order, regardless of the event order in a selected group.
+    fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.words().flat_map(|(base, mut bits)| {
+            std::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let id = base + u64::from(bits.trailing_zeros());
+                    bits &= bits - 1;
+                    id
+                })
+            })
+        })
+    }
+    fn visit(
+        &self,
+        runs: &mut Runs,
+        mut visit: impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.words()
+            .try_for_each(|(base, word)| runs.word(base, word, &mut visit))
     }
 }
 fn run_hash(h: &mut Sha256, gap: u64, len: u64) {
@@ -705,7 +807,7 @@ pub(super) struct Cursor {
     selected: Option<Arc<Selected>>,
     id: u64,
     last: Option<(u64, u64)>,
-    seen: Sequences,
+    seen: Seen,
     runs: Hash,
     done: bool,
     frame: Frame,
@@ -1123,7 +1225,7 @@ impl Cursor {
             selected: None,
             id: 0,
             last: None,
-            seen: Sequences::default(),
+            seen: Seen::new(f),
             runs,
             done: false,
             frame: f.clone(),
@@ -1310,7 +1412,8 @@ impl Cursor {
         // Readers cannot write scratch. For large, sparse blocks use another
         // bounded pass over the same pinned inode, carrying a run across pages.
         let mut h = Sha256::new();
-        let mut state = (0, 0, 0);
+        let mut runs = Runs::default();
+        let mut is_empty = true;
         loop {
             if self
                 .selection
@@ -1334,15 +1437,19 @@ impl Cursor {
                 }
                 check(ids.next().is_none())?;
             }
-            self.seen.visit(&mut state, |gap, len| {
-                run_hash(&mut h, gap, len);
-                Ok(())
-            })?;
+            is_empty = is_empty && self.seen.is_empty();
+            // The runs of all groups only. Those of some were compared instead.
+            if self.selection.is_none() {
+                self.seen.visit(&mut runs, |gap, len| {
+                    run_hash(&mut h, gap, len);
+                    Ok(())
+                })?;
+            }
             if self.next_page == u64::MAX {
                 break;
             }
             let low = self.next_page;
-            self.seen.0.clear();
+            self.seen = Seen::Pages(Sequences::default());
             let file = self.file.try_clone()?;
             let mut index = Index::read(&file, &self.frame, Check::Runs, |_, _| Ok(()))?;
             let selection = self.selection.take();
@@ -1360,10 +1467,11 @@ impl Cursor {
                 }
             }
         }
-        let (first, last, prev) = state;
-        check(first > 0)?;
-        run_hash(&mut h, first - prev - 1, last - first + 1);
+        check(!is_empty)?;
         if self.selection.is_none() {
+            let Runs { first, last, prev } = runs;
+            check(first > 0)?;
+            run_hash(&mut h, first - prev - 1, last - first + 1);
             check(Hash::from(h.finalize()) == self.runs)?;
         }
         Ok(())
@@ -1454,10 +1562,10 @@ impl Cursor {
         } else {
             (&self.keys.sequence, &self.keys.event)
         };
-        for key in event.iter().copied().zip(sequence.iter().copied()) {
-            check(self.last.is_none_or(|k| k < key))?;
-            self.last = Some(key);
-        }
+        let keys = || event.iter().copied().zip(sequence.iter().copied());
+        let first = keys().next().ok_or_else(invalid)?;
+        check(self.last.is_none_or(|last| last < first) && keys().is_sorted_by(|a, b| a < b))?;
+        self.last = keys().next_back();
         if let Some((_, runs)) = &self.selection
             && !runs.is_empty()
         {
@@ -1472,13 +1580,18 @@ impl Cursor {
             }
         }
         self.actual.add(self.id, event);
-        // A series mostly has several sequences in a row on one page.
-        for all in sequence.chunk_by(|a, b| a / 4096 == b / 4096) {
-            let page = all[0] / 4096;
-            if (self.low_page..self.next_page).contains(&page) {
-                self.seen.extend(page, all.iter().copied())?;
-                if self.seen.0.len() > 8192 {
-                    self.next_page = self.seen.0.pop_last().unwrap().0;
+        match &mut self.seen {
+            Seen::Dense(seen) => seen.insert(sequence)?,
+            Seen::Pages(seen) => {
+                // A series can have several sequences in a row on one page.
+                for all in sequence.chunk_by(|a, b| a / 4096 == b / 4096) {
+                    let page = all[0] / 4096;
+                    if (self.low_page..self.next_page).contains(&page) {
+                        seen.extend(page, all.iter().copied())?;
+                        if seen.0.len() > MAX_PAGES {
+                            self.next_page = seen.0.pop_last().unwrap().0;
+                        }
+                    }
                 }
             }
         }
@@ -2148,5 +2261,65 @@ mod tests {
             assert_eq!(fixed::<159>(&mut bytes).unwrap(), [1; 159]);
         }
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn both_forms_of_seen_sequences_are_the_same() {
+        let mut state = 3_u64;
+        let mut random = |below: u64| {
+            state = crate::bloom::splitmix64(state);
+            state % below
+        };
+        for round in 0..300 {
+            let first = [1, 64, 4096, 1 << 40][round % 4] + random(130);
+            let all: std::collections::BTreeSet<u64> = (0..random(200))
+                .flat_map(|_| {
+                    let start = first + random(20_000);
+                    start..=start + random([1, 3, 200, 9_000][round / 4 % 4])
+                })
+                .chain([first])
+                .collect();
+            let last = *all.last().unwrap();
+            let mut dense = Dense::new(first, last).unwrap();
+            let mut pages = Sequences::default();
+            let shuffled: Vec<_> = all.iter().rev().copied().collect();
+            for some in shuffled.chunks(37) {
+                dense.insert(some).unwrap();
+                for &n in some {
+                    pages.insert(n).unwrap();
+                }
+            }
+            let again = *all.iter().nth(random(all.len() as u64) as usize).unwrap();
+            for wrong in [again, last + 64, 0] {
+                let mut copy = Dense {
+                    base: dense.base,
+                    words: dense.words.clone(),
+                };
+                assert!(copy.insert(&[wrong]).is_err());
+            }
+            let mut expected: Vec<(u64, u64)> = vec![];
+            let mut prev = 0;
+            for &n in &all {
+                match expected.last_mut() {
+                    Some((_, len)) if n == prev + 1 => *len += 1,
+                    _ => expected.push((n - prev - 1, 1)),
+                }
+                prev = n;
+            }
+            for seen in [Seen::Dense(dense), Seen::Pages(pages)] {
+                assert!(seen.ids().eq(all.iter().copied()) && !seen.is_empty());
+                let mut runs = Runs::default();
+                let mut found = vec![];
+                let mut visit = |gap, len| {
+                    found.push((gap, len));
+                    Ok(())
+                };
+                seen.visit(&mut runs, &mut visit).unwrap();
+                let Runs { first, last, prev } = runs;
+                found.push((first - prev - 1, last - first + 1));
+                assert_eq!(found, expected);
+            }
+        }
+        assert!(Dense::new(1, 1 << 40).is_none());
     }
 }

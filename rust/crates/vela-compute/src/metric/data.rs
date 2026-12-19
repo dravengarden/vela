@@ -1,10 +1,14 @@
 use super::{
-    BTreeMap, BTreeSet, Checked, LabelSet, MetricType, Result, Series, cost::SAMPLE_BYTES, error,
+    BTreeMap, BTreeSet, Checked, LabelSet, MetricType, Result, Series,
+    cost::SAMPLE_BYTES,
+    error,
+    identity::{Identity, Set, identity},
 };
+use crate::fold::Map;
 use crate::{EXHAUSTED, Pacer};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use vela_core::{
     Coverage, ExplicitHistogram,
     raw::{Kind, Sample, SampleValue as V},
@@ -345,7 +349,7 @@ pub fn labels(s: &Series) -> LabelSet {
 }
 
 /// The scrape target of a series that `vela pull` collected.
-fn target<'a>(s: &Series, l: &'a LabelSet) -> Option<&'a String> {
+pub(super) fn target<'a>(s: &Series, l: &'a LabelSet) -> Option<&'a String> {
     (s.scope == "vela.pull" && s.service.as_ref() == "prometheus")
         .then(|| l.get("target_id"))
         .flatten()
@@ -355,20 +359,17 @@ fn target<'a>(s: &Series, l: &'a LabelSet) -> Option<&'a String> {
 struct Known {
     /// Keeps the address, which is the key, from being used again.
     _series: Arc<Series>,
-    /// Present until the first sample decides about the series.
-    labels: Option<Arc<LabelSet>>,
-    size: usize,
-    target: Option<String>,
+    identity: Arc<Identity>,
+    /// Whether a sample has decided about the series.
+    decided: bool,
     slot: Option<usize>,
 }
 impl Known {
     fn new(series: &Arc<Series>) -> Self {
-        let l = labels(series);
         Self {
             _series: Arc::clone(series),
-            size: label_bytes(&l),
-            target: target(series, &l).cloned(),
-            labels: Some(Arc::new(l)),
+            identity: identity(series),
+            decided: false,
             slot: None,
         }
     }
@@ -393,7 +394,7 @@ struct Load<'a> {
     c: &'a Checked,
     diagnostic: bool,
     max_bytes: usize,
-    known: HashMap<*const Series, usize>,
+    known: Map<*const Series, usize>,
     identities: Vec<Known>,
     /// The series of the last sample.
     current: (*const Series, usize),
@@ -412,7 +413,7 @@ impl Load<'_> {
             let i = *self.known.entry(series).or_insert(next);
             if i == next {
                 let known = Known::new(s);
-                self.bytes = self.bytes.saturating_add(known.size);
+                self.bytes = self.bytes.saturating_add(known.identity.labels.bytes());
                 self.identities.push(known);
             }
             self.current = (series, i);
@@ -422,12 +423,12 @@ impl Load<'_> {
 }
 #[derive(Default)]
 struct Slots {
-    by_labels: HashMap<Arc<LabelSet>, usize>,
-    all: Vec<(Arc<LabelSet>, SeriesData)>,
+    by_labels: Map<Set, usize>,
+    all: Vec<(Set, SeriesData)>,
 }
 impl Slots {
-    fn add(&mut self, l: Arc<LabelSet>, points: SeriesData) -> usize {
-        self.by_labels.insert(Arc::clone(&l), self.all.len());
+    fn add(&mut self, l: Set, points: SeriesData) -> usize {
+        self.by_labels.insert(l.clone(), self.all.len());
         self.all.push((l, points));
         self.all.len() - 1
     }
@@ -450,15 +451,15 @@ pub struct Dataset {
     pub sources_tried: Vec<String>,
     pub unavailable: bool,
     /// Series that are not in `series`. None is a list of samples.
-    pub(super) columns: HashMap<Arc<LabelSet>, SeriesData>,
-    pub(super) index: BTreeMap<usize, Vec<Arc<LabelSet>>>,
+    pub(super) columns: Map<Set, SeriesData>,
+    pub(super) index: BTreeMap<usize, Vec<Set>>,
     pub(super) regex_work: u64,
     pub(super) retained_bytes: u64,
 }
 impl Dataset {
     /// The labels of all series.
     fn labels(&self) -> impl Iterator<Item = &LabelSet> {
-        let columns = self.columns.keys().map(AsRef::as_ref);
+        let columns = self.columns.keys().map(|l| &**l);
         self.series.keys().chain(columns)
     }
     /// A populated vector can still be missing an expected group.
@@ -562,7 +563,7 @@ impl Dataset {
                 .limits
                 .max_memory_bytes
                 .min(c.plan.limits.max_intermediate_bytes as usize),
-            known: HashMap::new(),
+            known: Map::default(),
             identities: vec![],
             current: (std::ptr::null(), 0),
             slots: Slots::default(),
@@ -574,7 +575,7 @@ impl Dataset {
         let result = rows(self, &mut load);
         for (l, points) in load.slots.all {
             match points {
-                SeriesData::Samples(s) => drop(self.series.insert(Arc::unwrap_or_clone(l), s)),
+                SeriesData::Samples(s) => drop(self.series.insert((*l).clone(), s)),
                 columns => drop(self.columns.insert(l, columns)),
             }
         }
@@ -593,7 +594,8 @@ impl Dataset {
         let Some(first) = samples.first() else {
             return Ok(Ok(()));
         };
-        let target = load.identity(&first.series).target.clone();
+        let known = Arc::clone(&load.identity(&first.series).identity);
+        let target = known.target.as_ref();
         let histograms = matches!(first.series.kind, Kind::Explicit(_) | Kind::Exponential(_));
         let simple = !(histograms || target.is_some() && evidence(&first.series))
             && samples
@@ -611,7 +613,7 @@ impl Dataset {
             return Ok(Err(samples));
         }
         if let Some(id) = target {
-            self.targets.entry(id).or_default();
+            self.targets.entry(id.clone()).or_default();
         }
         let before = std::mem::replace(&mut load.bytes, bytes);
         load.samples += count as u64;
@@ -641,7 +643,7 @@ impl Dataset {
         if count == 0 {
             return Ok(true);
         }
-        if let Some(id) = &load.identity(&series).target
+        if let Some(id) = &load.identity(&series).identity.target
             && !self.targets.contains_key(id)
         {
             self.targets.insert(id.clone(), BTreeMap::new());
@@ -694,7 +696,7 @@ impl Dataset {
             _ => 0,
         };
         let known = load.identity(&s.series);
-        if let Some(id) = &known.target {
+        if let Some(id) = &known.identity.target {
             self.observe_target(&s, id);
         }
         load.buckets = load.buckets.saturating_add(b as u64);
@@ -732,21 +734,19 @@ impl Dataset {
     fn select(&mut self, load: &mut Load, s: &Arc<Series>) -> Result<bool> {
         let c = load.c;
         let known = load.identity(s);
-        let size = known.size;
-        if known.slot.is_some() {
+        if std::mem::replace(&mut known.decided, true) {
             return Ok(true);
         }
-        let Some(l) = known.labels.take() else {
-            return Ok(true);
-        };
+        let l = known.identity.labels.clone();
+        let size = l.bytes();
         // Another identity can project to the same labels.
-        let mut slot = load.slots.by_labels.get(&*l).copied();
+        let mut slot = load.slots.by_labels.get(&l).copied();
         if slot.is_none()
             && let Some((l, points)) = self.series.remove_entry(&*l)
         {
-            slot = Some(load.slots.add(Arc::new(l), SeriesData::Samples(points)));
+            slot = Some(load.slots.add(l.into(), SeriesData::Samples(points)));
         } else if slot.is_none()
-            && let Some((l, columns)) = self.columns.remove_entry(&*l)
+            && let Some((l, columns)) = self.columns.remove_entry(&l)
         {
             slot = Some(load.slots.add(l, columns));
         }
@@ -802,7 +802,7 @@ impl Dataset {
             }
             // Only a series that has a slot can be read by a selector.
             for i in selectors {
-                self.index.entry(i).or_default().push(Arc::clone(&l));
+                self.index.entry(i).or_default().push(l.clone());
             }
             slot = Some(load.slots.add(l, SeriesData::Samples(vec![])));
         }

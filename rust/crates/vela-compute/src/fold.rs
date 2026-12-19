@@ -6,23 +6,26 @@ use std::{
     sync::LazyLock,
 };
 
-pub(crate) type Map<K, V> = HashMap<K, V, State>;
-pub(crate) type Set<K> = std::collections::HashSet<K, State>;
+pub type Map<K, V> = HashMap<K, V, State>;
+pub type Set<K> = std::collections::HashSet<K, State>;
 
-pub(super) fn secrets() -> &'static [u64; 4] {
+#[must_use]
+pub fn secrets() -> &'static [u64; 4] {
     static SECRETS: LazyLock<[u64; 4]> = LazyLock::new(|| {
         let random = std::hash::RandomState::new();
         std::array::from_fn(|i| random.hash_one(i))
     });
     &SECRETS
 }
-pub(super) fn fold(a: u64, b: u64) -> u64 {
+#[must_use]
+pub fn fold(a: u64, b: u64) -> u64 {
     let x = u128::from(a) * u128::from(b);
     x as u64 ^ (x >> 64) as u64
 }
 /// Names some bytes for as long as the process runs. Two different texts get the
 /// same name about as rarely as two random numbers of this size are equal.
-pub(super) fn fingerprint(bytes: &[u8]) -> u128 {
+#[must_use]
+pub fn fingerprint(bytes: &[u8]) -> u128 {
     let keys = secrets();
     let (mut x, mut y) = (keys[0], keys[1]);
     let mut add = |part: &[u8; 16]| {
@@ -45,14 +48,14 @@ pub(super) fn fingerprint(bytes: &[u8]) -> u128 {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct State;
+pub struct State;
 impl BuildHasher for State {
     type Hasher = Folding;
     fn build_hasher(&self) -> Folding {
         Folding(secrets()[0])
     }
 }
-pub(crate) struct Folding(u64);
+pub struct Folding(u64);
 impl Hasher for Folding {
     fn write(&mut self, bytes: &[u8]) {
         let secrets = secrets();
@@ -64,6 +67,18 @@ impl Hasher for Folding {
         last[..rest.len()].copy_from_slice(rest);
         self.0 = fold(self.0 ^ u64::from_le_bytes(last), secrets[2]);
         self.0 ^= bytes.len() as u64;
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n.into());
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n.into());
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = fold(self.0 ^ n, secrets()[1]);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
     }
     fn finish(&self) -> u64 {
         fold(self.0, secrets()[3])

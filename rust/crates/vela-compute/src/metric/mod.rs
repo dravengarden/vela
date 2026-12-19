@@ -10,6 +10,8 @@ mod data;
 pub use data::*;
 mod eval;
 pub use eval::*;
+mod identity;
+pub use identity::{Identity, identity};
 mod histogram;
 pub type LabelSet = BTreeMap<String, String>;
 pub const AGG: &[&str] = &[

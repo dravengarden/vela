@@ -4,7 +4,7 @@
 mod block;
 mod codec;
 pub(crate) mod crc32c;
-pub(crate) mod fold;
+pub(crate) use vela_compute::fold;
 mod identity;
 mod inflate;
 mod read_plan;

@@ -1,6 +1,8 @@
 //! Deterministic compute. All time bounds are supplied by the author.
 mod burn;
 pub use burn::*;
+#[doc(hidden)]
+pub mod fold;
 pub mod metric;
 #[doc(hidden)]
 pub mod pool;

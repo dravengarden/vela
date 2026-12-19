@@ -2,7 +2,7 @@
 //! sequence intervals. An event-time exclusion never hides a duplicate.
 use super::{Bounds, Frame, Path, Record, block, invalid, io};
 use std::{
-    collections::{BTreeMap, BinaryHeap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     ops::ControlFlow,
     sync::Arc,
 };
@@ -18,10 +18,11 @@ type Span = (u64, u64, usize);
 const MAX_SPANS: usize = 65536;
 // A fingerprint and a pointer plus hash table control bytes, spare capacity and growth.
 const ID_BYTES: usize = 96;
+/// The least spans after a given one.
 #[derive(Default)]
 struct Spans {
     after: Span,
-    batch: BinaryHeap<Span>,
+    batch: Vec<Span>,
     more: bool,
 }
 impl Spans {
@@ -29,15 +30,23 @@ impl Spans {
         if span <= self.after {
             return;
         }
-        if self.batch.len() < MAX_SPANS {
-            self.batch.push(span);
-        } else {
-            self.more = true;
-            let mut max = self.batch.peek_mut().unwrap();
-            if *max > span {
-                *max = span;
-            }
+        if self.batch.len() == 2 * MAX_SPANS {
+            self.sort();
         }
+        self.batch.push(span);
+    }
+    #[expect(
+        clippy::stable_sort_primitive,
+        reason = "those of one block come in order, which a stable sort makes use of"
+    )]
+    fn sort(&mut self) {
+        self.batch.sort();
+        self.more |= self.batch.len() > MAX_SPANS;
+        self.batch.truncate(MAX_SPANS);
+    }
+    fn take(&mut self) -> Vec<Span> {
+        self.sort();
+        std::mem::take(&mut self.batch)
     }
 }
 
@@ -376,7 +385,7 @@ impl Plan {
                 }
             }
             sorting = sorting.max(spans.batch.capacity() * size_of::<Span>());
-            for (a, b, i) in std::mem::take(&mut spans.batch).into_sorted_vec() {
+            for (a, b, i) in spans.take() {
                 spans.after = (a, b, i);
                 if reads[i].broken {
                     continue;

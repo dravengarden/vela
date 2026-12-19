@@ -2,18 +2,19 @@
 use super::{
     AGG, BINARY, BTreeMap, BTreeSet, COUNTER, Checked, Dataset, Grid, LabelSet, Node, Quality,
     Result, Shape,
-    data::{Origin, Reading, label_bytes},
+    data::{Origin, Reading},
     error,
     histogram::{Histogram, INVALID},
+    identity::Set,
 };
 use crate::{
     EXHAUSTED, Pacer,
+    fold::Map,
     pool::{Speed, with_pool},
 };
 use serde::Serialize;
 use std::{
     borrow::Cow,
-    collections::HashMap,
     ops::{ControlFlow, Range},
     sync::Arc,
 };
@@ -23,7 +24,7 @@ mod labels;
 mod observed;
 mod ops;
 pub use labels::Labels;
-use labels::{Derive, Interner, Positions, sort_key, without};
+use labels::{Derive, Interner, Positions, without};
 pub(super) use observed::restarted;
 use observed::{Bounds, Observed, Samples, Window};
 use ops::Rollup;
@@ -166,7 +167,7 @@ impl Order {
         {
             self.input.clear();
             let mut sorted: Vec<_> = (0..rows.len()).collect();
-            sorted.sort_by_cached_key(|i| sort_key(&rows[*i].labels));
+            sorted.sort_by(|&a, &b| rows[a].labels.order().cmp(rows[b].labels.order()));
             if sorted
                 .windows(2)
                 .any(|p| rows[p[0]].labels.id() == rows[p[1]].labels.id())
@@ -243,25 +244,29 @@ impl Checked {
     fn run_with(&self, grid: Grid, data: &Dataset, pace: &Pacer, fuse: bool) -> Result<Output> {
         self.admit(grid, super::Bounds::default(), pace.limits.max_memory_bytes)?;
         let mut labels = Interner::default();
-        let observed: HashMap<&LabelSet, _> = data
-            .series
-            .iter()
-            .map(|(l, samples)| (l, Observed::new(samples)))
-            .chain(
-                data.columns
-                    .iter()
-                    .map(|(l, n)| (l.as_ref(), Observed::columns(n))),
-            )
-            .collect();
+        #[expect(
+            clippy::mutable_key_type,
+            reason = "labels do not depend on the order that they keep"
+        )]
+        let mut observed = Map::default();
+        for l in data.index.values().flatten() {
+            observed.entry(l).or_insert_with(|| {
+                let samples = || data.series.get(&**l).map(Vec::as_slice);
+                data.columns.get(l).map_or_else(
+                    || Observed::new(samples().unwrap_or_default()),
+                    Observed::columns,
+                )
+            });
+        }
         let selected: BTreeMap<usize, Selected> = data
             .index
             .iter()
             .map(|(i, all)| {
                 let mut all: Vec<_> = all.iter().collect();
-                all.sort_by_cached_key(|l| sort_key(l));
+                all.sort_unstable_by(|a, b| a.order().cmp(b.order()));
                 let all = all
                     .into_iter()
-                    .map(|l| (labels.intern(Arc::clone(l)), &observed[l.as_ref()]))
+                    .map(|l| (labels.intern(l.clone()), &observed[l]))
                     .collect();
                 (*i, all)
             })

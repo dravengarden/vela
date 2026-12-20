@@ -1292,7 +1292,7 @@ fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta)> 
 
 /// Show `builder` the first `prefix_len` bytes of a raw file, and return their
 /// SHA-256.
-fn summarize_prefix(
+pub(crate) fn summarize_prefix(
     path: &Path,
     prefix_len: u64,
     builder: &mut SummaryBuilder,

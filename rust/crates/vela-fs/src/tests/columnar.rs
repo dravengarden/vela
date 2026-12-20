@@ -1,7 +1,12 @@
 //! Sealed segments: trust, damage, crashes and conflicts.
 
 use super::*;
-use crate::col::file::{Footer, HEADER, Reader, TRAILER, Trailer, read_footer};
+use crate::col::file::{
+    Footer, HEADER, Reader, TRAILER, Target, Trailer, Writer, place_of_column, read_footer,
+};
+use crate::col::shred::Part;
+use crate::store::summarize_prefix;
+use crate::summary::SummaryBuilder;
 
 /// Enough records for three blocks, with a few rare fields.
 fn lines() -> Vec<String> {
@@ -423,4 +428,98 @@ fn matching_records_keep_the_positions_they_have_in_the_whole_file() {
     }
     let (seen, _) = visit(Some(&QuerySpec::default()));
     assert_eq!(seen, whole);
+}
+
+/// One record, with this severity and body.
+fn leveled(i: u64, number: Option<u8>, text: Option<&str>, body: Option<&str>) -> String {
+    let record = LogRecord {
+        time_unix_nano: Some((T0 + i) * 1_000_000),
+        received_unix_nano: (T0 + i) * 1_000_000,
+        severity_number: number,
+        severity_text: text.map(Into::into),
+        body: body.map(|body| json!(body)),
+        ..LogRecord::default()
+    };
+    let mut out = Vec::new();
+    assert!(record.write_json(&mut out, 1 << 20));
+    String::from_utf8(out).unwrap()
+}
+
+/// Bodies are only read where a record that is needed has one, which its level
+/// does not tell.
+#[test]
+fn a_body_is_found_by_its_place_and_others_are_not_read() {
+    let plan = json!({"version": 1, "fields": {"m": {"attr": "msg", "type": "string"}},
+        "group_by": ["m"], "reduce": {"n": {"op": "count"}}});
+    let plan = vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap();
+    let errors = QuerySpec {
+        min_level: Some(Severity::Error),
+        ..QuerySpec::default()
+    };
+    let scan = |dir: &Path, spec: &QuerySpec| {
+        let limits = vela_compute::Limits {
+            profile: Some("performance".into()),
+            max_threads: Some(1),
+            ..Default::default()
+        };
+        let pace = vela_compute::Pacer::new(limits.resolve().unwrap(), false);
+        json!(compute::filtered_scan(dir, &plan, &pace, spec).unwrap())
+    };
+    for text_error in [false, true] {
+        let tmp = TempDir::new(&format!("col-bodies-{text_error}"));
+        let dir = &tmp.0;
+        let lines: Vec<String> = (0..600)
+            .map(|i| match i % 60 {
+                0 => leveled(i, Some(17), None, Some("severe")),
+                // The text counts only without a number.
+                1 => leveled(i, Some(9), Some("ERROR"), Some("plain")),
+                2 if text_error => leveled(i, None, Some("ERROR"), Some("named")),
+                _ => leveled(i, None, None, Some("plain")),
+            })
+            .collect();
+        sealed(dir, 1, &lines);
+        let seg = dir.join(col_name(1));
+        let intact = fs::read(&seg).unwrap();
+        let answer = scan(dir, &errors);
+        assert_eq!(answer["coverage"], "complete");
+        let groups = answer["results"].as_array().unwrap().len();
+        assert_eq!(groups, 1 + usize::from(text_error), "{answer}");
+        let everything = scan(dir, &QuerySpec::default());
+        for (part, is_needed) in [(Part::Body, text_error), (Part::SevereBody, true)] {
+            let mut bytes = intact.clone();
+            bytes[place_of_column(&seg, part).unwrap()].fill(0);
+            fs::write(&seg, &bytes).unwrap();
+            assert_eq!(scan(dir, &errors) == answer, !is_needed, "{part:?}");
+            assert_ne!(scan(dir, &QuerySpec::default()), everything);
+            fs::write(&seg, &intact).unwrap();
+        }
+    }
+}
+
+/// The bytes of a segment are the same on every machine.
+#[test]
+fn golden_segment() {
+    let tmp = TempDir::new("col-golden");
+    let mut text = lines()[..5000].join("\n") + "\n";
+    for i in 0..200 {
+        let number = (i % 5 > 0).then_some((i % 25) as u8);
+        let body = ["", "GET /a/1 took 5 ms", "failed: \"x\"", "é"][i as usize % 4];
+        text += &leveled(i, number, Some("ERROR"), (i % 7 > 0).then_some(body));
+        text += "\n";
+    }
+    fs::create_dir_all(&tmp.0).unwrap();
+    let active = tmp.0.join("text");
+    fs::write(&active, &text).unwrap();
+    let len = text.len() as u64;
+    let writer = Writer::new(Target::Memory(Vec::new()), 1, [7; 16], 3).unwrap();
+    let mut builder = SummaryBuilder::with_columns(len, writer);
+    summarize_prefix(&active, len, &mut builder).unwrap();
+    let (_, written) = builder.finish_columns().unwrap();
+    let Target::Memory(bytes) = written.target else {
+        unreachable!()
+    };
+    assert_eq!(
+        crate::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
+        "61f0751c76e53651797e5d0ec501ad481570dccfb38b44be70cbae23dcd6f41e"
+    );
 }

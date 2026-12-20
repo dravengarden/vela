@@ -8,7 +8,7 @@
 use crate::blocks::Blocks;
 use crate::col::damaged;
 use crate::col::file::{Footer, Reader};
-use crate::col::shred::{Column, ColumnId, Got, Part, Places, SPAN, Value, Values};
+use crate::col::shred::{self, Column, ColumnId, Got, Part, Places, SPAN, Value, Values};
 use crate::col::text::Texts;
 use crate::prefilter::IgnoreCase;
 use crate::raw::fold::{Map, State};
@@ -263,7 +263,8 @@ impl Cells<'_> {
     }
 }
 
-/// The columns of one block that were read.
+/// The columns of one block that were read. [`Part::Body`] has all bodies that
+/// are needed, wherever they were.
 struct Block {
     columns: Vec<(ColumnId, Column)>,
     rows: usize,
@@ -272,8 +273,7 @@ struct Block {
 
 impl Block {
     fn column(&self, id: ColumnId) -> Option<&Column> {
-        let at = self.columns.binary_search_by_key(&id, |(id, _)| *id).ok()?;
-        Some(&self.columns[at].1)
+        shred::find(&self.columns, id)
     }
     fn cells(&self, id: ColumnId) -> Option<Cells<'_>> {
         let (places, data) = match self.column(id)? {
@@ -355,6 +355,78 @@ impl Block {
     fn times(&self) -> impl Fn(usize) -> u64 + '_ {
         let times = self.numbers(Part::Time);
         move |row| times(row).map_or(self.first_ms, |ns| ns / 1_000_000)
+    }
+}
+
+/// Numbers of the combinations of values that rows have.
+#[derive(Default)]
+struct Groups {
+    /// That of each row, or none while all are zero.
+    all: Vec<u32>,
+    /// All are below.
+    size: usize,
+}
+impl Groups {
+    /// Tell apart rows with different `codes`, which are below `size`.
+    fn add(&mut self, codes: Vec<u32>, size: usize) {
+        if self.all.is_empty() {
+            if size <= SMALL_TABLE {
+                (self.all, self.size) = (codes, size);
+                return;
+            }
+            (self.all, self.size) = (vec![0; codes.len()], 1);
+        }
+        if self.size * size > SMALL_TABLE {
+            self.renumber();
+        }
+        if self.size * size <= SMALL_TABLE {
+            for (group, code) in self.all.iter_mut().zip(codes) {
+                *group = *group * size as u32 + code;
+            }
+            self.size *= size;
+            return;
+        }
+        let mut known = Map::with_capacity_and_hasher(codes.len(), State);
+        for (group, code) in self.all.iter_mut().zip(codes) {
+            let next = known.len() as u32;
+            *group = *known.entry((*group, code)).or_insert(next);
+        }
+        self.size = known.len();
+    }
+
+    /// Use only as many numbers as there are combinations.
+    fn renumber(&mut self) {
+        let mut known = vec![u32::MAX; self.size];
+        let mut next = 0;
+        for group in &mut self.all {
+            let known = &mut known[*group as usize];
+            if *known == u32::MAX {
+                *known = next;
+                next += 1;
+            }
+            *group = *known;
+        }
+        self.size = next as usize;
+    }
+
+    /// The first of `rows` in each group and how many there are, in the order
+    /// of the first ones.
+    fn count(&self, rows: &[u32]) -> Vec<(u32, u64)> {
+        if self.all.is_empty() {
+            let first = rows.first().map(|&row| (row, rows.len() as u64));
+            return first.into_iter().collect();
+        }
+        let mut counts = vec![0_u32; self.size];
+        let mut first = Vec::new();
+        for (&group, &row) in self.all.iter().zip(rows) {
+            let count = &mut counts[group as usize];
+            if *count == 0 {
+                first.push((row, group));
+            }
+            *count += 1;
+        }
+        let counted = |(row, group): (u32, u32)| (row, u64::from(counts[group as usize]));
+        first.into_iter().map(counted).collect()
     }
 }
 
@@ -475,7 +547,7 @@ impl<'a> Columnar<'a> {
             Part::Severity | Part::SeverityText => {
                 self.spec.min_level.is_some() || any(&[Origin::Level])
             }
-            Part::Body => search || any(&[Origin::Message]),
+            Part::BodyPlace | Part::Body | Part::SevereBody => search || any(&[Origin::Message]),
             Part::Event | Part::Compact => {
                 search || self.spec.code.is_some() || any(&[Origin::Event])
             }
@@ -524,7 +596,11 @@ impl<'a> Columnar<'a> {
     /// the reductions can count equal records or not.
     pub(super) fn weight(&self, number: usize, counts: bool) -> u64 {
         let parts = &self.footer.blocks[number].1;
-        let chosen: BTreeSet<ColumnId> = self.chosen(number, self.dense(counts)).collect();
+        let mut chosen: BTreeSet<ColumnId> = self.chosen(number, self.dense(counts)).collect();
+        if self.spec.min_level >= Some(Severity::Error) {
+            // Hardly any record of this level has its body there.
+            chosen.remove(&(Part::Body, 0));
+        }
         let stored = parts.stored(|id| chosen.contains(&id));
         (stored + chosen.len() * (COLUMN + parts.rows / 2)) as u64
     }
@@ -550,15 +626,22 @@ impl<'a> Columnar<'a> {
         let bounds = (counted.min_ts_ms, counted.max_ts_ms);
         let dense = self.dense(push.counts());
         let chosen: BTreeSet<ColumnId> = self.chosen(number, dense).collect();
-        if !pace.batch(parts.stored(|id| chosen.contains(&id))) {
-            return Err(io::Error::other(vela_compute::EXHAUSTED));
-        }
-        let reader = match &mut self.reader {
-            Some(reader) => reader,
-            none => none.insert(self.blocks.open_columns()?),
+        let paid = |bytes| {
+            if pace.batch(bytes) {
+                Ok(())
+            } else {
+                Err(io::Error::other(vela_compute::EXHAUSTED))
+            }
         };
-        let columns = reader.columns(footer, number, |id| chosen.contains(&id))?;
-        let block = Block {
+        // Bodies are read when it is known which.
+        let first = |id: ColumnId| !id.0.is_body() && chosen.contains(&id);
+        paid(parts.stored(first))?;
+        let mut reader = match self.reader.take() {
+            Some(reader) => reader,
+            None => self.blocks.open_columns()?,
+        };
+        let columns = reader.columns(footer, number, first)?;
+        let mut block = Block {
             columns,
             rows: parts.rows,
             first_ms: bounds.0,
@@ -581,6 +664,11 @@ impl<'a> Columnar<'a> {
             return Ok(None);
         }
         let mut rows = self.matching(&block, bounds)?;
+        reader.add_bodies(footer, number, &rows, paid, &mut block.columns)?;
+        self.reader = Some(reader);
+        if let Some(needle) = &self.contains {
+            self.search(&block, needle, &mut rows)?;
+        }
         let alike = if push.counts() {
             self.decide(&block, &mut rows)?
         } else {
@@ -631,7 +719,7 @@ impl<'a> Columnar<'a> {
         Ok(alike.then_some(slot))
     }
 
-    /// The rows that match the query.
+    /// The rows that match the query, but for its text.
     fn matching(&self, block: &Block, (first, last): (u64, u64)) -> io::Result<Vec<u32>> {
         let spec = self.spec;
         let mut rows: Vec<u32> = (0..block.rows as u32).collect();
@@ -673,9 +761,6 @@ impl<'a> Columnar<'a> {
                     json == *expected
                 }
             })?;
-        }
-        if let Some(needle) = &self.contains {
-            self.search(block, needle, &mut rows)?;
         }
         Ok(rows)
     }
@@ -879,8 +964,7 @@ impl<'a> Columnar<'a> {
         rows: &[u32],
         alike: Option<usize>,
     ) -> Vec<(u32, u64)> {
-        let mut group = vec![0_u32; rows.len()];
-        let mut groups = 1;
+        let mut groups = Groups::default();
         for (slot, (origin, cells)) in self.origins.iter().zip(fields).enumerate() {
             if alike == Some(slot) {
                 continue;
@@ -922,36 +1006,9 @@ impl<'a> Columnar<'a> {
                 }
                 size += 1;
             }
-            let mut next = 0;
-            let mut number = |known: &mut u32| {
-                if *known == u32::MAX {
-                    *known = next;
-                    next += 1;
-                }
-                *known
-            };
-            if groups * size <= SMALL_TABLE {
-                let mut known = vec![u32::MAX; groups * size];
-                for (group, &code) in group.iter_mut().zip(&codes) {
-                    *group = number(&mut known[*group as usize * size + code as usize]);
-                }
-            } else {
-                let mut known = Map::with_capacity_and_hasher(rows.len(), State);
-                for (group, &code) in group.iter_mut().zip(&codes) {
-                    *group = number(known.entry((*group, code)).or_insert(u32::MAX));
-                }
-            }
-            groups = next as usize;
+            groups.add(codes, size);
         }
-        let mut out: Vec<(u32, u64)> = Vec::with_capacity(groups);
-        for (&group, &row) in group.iter().zip(rows) {
-            // Groups are numbered in the order of their first rows.
-            if group as usize == out.len() {
-                out.push((row, 0));
-            }
-            out[group as usize].1 += 1;
-        }
-        out
+        groups.count(rows)
     }
 
     fn project(
@@ -985,5 +1042,59 @@ impl<'a> Columnar<'a> {
             };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_are_the_combinations_in_the_order_of_their_first_rows() {
+        let mut state = 5_u64;
+        let mut random = move |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % u64::from(below)) as u32
+        };
+        for sizes in [
+            &[][..],
+            &[1],
+            &[7],
+            &[20_000],
+            &[1, 5, 1],
+            &[3, 200, 9],
+            &[200, 200],
+            &[4000, 30, 6, 2],
+            &[2, 20_000, 3],
+            &[20_000, 20_000],
+        ] {
+            for count in [0, 1, 2, 900] {
+                let rows: Vec<u32> = (0..count).map(|row| row * 3).collect();
+                let mut keys = vec![Vec::new(); rows.len()];
+                let mut groups = Groups::default();
+                for &size in sizes {
+                    // Often the same few.
+                    let codes: Vec<u32> = rows
+                        .iter()
+                        .map(|_| [random(size), random(size.min(3))][random(2) as usize])
+                        .collect();
+                    for (key, &code) in keys.iter_mut().zip(&codes) {
+                        key.push(code);
+                    }
+                    groups.add(codes, size as usize);
+                }
+                let mut wanted: Vec<(&[u32], u32, u64)> = Vec::new();
+                for (key, &row) in keys.iter().zip(&rows) {
+                    match wanted.iter_mut().find(|group| group.0 == key) {
+                        Some(group) => group.2 += 1,
+                        None => wanted.push((key, row, 1)),
+                    }
+                }
+                let wanted: Vec<_> = wanted.iter().map(|group| (group.1, group.2)).collect();
+                assert_eq!(groups.count(&rows), wanted, "{sizes:?} {count}");
+            }
+        }
     }
 }

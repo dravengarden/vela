@@ -78,6 +78,35 @@ impl Texts {
     pub(crate) fn get(&self, row: usize) -> &[u8] {
         self.distinct.get(self.code(row) as usize)
     }
+    /// Add the distinct texts of `other`, and return the code of each of its
+    /// rows. A text of both has the code that it has here.
+    pub(crate) fn add(&mut self, other: &Self) -> io::Result<Vec<u32>> {
+        const UNKNOWN: u32 = u32::MAX;
+        let distinct = other.distinct.len();
+        let mut known: Map<&[u8], u32> = Map::default();
+        known.reserve(distinct);
+        known.extend((0..distinct).map(|at| (other.distinct.get(at), UNKNOWN)));
+        for at in 0..self.distinct.len() {
+            if let Some(code) = known.get_mut(self.distinct.get(at))
+                && *code == UNKNOWN
+            {
+                *code = at as u32;
+            }
+        }
+        let mut codes = Vec::with_capacity(distinct);
+        for at in 0..distinct {
+            let text = other.distinct.get(at);
+            let code = known.entry(text).or_insert(UNKNOWN);
+            if *code == UNKNOWN {
+                *code = self.distinct.len() as u32;
+                self.distinct.push(text)?;
+            }
+            codes.push(*code);
+        }
+        Ok((0..other.len())
+            .map(|row| codes[other.code(row) as usize])
+            .collect())
+    }
 }
 
 pub(crate) fn texts(out: &mut Sink, all: &[&[u8]]) {

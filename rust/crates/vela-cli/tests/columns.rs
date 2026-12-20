@@ -433,6 +433,113 @@ fn plans_on_columns_equal_plans_on_lines() {
     }
 }
 
+/// Each combination of a severity number, a severity text and a body, in blocks
+/// with bodies of either kind, of both, and of none.
+#[test]
+fn bodies_of_every_level_are_found() {
+    let dir = Temp::new("levels");
+    let raw = Temp::new("levels-raw");
+    drop(LogFsStore::open(&raw.0, None).unwrap());
+    let mut store = LogFsStore::open(&dir.0, None).unwrap();
+    let mut random = Random(11);
+    for generation in 0..4_u64 {
+        for i in 0..2000_u64 {
+            let number = match generation {
+                0 => random.below(17),
+                1 => 17 + random.below(8),
+                _ => random.below(25),
+            };
+            let text = random.one(&[
+                None,
+                Some("ERROR"),
+                Some("fatal"),
+                Some("warn"),
+                Some("odd"),
+            ]);
+            let is_numbered = generation == 1 || random.below(6) > 0;
+            let body = match random.below(8) {
+                _ if generation == 3 => None,
+                0 => None,
+                1 => Some(random.value()),
+                2 => Some(json!(format!("alone {i}"))),
+                n => Some(json!(format!("shared needle {n}"))),
+            };
+            let record = LogRecord {
+                time_unix_nano: Some((T0 + generation * 3000 + i) * 1_000_000),
+                severity_number: is_numbered.then_some(number as u8),
+                severity_text: text.map(Into::into),
+                body,
+                ..LogRecord::default()
+            };
+            store.write(&record, None).unwrap();
+        }
+        store.flush().unwrap();
+        let name = format!("active-{:020}.jsonl", generation + 1);
+        std::fs::copy(dir.0.join(&name), raw.0.join(&name)).unwrap();
+        store.rotate_now(T0).unwrap();
+    }
+    let m = json!({"attr": "msg", "type": "string"});
+    let l = json!({"attr": "level", "type": "string"});
+    let ts = json!({"attr": "ts_ms", "type": "int"});
+    let count = json!({"n": {"op": "count"}});
+    let plans: Vec<PhysicalPlan> = [
+        json!({"fields": {"m": m}, "group_by": ["m"], "max_groups": 4096, "reduce": count}),
+        json!({"fields": {"l": l, "m": m}, "group_by": ["l", "m"], "max_groups": 4096, "reduce": count}),
+        json!({"fields": {"m": m}, "select": "m == 'shared needle 5'", "reduce": count}),
+        json!({"fields": {"m": m, "l": l}, "select": "m.contains('needle')", "group_by": ["l"], "reduce": count}),
+        json!({"fields": {"m": m, "t": ts}, "group_by": ["m"], "max_groups": 4096,
+            "reduce": {"last": {"op": "max", "expr": "t"}}}),
+        json!({"fields": {"l": l}, "group_by": ["l"], "reduce": count}),
+    ]
+    .into_iter()
+    .map(|mut plan| {
+        plan["version"] = json!(1);
+        vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap()
+    })
+    .collect();
+    let levels = [
+        None,
+        Some(Severity::Trace),
+        Some(Severity::Debug),
+        Some(Severity::Info),
+        Some(Severity::Warning),
+        Some(Severity::Error),
+        Some(Severity::Critical),
+    ];
+    let paces = [1, 3].map(|threads| {
+        let limits = Limits {
+            profile: Some("performance".into()),
+            max_threads: Some(threads),
+            ..Limits::default()
+        };
+        Pacer::new(limits.resolve().unwrap(), false)
+    });
+    for min_level in levels {
+        for contains in [None, Some("NEEDLE 5"), Some("alone 7"), Some("absent")] {
+            let spec = QuerySpec {
+                min_level,
+                contains: contains.map(Into::into),
+                limit: 20_000,
+                max_bytes: 1 << 30,
+                ..QuerySpec::default()
+            };
+            let query = |dir: &Temp| {
+                let found = vela_fs::query_dir_report(&dir.0, &spec).unwrap();
+                assert!(!found.incomplete());
+                json!(found.records)
+            };
+            assert_eq!(query(&dir), query(&raw), "{spec:?}");
+            for plan in &plans {
+                let lines = json!(filtered_scan(&raw.0, plan, &paces[0], &spec).unwrap());
+                for pace in &paces {
+                    let columns = filtered_scan(&dir.0, plan, pace, &spec).unwrap();
+                    assert_eq!(json!(columns), lines, "{spec:?} {:?}", plan.logical.plan);
+                }
+            }
+        }
+    }
+}
+
 fn outputs(dir: &std::path::Path, plans: &[PhysicalPlan], pace: &Pacer) -> Vec<Value> {
     let mut out = Vec::new();
     for (number, spec) in specs().iter().enumerate() {

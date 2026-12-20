@@ -1306,6 +1306,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "vela-observability-cel",
  "vela-observability-compute",
  "vela-observability-core",
  "zstd",

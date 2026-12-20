@@ -891,26 +891,47 @@ impl Reader {
         Ok(read)
     }
 
-    /// Those columns of a block that `wanted` accepts and that it has, after
-    /// the time if one of them needs it.
+    /// Those columns of a block that `wanted` accepts and that it has, and
+    /// what they need.
     pub(crate) fn columns(
         &mut self,
         footer: &Footer,
         block: usize,
         wanted: impl Fn(ColumnId) -> bool,
     ) -> io::Result<Vec<(ColumnId, Column)>> {
+        let mut out = Vec::new();
+        self.add_columns(footer, block, wanted, &mut out)?;
+        shred::join_bodies(&mut out)?;
+        Ok(out)
+    }
+
+    /// As [`Self::columns`], for a block of which `known` were read, and with
+    /// the two columns of bodies on their own.
+    fn add_columns(
+        &mut self,
+        footer: &Footer,
+        block: usize,
+        wanted: impl Fn(ColumnId) -> bool,
+        known: &mut Vec<(ColumnId, Column)>,
+    ) -> io::Result<()> {
         let parts = &footer.blocks[block].1;
-        let needs_time = parts
-            .columns
-            .iter()
-            .any(|&(id, _)| wanted(id) && shred::needs_time(id, &footer.names));
+        let wanted = |id: ColumnId| wanted(id) && shred::find(known, id).is_none();
+        let mut needed = Vec::new();
+        for &(id, _) in &parts.columns {
+            if wanted(id)
+                && let Some(part) = shred::needs(id, &footer.names)
+                && !needed.contains(&(part, 0))
+                && shred::find(known, (part, 0)).is_none()
+            {
+                needed.push((part, 0));
+            }
+        }
         let chosen: Vec<_> = parts
             .columns
             .iter()
-            .filter(|&&(id, _)| wanted(id) || needs_time && id.0 == Part::Time)
+            .filter(|&&(id, _)| wanted(id) || needed.contains(&id))
             .collect();
         let mut out: Vec<(ColumnId, Column)> = Vec::with_capacity(chosen.len());
-        let mut time = None;
         let mut from = 0;
         while from < chosen.len() {
             // Adjacent columns are read at once.
@@ -922,22 +943,44 @@ impl Reader {
             let mut streams = self.chunks(&parts.chunks[range])?.into_iter();
             for &&(id, (first, last)) in &chosen[from..to] {
                 let streams: Vec<_> = streams.by_ref().take((last - first) as usize).collect();
-                let times = match time.map(|at: usize| &out[at].1) {
-                    Some(Column::Numbers(times)) if shred::needs_time(id, &footer.names) => {
-                        Some(&times[..])
-                    }
-                    _ => None,
-                };
+                let base = shred::needs(id, &footer.names).map(|part| (part, 0));
+                let base = base.and_then(|id| shred::find(&out, id).or(shred::find(known, id)));
                 let names = footer.names.len();
-                let column = shred::decode(id, &streams, parts.lines, parts.rows, times, names)?;
-                if id.0 == Part::Time {
-                    time = Some(out.len());
-                }
+                let column = shred::decode(id, &streams, parts.lines, parts.rows, base, names)?;
                 out.push((id, column));
             }
             from = to;
         }
-        Ok(out)
+        if known.is_empty() {
+            *known = out;
+        } else if !out.is_empty() {
+            known.extend(out);
+            known.sort_by_key(|(id, _)| *id);
+        }
+        Ok(())
+    }
+
+    /// Add the bodies of those `rows`, which rise, of a block whose other
+    /// columns were read, after `paid` agrees to read so many bytes.
+    pub(crate) fn add_bodies(
+        &mut self,
+        footer: &Footer,
+        block: usize,
+        rows: &[u32],
+        paid: impl FnOnce(usize) -> io::Result<()>,
+        known: &mut Vec<(ColumnId, Column)>,
+    ) -> io::Result<()> {
+        let parts = &footer.blocks[block].1;
+        let used = shred::body_parts(known, rows, parts.rows);
+        if used.is_empty() {
+            return Ok(());
+        }
+        if !used.iter().all(|&part| parts.has((part, 0))) {
+            return Err(damaged());
+        }
+        paid(parts.stored(|id| used.contains(&id.0)))?;
+        self.add_columns(footer, block, |id| used.contains(&id.0), known)?;
+        shred::join_bodies(known)
     }
 
     /// Append the lines of a block as they were stored before.
@@ -970,11 +1013,15 @@ impl Reader {
         out: &mut Vec<u8>,
     ) -> io::Result<Vec<u32>> {
         let parts = &footer.blocks[block].1;
-        let keep = test.rows(self, footer, block)?;
+        let mut columns = Vec::new();
+        let keep = test.rows(self, footer, block, &mut columns)?;
         if parts.rows == parts.lines && !keep.contains(&true) {
             return Ok(Vec::new());
         }
-        let columns = self.columns(footer, block, |_| true)?;
+        self.add_columns(footer, block, |id| !id.0.is_body(), &mut columns)?;
+        let rows = (0..parts.rows as u32).filter(|&row| keep[row as usize]);
+        let rows: Vec<u32> = rows.collect();
+        self.add_bodies(footer, block, &rows, |_| Ok(()), &mut columns)?;
         let mut lines = shred::Lines::new(columns, &footer.names)?;
         lines.write(out, parts.lines, &footer.definitions, Some(&keep))
     }
@@ -999,7 +1046,15 @@ impl RowTest {
             || self.to_ms.is_some_and(|to| times.max_ts_ms > to)
     }
 
-    fn rows(&self, reader: &mut Reader, footer: &Footer, block: usize) -> io::Result<Vec<bool>> {
+    /// Whether each record of a block passes. The columns that tell are added
+    /// to `known`.
+    fn rows(
+        &self,
+        reader: &mut Reader,
+        footer: &Footer,
+        block: usize,
+        known: &mut Vec<(ColumnId, Column)>,
+    ) -> io::Result<Vec<bool>> {
         let (times, parts) = &footer.blocks[block];
         let mut keep = vec![true; parts.rows];
         // An attribute can stand for the id of a record.
@@ -1007,8 +1062,8 @@ impl RowTest {
         let spans = spans.filter(|_| footer.attribute("span_id").is_none());
         for (part, wanted) in [(Part::Trace, self.traces.as_ref()), (Part::Span, spans)] {
             let Some(wanted) = wanted else { continue };
-            let columns = reader.columns(footer, block, |id| id.0 == part)?;
-            let Some((_, Column::Texts(places, texts))) = columns.first() else {
+            reader.add_columns(footer, block, |id| id.0 == part, known)?;
+            let Some(Column::Texts(places, texts)) = shred::find(known, (part, 0)) else {
                 keep.fill(false);
                 continue;
             };
@@ -1027,8 +1082,8 @@ impl RowTest {
         }
         let (from, to) = (self.from_ms.unwrap_or(0), self.to_ms.unwrap_or(u64::MAX));
         if (times.min_ts_ms < from || times.max_ts_ms > to) && keep.contains(&true) {
-            let columns = reader.columns(footer, block, |id| id.0 == Part::Time)?;
-            if let Some((_, Column::Numbers(times))) = columns.first() {
+            reader.add_columns(footer, block, |id| id.0 == Part::Time, known)?;
+            if let Some(Column::Numbers(times)) = shred::find(known, (Part::Time, 0)) {
                 for (keep, ns) in keep.iter_mut().zip(times) {
                     *keep &= (from..=to).contains(&(ns / 1_000_000));
                 }
@@ -1106,6 +1161,19 @@ pub(crate) fn places_of_columns(path: &std::path::Path) -> Vec<Vec<(usize, usize
         .iter()
         .map(|(_, parts)| places(parts))
         .collect()
+}
+/// Where the first block has this column.
+#[cfg(test)]
+pub(crate) fn place_of_column(
+    path: &std::path::Path,
+    part: Part,
+) -> Option<std::ops::Range<usize>> {
+    let mut file = std::fs::File::open(path).unwrap();
+    let footer = Footer::decode(read_footer(&mut file).unwrap()).unwrap();
+    let parts = &footer.blocks[0].1;
+    let (_, (from, to)) = parts.columns.iter().find(|(id, _)| id.0 == part)?;
+    let (first, last) = (parts.chunks[*from as usize], parts.chunks[*to as usize - 1]);
+    Some(first.at as usize..last.at as usize + last.stored as usize)
 }
 /// Where the first block has its filter of this kind, and its length.
 #[cfg(test)]

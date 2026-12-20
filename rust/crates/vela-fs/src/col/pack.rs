@@ -370,6 +370,40 @@ pub(crate) fn read_bits(input: &mut Source<'_>, count: usize) -> io::Result<Vec<
         _ => return Err(damaged()),
     })
 }
+/// Where the bits are set that [`bits`] stored.
+pub(crate) fn read_set_bits(input: &mut Source<'_>, count: usize) -> io::Result<Vec<u32>> {
+    Ok(match input.byte()? {
+        0 => Vec::new(),
+        1 => {
+            input.charge(count * 4)?;
+            (0..count as u32).collect()
+        }
+        2 => {
+            let bytes = input.blob()?;
+            if bytes.len() != count.div_ceil(8) {
+                return Err(damaged());
+            }
+            let ones: u32 = bytes.iter().map(|byte| byte.count_ones()).sum();
+            input.charge(ones as usize * 4)?;
+            let mut all = Vec::with_capacity(ones as usize);
+            for (bytes, start) in bytes.chunks(8).zip((0_u32..).step_by(64)) {
+                let mut word = [0; 8];
+                word[..bytes.len()].copy_from_slice(bytes);
+                let mut word = u64::from_le_bytes(word);
+                while word > 0 {
+                    all.push(start + word.trailing_zeros());
+                    word &= word - 1;
+                }
+            }
+            // No bits follow the last one.
+            if all.last().is_some_and(|&last| last as usize >= count) {
+                return Err(damaged());
+            }
+            all
+        }
+        _ => return Err(damaged()),
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -430,12 +464,18 @@ mod tests {
             vec![true; 9],
             vec![false; 9],
             vec![true, false, true],
+            (0..200).map(|at| at % 63 == 1).collect(),
         ] {
             let mut out = Sink::default();
             bits(&mut out, &all);
             let streams = out.into_streams();
             let mut input = Source::new(&streams).unwrap();
             assert_eq!(read_bits(&mut input, all.len()).unwrap(), all);
+            input.finish().unwrap();
+            let mut input = Source::new(&streams).unwrap();
+            let set = read_set_bits(&mut input, all.len()).unwrap();
+            let wanted = (0..all.len() as u32).filter(|&at| all[at as usize]);
+            assert_eq!(set, wanted.collect::<Vec<_>>());
             input.finish().unwrap();
         }
     }

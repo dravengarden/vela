@@ -5,7 +5,9 @@
 //! line is kept as it is: definitions, epochs, and rare or older records.
 
 use super::damaged;
-use super::pack::{Sink, Source, bits, numbers, read_bits, read_numbers, unzigzag, zigzag};
+use super::pack::{
+    Sink, Source, bits, numbers, read_bits, read_numbers, read_set_bits, unzigzag, zigzag,
+};
 use super::text::{Texts, read_texts, texts};
 use crate::raw::fold::Map;
 use std::io;
@@ -14,6 +16,9 @@ use std::io;
 const MAX_COLUMNS: usize = 64;
 /// An attribute gets one when at least one in so many records has it.
 const RARE: usize = 4;
+/// Bodies of records from this severity number on have a column of their own:
+/// many queries need no others.
+const SEVERE: u64 = 17;
 
 /// The object whose members are stored as if they were attributes.
 pub(crate) const SPAN: &str = "otel.span";
@@ -37,7 +42,12 @@ pub(crate) enum Part {
     Redaction,
     Severity,
     SeverityText,
+    /// Which of the next two columns has the body of each record.
+    BodyPlace,
+    /// Bodies of records without a severity number of [`SEVERE`] or more.
     Body,
+    /// All other bodies.
+    SevereBody,
     Dropped,
     Trace,
     Span,
@@ -56,7 +66,7 @@ pub(crate) enum Part {
 
 impl Part {
     pub(crate) fn from_number(number: u8) -> Option<Self> {
-        const ALL: [Part; 22] = [
+        const ALL: [Part; 24] = [
             Part::Other,
             Part::Lengths,
             Part::Time,
@@ -68,7 +78,9 @@ impl Part {
             Part::Redaction,
             Part::Severity,
             Part::SeverityText,
+            Part::BodyPlace,
             Part::Body,
+            Part::SevereBody,
             Part::Dropped,
             Part::Trace,
             Part::Span,
@@ -81,6 +93,9 @@ impl Part {
             Part::Attribute,
         ];
         ALL.get(usize::from(number)).copied()
+    }
+    pub(crate) fn is_body(self) -> bool {
+        matches!(self, Self::Body | Self::SevereBody)
     }
 }
 
@@ -669,13 +684,28 @@ pub(crate) fn encode(
         Event event,
         ServiceId service_id
     );
-    let bodies: Vec<Value<'_>> = records.iter().filter_map(|r| r.body).collect();
-    if !bodies.is_empty() {
+    let mut bodies = [Vec::new(), Vec::new()];
+    let mut severe = Vec::new();
+    for record in &records {
+        if let Some(body) = record.body {
+            let is_severe = record.severity.is_some_and(|number| number >= SEVERE);
+            severe.push(is_severe);
+            bodies[usize::from(is_severe)].push(body);
+        }
+    }
+    if !severe.is_empty() {
         let mut sink = Sink::default();
         let there: Vec<bool> = records.iter().map(|r| r.body.is_some()).collect();
         bits(&mut sink, &there);
-        values(&mut sink, &bodies, None);
-        add(Part::Body, 0, sink.into_streams());
+        bits(&mut sink, &severe);
+        add(Part::BodyPlace, 0, sink.into_streams());
+    }
+    for (part, bodies) in [Part::Body, Part::SevereBody].into_iter().zip(bodies) {
+        if !bodies.is_empty() {
+            let mut sink = Sink::default();
+            values(&mut sink, &bodies, None);
+            add(part, 0, sink.into_streams());
+        }
     }
     if records.iter().any(|r| r.has_span) {
         let mut sink = Sink::default();
@@ -837,7 +867,9 @@ impl Values {
         if counts[0] > 0 {
             match input.byte()? {
                 0 => plain = Some(read_texts(input, counts[0])?),
-                1 if counts[0] == count => near = Some(read_numbers(input, count, times)?),
+                1 if counts[0] == count && times.is_some() => {
+                    near = Some(read_numbers(input, count, times)?);
+                }
                 _ => return Err(damaged()),
             }
         }
@@ -859,6 +891,46 @@ impl Values {
             ints,
             other,
         })
+    }
+    /// Put the values of `other` at the positions `at` among these `count`, so
+    /// that equal texts get equal codes. None are stored as numbers.
+    fn join(&mut self, count: usize, other: Self, at: &[u32]) -> io::Result<()> {
+        if let (Ok(0), Ok(0), Some(all), Some(texts)) =
+            (&self.kinds, &other.kinds, &mut self.plain, &other.plain)
+        {
+            let own = all.codes.take();
+            let own = own.unwrap_or_else(|| (0..all.distinct.len() as u32).collect());
+            all.codes = Some(interleave(&own, &all.add(texts)?, at));
+            return Ok(());
+        }
+        let length = |texts: &Option<Texts>| texts.as_ref().map_or(0, Texts::len);
+        let (plain, others) = (length(&self.plain), length(&self.other));
+        let before = [plain, self.ints.len(), 0, 0, others, others];
+        let kinds = |values: &Self, count, before: [usize; 6]| -> Vec<(u8, u32)> {
+            let places = (0..count).map(|at| values.place(at));
+            places
+                .map(|(kind, at)| (kind, (at + before[usize::from(kind)]) as u32))
+                .collect()
+        };
+        let own = kinds(self, count, [0; 6]);
+        let added = kinds(&other, at.len(), before);
+        self.kinds = Err(interleave(&own, &added, at));
+        self.ints.extend(other.ints);
+        for (all, texts) in [
+            (&mut self.plain, other.plain),
+            (&mut self.other, other.other),
+        ] {
+            match (&mut *all, texts) {
+                (Some(all), Some(texts)) => {
+                    let own = all.codes.take();
+                    let own = own.unwrap_or_else(|| (0..all.distinct.len() as u32).collect());
+                    all.codes = Some([own, all.add(&texts)?].concat());
+                }
+                (None, texts) => *all = texts,
+                (Some(_), None) => {}
+            }
+        }
+        Ok(())
     }
     /// The kind of a value, and where it is among those of its kind.
     fn place(&self, at: usize) -> (u8, usize) {
@@ -966,6 +1038,81 @@ impl Others {
     }
 }
 
+/// Which records have a body, and which of those bodies are in
+/// [`Part::SevereBody`].
+#[derive(Debug)]
+pub(crate) struct Bodies {
+    places: Places,
+    count: usize,
+    severe: Vec<u32>,
+}
+impl Bodies {
+    fn len(&self, part: Part) -> usize {
+        match part {
+            Part::SevereBody => self.severe.len(),
+            _ => self.count - self.severe.len(),
+        }
+    }
+    /// The columns that have the bodies of some of `count` rows, which rise.
+    fn used(&self, rows: &[u32], count: usize) -> Vec<Part> {
+        let mut used = [self.len(Part::Body) > 0, !self.severe.is_empty()];
+        if rows.len() < count {
+            let there = std::mem::take(&mut used);
+            let mut severe = self.severe.iter().copied().peekable();
+            for &row in rows {
+                if used == there {
+                    break;
+                }
+                let Some(place) = self.places.get(row as usize) else {
+                    continue;
+                };
+                while severe.next_if(|&at| (at as usize) < place).is_some() {}
+                used[usize::from(severe.peek() == Some(&(place as u32)))] = true;
+            }
+        }
+        let parts = [Part::Body, Part::SevereBody].into_iter().zip(used);
+        parts
+            .filter_map(|(part, used)| used.then_some(part))
+            .collect()
+    }
+    /// The places of the values of one column alone.
+    fn places_in(&self, part: Part) -> Places {
+        if self.len(part) == self.count {
+            return self.places.clone();
+        }
+        let mut own = vec![NOWHERE; self.count];
+        if part == Part::SevereBody {
+            for (&at, place) in self.severe.iter().zip(0..) {
+                own[at as usize] = place;
+            }
+        } else {
+            let all: Vec<u32> = (0..self.len(part) as u32).collect();
+            own = interleave(&all, &vec![NOWHERE; self.severe.len()], &self.severe);
+        }
+        match &self.places {
+            Places::All => Places::Some(own),
+            Places::Some(all) => {
+                let own = |&place: &u32| own.get(place as usize).copied().unwrap_or(NOWHERE);
+                Places::Some(all.iter().map(own).collect())
+            }
+        }
+    }
+}
+
+/// Put `some` at the positions `at`, which rise, among `all`.
+fn interleave<T: Copy>(all: &[T], some: &[T], at: &[u32]) -> Vec<T> {
+    let mut out = Vec::with_capacity(all.len() + some.len());
+    let mut rest = all;
+    for (&value, &at) in some.iter().zip(at) {
+        let (before, after) = rest.split_at(at as usize - out.len());
+        out.extend_from_slice(before);
+        out.push(value);
+        rest = after;
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 /// Something that was read of a block.
 #[derive(Debug)]
 pub(crate) enum Column {
@@ -974,20 +1121,25 @@ pub(crate) enum Column {
     Optional(Places, Vec<u64>),
     Texts(Places, Texts),
     Values(Places, Values),
+    Bodies(Bodies),
     Bits(Vec<bool>),
     Rest(Rest),
 }
 
 /// Read one column of a block with `lines` lines and `rows` records in
-/// columns. `times` are needed for [`needs_time`].
+/// columns. `base` is the one that [`needs`] tells.
 pub(crate) fn decode(
     id: ColumnId,
     streams: &[Vec<u8>],
     lines: usize,
     rows: usize,
-    times: Option<&[u64]>,
+    base: Option<&Column>,
     names: usize,
 ) -> io::Result<Column> {
+    let times = match base {
+        Some(Column::Numbers(times)) => Some(&times[..]),
+        _ => None,
+    };
     let mut input = Source::new(streams)?;
     let input_ref = &mut input;
     let column = match id.0 {
@@ -1044,7 +1196,23 @@ pub(crate) fn decode(
             let (places, count) = Places::read(input_ref, rows)?;
             Column::Texts(places, read_texts(input_ref, count)?)
         }
-        Part::Body | Part::Attribute => {
+        Part::BodyPlace => {
+            let (places, count) = Places::read(input_ref, rows)?;
+            let severe = read_set_bits(input_ref, count)?;
+            Column::Bodies(Bodies {
+                places,
+                count,
+                severe,
+            })
+        }
+        Part::Body | Part::SevereBody => {
+            let Some(Column::Bodies(bodies)) = base else {
+                return Err(damaged());
+            };
+            let count = bodies.len(id.0);
+            Column::Values(Places::All, Values::read(input_ref, count, None)?)
+        }
+        Part::Attribute => {
             let (places, count) = Places::read(input_ref, rows)?;
             let base = times.map(|times| places.pick(times));
             Column::Values(places, Values::read(input_ref, count, base.as_deref())?)
@@ -1085,15 +1253,61 @@ pub(crate) fn decode(
     Ok(column)
 }
 
-/// Whether [`decode`] needs the times of the records for this column.
-pub(crate) fn needs_time(id: ColumnId, names: &[Name]) -> bool {
+/// The earlier column that [`decode`] needs for this one.
+pub(crate) fn needs(id: ColumnId, names: &[Name]) -> Option<Part> {
     match id.0 {
-        Part::Observed | Part::Received => true,
+        Part::Observed | Part::Received => Some(Part::Time),
+        Part::Body | Part::SevereBody => Some(Part::BodyPlace),
         Part::Attribute => names
             .get(id.1 as usize)
-            .is_some_and(|name| near_time(name.span, &name.text)),
-        _ => false,
+            .is_some_and(|name| near_time(name.span, &name.text))
+            .then_some(Part::Time),
+        _ => None,
     }
+}
+
+/// The columns that have the bodies of some of `count` rows, which rise.
+pub(crate) fn body_parts(columns: &[(ColumnId, Column)], rows: &[u32], count: usize) -> Vec<Part> {
+    match find(columns, (Part::BodyPlace, 0)) {
+        Some(Column::Bodies(bodies)) => bodies.used(rows, count),
+        _ => Vec::new(),
+    }
+}
+
+/// Put the bodies that were read into the column [`Part::Body`].
+pub(crate) fn join_bodies(columns: &mut Vec<(ColumnId, Column)>) -> io::Result<()> {
+    let at = |part| columns.binary_search_by_key(&(part, 0), |(id, _)| *id);
+    let Ok(places) = at(Part::BodyPlace) else {
+        return Ok(());
+    };
+    let read = [Part::Body, Part::SevereBody].map(|part| at(part).is_ok());
+    let mut take = || match columns.remove(places + 1) {
+        (_, Column::Values(_, values)) => Ok(values),
+        _ => Err(damaged()),
+    };
+    let all = [read[0].then(&mut take), read[1].then(&mut take)];
+    let Column::Bodies(bodies) = &columns[places].1 else {
+        return Err(damaged());
+    };
+    let body = match all {
+        [None, None] => return Ok(()),
+        [Some(values), None] => (bodies.places_in(Part::Body), values?),
+        [None, Some(values)] => (bodies.places_in(Part::SevereBody), values?),
+        [Some(values), Some(severe)] => {
+            let mut values = values?;
+            values.join(bodies.len(Part::Body), severe?, &bodies.severe)?;
+            (bodies.places.clone(), values)
+        }
+    };
+    let body = ((Part::Body, 0), Column::Values(body.0, body.1));
+    columns.insert(places + 1, body);
+    Ok(())
+}
+
+/// One of `columns`, which are in the order of their ids.
+pub(crate) fn find(columns: &[(ColumnId, Column)], id: ColumnId) -> Option<&Column> {
+    let at = columns.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+    Some(&columns[at].1)
 }
 
 /// All columns of a block.
@@ -1140,11 +1354,7 @@ impl<'a> Lines<'a> {
     }
 
     fn column(&self, part: Part) -> Option<&Column> {
-        let at = self
-            .columns
-            .binary_search_by_key(&(part, 0), |(id, _)| *id)
-            .ok()?;
-        Some(&self.columns[at].1)
+        find(&self.columns, (part, 0))
     }
     fn number(&self, part: Part, row: usize) -> Option<u64> {
         match self.column(part)? {
@@ -1392,8 +1602,7 @@ pub(crate) fn round_trip(text: &[u8]) -> (Vec<Encoded>, usize) {
     });
     let lines = text.split_inclusive(|&b| b == b'\n').count();
     let mut others = 0;
-    let mut times = None;
-    let mut columns = Vec::new();
+    let mut columns: Vec<(ColumnId, Column)> = Vec::new();
     if encoded[0].id.0 == Part::Other {
         // The container has this number.
         let mut input = Source::new(&encoded[0].streams).unwrap();
@@ -1404,9 +1613,8 @@ pub(crate) fn round_trip(text: &[u8]) -> (Vec<Encoded>, usize) {
             .count();
     }
     for column in &encoded {
-        let base = needs_time(column.id, &names.all)
-            .then_some(times.as_deref())
-            .flatten();
+        let base = needs(column.id, &names.all);
+        let base = base.and_then(|part| find(&columns, (part, 0)));
         let got = decode(
             column.id,
             &column.streams,
@@ -1416,11 +1624,9 @@ pub(crate) fn round_trip(text: &[u8]) -> (Vec<Encoded>, usize) {
             names.all.len(),
         )
         .unwrap_or_else(|_| panic!("{:?}", column.id));
-        if let (Part::Time, Column::Numbers(all)) = (column.id.0, &got) {
-            times = Some(all.clone());
-        }
         columns.push((column.id, got));
     }
+    join_bodies(&mut columns).unwrap();
     let mut out = Vec::new();
     let mut whole = Lines::new(columns, &names.all).unwrap();
     whole.write(&mut out, lines, &definitions, None).unwrap();
@@ -1475,6 +1681,113 @@ mod tests {
             .map(|n| lines[n * 7 % lines.len()].replace('3', &n.to_string()) + "\n")
             .collect();
         round_trip(many.as_bytes());
+    }
+
+    const BODIES: [Option<&str>; 8] = [
+        None,
+        Some("null"),
+        Some("\"same\""),
+        Some("\"\""),
+        Some("7"),
+        Some("true"),
+        Some("1.5"),
+        Some("{\"a\":[\"same\"]}"),
+    ];
+
+    fn line(severity: Option<u64>, body: Option<&str>) -> String {
+        let severity = severity.map(|number| format!(",\"severity_number\":{number}"));
+        let body = body.map(|body| format!(",\"body\":{body}"));
+        let (severity, body) = (severity.unwrap_or_default(), body.unwrap_or_default());
+        format!("{{\"received_unix_nano\":3{severity}{body}}}\n")
+    }
+
+    fn read_all(encoded: &[Encoded], rows: usize) -> Vec<(ColumnId, Column)> {
+        let mut columns = Vec::new();
+        for column in encoded {
+            let base = needs(column.id, &[]);
+            let base = base.and_then(|part| find(&columns, (part, 0)));
+            let got = decode(column.id, &column.streams, rows, rows, base, 0).unwrap();
+            columns.push((column.id, got));
+        }
+        columns
+    }
+
+    #[test]
+    fn the_severity_number_alone_decides_where_a_body_is() {
+        let parts = |text: &str| -> Vec<Part> {
+            let (encoded, others) = round_trip(text.as_bytes());
+            assert_eq!(others, 0);
+            let parts = encoded.iter().map(|column| column.id.0);
+            parts
+                .filter(|part| *part == Part::BodyPlace || part.is_body())
+                .collect()
+        };
+        for number in [None, Some(0), Some(9), Some(16), Some(17), Some(24)] {
+            let severe = number >= Some(17);
+            let part = [Part::Body, Part::SevereBody][usize::from(severe)];
+            for body in &BODIES[1..] {
+                let text = line(number, *body);
+                assert_eq!(parts(&text), [Part::BodyPlace, part], "{text}");
+                let text = line(number, None) + &text;
+                assert_eq!(parts(&text), [Part::BodyPlace, part], "{text}");
+            }
+            assert_eq!(parts(&line(number, None)), []);
+        }
+        let both = line(Some(17), Some("1")) + &line(Some(16), Some("1"));
+        let all = [Part::BodyPlace, Part::Body, Part::SevereBody];
+        assert_eq!(parts(&both), all);
+    }
+
+    #[test]
+    fn joined_bodies_have_one_code_for_each_value() {
+        let of_kind: Vec<&[Option<&str>]> = (1..BODIES.len()).map(|at| &BODIES[at..=at]).collect();
+        let sets = [&BODIES[..], &BODIES[1..], &BODIES[2..4]];
+        // Texts that are all different have no dictionary.
+        let different: Vec<String> = (0..20).map(|n| format!("\"{n}{n}x\"")).collect();
+        let different: Vec<Option<&str>> = different.iter().map(|text| Some(&**text)).collect();
+        let mixed: Vec<_> = different.iter().copied().chain([Some("true")]).collect();
+        let sets = [&sets[..], &[&different, &different[7..], &mixed]].concat();
+        for plain in sets.iter().chain(&of_kind) {
+            for severe in sets.iter().chain(&of_kind) {
+                let rows: Vec<(bool, Option<&str>)> = (0..90)
+                    .map(|row| {
+                        let is_severe = row % 3 == 1;
+                        let of = if is_severe { severe } else { plain };
+                        (is_severe, of[row / 3 % of.len()])
+                    })
+                    .collect();
+                let text: String = rows
+                    .iter()
+                    .map(|&(severe, body)| line(severe.then_some(21), body))
+                    .collect();
+                let (encoded, _) = round_trip(text.as_bytes());
+                let mut columns = read_all(&encoded, rows.len());
+                join_bodies(&mut columns).unwrap();
+                assert!(find(&columns, (Part::SevereBody, 0)).is_none());
+                let Some(Column::Values(places, values)) = find(&columns, (Part::Body, 0)) else {
+                    assert!(rows.iter().all(|row| row.1.is_none()));
+                    continue;
+                };
+                let mut codes: Map<&str, Result<u32, u64>> = Map::default();
+                for (row, (_, body)) in rows.iter().enumerate() {
+                    let at = places.get(row);
+                    assert_eq!(at.is_some(), body.is_some());
+                    let (Some(at), Some(body)) = (at, body) else {
+                        continue;
+                    };
+                    let mut out = Vec::new();
+                    values.get(at).write(&mut out);
+                    assert_eq!(out, body.as_bytes());
+                    let code = values.code(at);
+                    assert!(code.is_err() || code.unwrap() < values.codes());
+                    assert_eq!(*codes.entry(body).or_insert(code), code, "{body}");
+                }
+                let mut distinct: Vec<_> = codes.values().collect();
+                distinct.sort_unstable();
+                distinct.dedup();
+                assert_eq!(distinct.len(), codes.len());
+            }
+        }
     }
 }
 

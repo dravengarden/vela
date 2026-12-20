@@ -81,6 +81,10 @@ impl<'a> Source<'a> {
         self.main = rest;
         Ok(bytes)
     }
+    /// Whether the following number stream has untransformed short codes.
+    pub(super) fn has_small_planes(&self) -> bool {
+        matches!(self.main, [PLANES, 0, 1..=16, ..])
+    }
     pub(super) fn peek(&self) -> io::Result<u8> {
         self.main.first().copied().ok_or_else(damaged)
     }

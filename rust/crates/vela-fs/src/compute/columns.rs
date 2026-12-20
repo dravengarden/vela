@@ -402,13 +402,16 @@ fn search(
         let hidden = id.0 == Part::Attribute && name.is_some_and(|n| &*n.text == "span_id");
         let cells = cells.ok_or_else(damaged)?;
         match cells.data {
-            Data::Texts(texts)
-                if texts.codes.is_none()
-                    && texts
-                        .distinct
-                        .ascii()
-                        .is_some_and(|bytes| !needle.is_in(bytes)) =>
-            {
+            Data::Texts(texts) if !hidden && texts.distinct.ascii().is_some() => {
+                let hits = texts.distinct.matches(needle);
+                if hits.contains(&true) {
+                    for &row in &*rows {
+                        let row = row as usize;
+                        if let Some(at) = cells.places.get(row) {
+                            found[row] |= hits[texts.code(at) as usize];
+                        }
+                    }
+                }
                 return Ok(());
             }
             Data::Values(values) if id.0 != Part::Body && values.integer_codes().is_some() => {
@@ -464,6 +467,22 @@ fn search(
     Ok(())
 }
 
+/// A contiguous set of definition numbers needs only a range check.
+fn known_ids(ids: &[u64], definitions: &Definitions) -> bool {
+    if definitions.len() <= ids.len() / 8
+        && let Some(&first) = definitions.keys().min()
+        && definitions.keys().max().unwrap() - first == definitions.len() as u64 - 1
+    {
+        return ids
+            .iter()
+            .map(|id| id.wrapping_sub(first))
+            .max()
+            .is_none_or(|last| last < definitions.len() as u64);
+    }
+    ids.chunk_by(|a, b| a == b)
+        .all(|run| definitions.contains_key(&run[0]))
+}
+
 impl Block {
     fn valid(&self, definitions: &Definitions) -> bool {
         for part in [Part::Severity, Part::Definition, Part::Compact] {
@@ -472,16 +491,16 @@ impl Block {
             } else {
                 u64::from(u32::MAX)
             };
+            // The bounds are masks of the low 8 or 32 bits. A bit outside
+            // the mask in any value survives the union.
             if let Some(Column::Optional(_, all)) = self.column((part, 0))
-                && all.iter().any(|&n| n > most)
+                && all.iter().fold(0, |bits, n| bits | n) > most
             {
                 return false;
             }
         }
         if let Some(Column::Optional(_, ids)) = self.column((Part::Definition, 0))
-            && ids
-                .chunk_by(|a, b| a == b)
-                .any(|run| !definitions.contains_key(&run[0]))
+            && !known_ids(ids, definitions)
         {
             return false;
         }
@@ -884,16 +903,24 @@ impl<'a> Columnar<'a> {
                 self.reader = Some(reader);
                 return Ok(Some(()));
             };
-            // With one valid string column there is no drift to report.
+            // Present strings are valid. Only absent rows can show drift.
             // A single equality needs one code count, regardless of skew.
             if let [want] = wanted.as_slice()
-                && let Column::Values(Places::All, values) = &column
-                && let Some(n) = values.texts().and_then(|texts| texts.count_one(want))
+                && let Column::Values(_, values) = &column
+                && let Some(texts) = values.texts()
+                && let Some(n) = texts.count_one(want)
             {
                 if n > 0 {
                     let mut slots = self.plan.row();
                     slots.0[0] = S::text(want);
                     push.many(bounds.0, &mut slots, n);
+                }
+                if texts.len() < parts.rows {
+                    push.many(
+                        bounds.0,
+                        &mut self.plan.row(),
+                        (parts.rows - texts.len()) as u64,
+                    );
                 }
                 self.reader = Some(reader);
                 return Ok(Some(()));
@@ -938,15 +965,49 @@ impl<'a> Columnar<'a> {
                 Origin::Attribute(Some(name)) => block.cells((Part::Attribute, *name)),
                 _ => None,
             }
-            && let Some(groups) = cells.histogram(block.rows, self.decisive.is_some())
         {
-            let fields = [Some(cells)];
-            let mut slots = self.plan.row();
-            for (row, count) in groups {
-                self.project(&block, &fields, row as usize, &mut slots)?;
-                push.many(bounds.0, &mut slots, count);
+            // All present integers are valid for an integer binding. Only
+            // the hits and the missing values can affect this reduction.
+            if self.plan.track.is_none()
+                && matches!(origin, Origin::Attribute(_))
+                && self
+                    .decisive
+                    .as_ref()
+                    .is_some_and(|field| field.ty == Type::Int)
+                && let Some(predicate) = &self.plan.predicate
+                && let [
+                    Instruction::Load(0),
+                    Instruction::Const(S::Int(want)),
+                    Instruction::Apply(Code::Eq, 0, 1),
+                ] = predicate.code.as_slice()
+                && let Data::Values(values) = cells.data
+                && let Some(ints) = values.integer_codes()
+            {
+                let code = crate::col::pack::zigzag(*want);
+                let n = ints.iter().filter(|&&v| v == code).count();
+                if n > 0 {
+                    let mut slots = self.plan.row();
+                    slots.0[0] = S::Int(*want);
+                    push.many(bounds.0, &mut slots, n as u64);
+                }
+                if ints.len() < block.rows {
+                    push.many(
+                        bounds.0,
+                        &mut self.plan.row(),
+                        (block.rows - ints.len()) as u64,
+                    );
+                }
+                return Ok(Some(()));
             }
-            return Ok(Some(()));
+            if let Some(groups) = cells.histogram(block.rows, self.decisive.is_some()) {
+                let fields = [Some(cells)];
+                let mut slots = self.plan.row();
+                for (row, count) in groups {
+                    self.project(&block, &fields, row as usize, &mut slots)?;
+                    push.many(bounds.0, &mut slots, count);
+                }
+                return Ok(Some(()));
+            }
         }
         let alike = if push.counts() {
             self.decide(&block, &mut rows)?
@@ -1294,6 +1355,39 @@ impl<'a> Columnar<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_and_sparse_definition_ranges_require_every_id() {
+        let mut state = 73_u64;
+        for step in [1, 2, 5] {
+            let mut definitions = Definitions::default();
+            for n in 0..32 {
+                definitions.insert(
+                    97 + step * n,
+                    Definition {
+                        number: n as u32,
+                        service: "a".into(),
+                        fields: BTreeMap::new(),
+                    },
+                );
+                let mut ids: Vec<_> = (0..512)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        97 + (state >> 32) % (n + 1) * step
+                    })
+                    .collect();
+                for last in [97, 96, 98, 97 + step * n, 98 + step * n, u64::MAX] {
+                    ids[511] = last;
+                    assert_eq!(
+                        known_ids(&ids, &definitions),
+                        ids.iter().all(|id| definitions.contains_key(id))
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_severity_that_is_not_text_is_left_to_the_lines() {

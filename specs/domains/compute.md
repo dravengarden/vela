@@ -53,6 +53,10 @@ trees for unreferenced fields:
 - Share `max_threads` among the files of all streams of a data directory, and
   merge partial states in the order of streams, generations and blocks. The
   answer and its gaps do not depend on the number of threads.
+- A partial group may transfer its state directly into an unused slot.
+  Retain the same smallest keys and account for each excess group once.
+  Counting equal integers or text codes for a single attribute must still
+  apply the missing policy to the full number of absent rows.
 - Drop a row in a column before its projection only if the predicate rejects it
   for a valid value of the only field that can be missing or invalid, so that
   no count of missing, invalid, unknown or excluded rows changes.
@@ -75,6 +79,7 @@ trees for unreferenced fields:
 
 - Verified-by: `test:rust/crates/vela-cel/tests/alloc.rs::both_tiers_are_allocation_free`
 - Verified-by: `test:rust/crates/vela-cli/tests/live_alloc.rs::warmed_live_dispatch_does_not_allocate`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::sparse_counts_and_group_merges_match_the_line_scan`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::projection_escapes_and_file_local_definitions`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
 - Verified-by: `test:rust/crates/vela-fs/src/prefilter.rs::skipped_lines_never_match`

@@ -525,6 +525,56 @@ fn golden_segment() {
 }
 
 #[test]
+fn sparse_counts_and_group_merges_match_the_line_scan() {
+    let tmp = TempDir::new("col-sparse-count");
+    let mut state = 101_u64;
+    for n in 1..=3 {
+        let records = rows_lines((0..1500).map(|i| {
+            let mut row = rec(i, T0);
+            row.fields.clear();
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let v = state >> 32;
+            if !v.is_multiple_of(4) {
+                row.fields
+                    .insert("num".into(), json!((v % 43).cast_signed() - 20));
+                row.fields
+                    .insert("tag".into(), json!(format!("item-{}", v % 43)));
+            }
+            row
+        }));
+        sealed(&tmp.0, n, &records);
+    }
+    for (field, ty, value) in [("num", "int", "2"), ("tag", "string", "'item-17'")] {
+        for missing in ["unknown", "exclude"] {
+            for select in [None, Some(format!("a == {value}"))] {
+                let plan = json!({"version": 1, "fields": {"a": {"attr": format!("attributes.{field}"), "type": ty, "missing":missing}},
+                    "select": select, "group_by":["a"], "max_groups":13, "reduce": {"n": {"op": "count"}}});
+                let plan = vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap();
+                let reference = json!(compute::reference_scan(&tmp.0, &plan).unwrap());
+                for threads in [1, 4] {
+                    let pace = compute::Pacer::new(
+                        compute::Limits {
+                            profile: Some("performance".into()),
+                            max_threads: Some(threads),
+                            ..Default::default()
+                        }
+                        .resolve()
+                        .unwrap(),
+                        false,
+                    );
+                    assert_eq!(
+                        json!(compute::limited_scan(&tmp.0, &plan, &pace).unwrap()),
+                        reference
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_damaged_identifier_column_reports_the_same_gap_for_equality() {
     let tmp = TempDir::new("col-id-gap");
     let dir = &tmp.0;

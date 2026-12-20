@@ -152,13 +152,19 @@ impl IgnoreCase {
     }
 
     pub(crate) fn is_in(&self, hay: &[u8]) -> bool {
+        self.find(hay).is_some()
+    }
+
+    /// The first match and the number of bytes it occupies.
+    pub(crate) fn find(&self, hay: &[u8]) -> Option<(usize, usize)> {
         const STEP: usize = 32;
         // Letters differ by this bit only. Other bytes can look equal too, and
         // are told apart later.
         const CASE: u8 = 0x20;
-        let Some(last_start) = hay.len().checked_sub(self.lower.len()) else {
-            return false;
-        };
+        if self.lower.is_empty() {
+            return None;
+        }
+        let last_start = hay.len().checked_sub(self.lower.len())?;
         let columns = self.rare.map(|at| &hay[at..=last_start + at]);
         let bytes = self.rare.map(|at| self.lower[at] | CASE);
         let rare = |a: u8, b: u8| (a | CASE) ^ bytes[0] | (b | CASE) ^ bytes[1] == 0;
@@ -168,14 +174,24 @@ impl IgnoreCase {
         };
         let (first, tail) = columns[0].as_chunks::<STEP>();
         let (second, _) = columns[1].as_chunks::<STEP>();
-        let found = first.iter().zip(second).enumerate().any(|(i, (a, b))| {
-            let hits = a
-                .iter()
-                .zip(b)
-                .fold(0, |n, (a, b)| n | u8::from(rare(*a, *b)));
-            hits != 0 && (i * STEP..(i + 1) * STEP).any(matches)
-        });
-        found || (last_start + 1 - tail.len()..=last_start).any(matches)
+        let found = first
+            .iter()
+            .zip(second)
+            .enumerate()
+            .find_map(|(i, (a, b))| {
+                let hits = a
+                    .iter()
+                    .zip(b)
+                    .fold(0, |n, (a, b)| n | u8::from(rare(*a, *b)));
+                if hits == 0 {
+                    None
+                } else {
+                    (i * STEP..(i + 1) * STEP).find(|&at| matches(at))
+                }
+            });
+        found
+            .or_else(|| (last_start + 1 - tail.len()..=last_start).find(|&at| matches(at)))
+            .map(|at| (at, self.lower.len()))
     }
 }
 

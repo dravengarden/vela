@@ -170,6 +170,12 @@ within the plan text limit. Missing attributes still follow the
 plan's missing-value policy. A trace lookup preserves the stored spelling
 of each matching identifier and the order of its records.
 
+A joined ASCII search must accept only matches wholly inside one value,
+including when a dictionary contains empty strings. Short dictionary
+codes decoded directly from byte planes must obey the same bounds as
+wide numbers. A range check for definition IDs is sufficient only after
+proving the range has no holes.
+
 A filter evaluated on projected rows sees both a dotted field and the root
 of the nested path, with the same precedence as on original lines.
 Search includes strings supplied by definitions. Selecting rows before
@@ -187,6 +193,10 @@ wholly inside the range when no other predicates require row evidence;
 decode boundary or filtered blocks. Never mix index counts and row decoding
 for the same block. Replay and `--verify` read full blocks/generations.
 
+- Verified-by: `test:rust/crates/vela-fs/src/layout.rs::generation_names_match_decimal_formatting`
+- Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::joined_search_respects_every_boundary`
+- Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::short_codes_match_wide_numbers`
+- Verified-by: `test:rust/crates/vela-fs/src/compute/columns.rs::dense_and_sparse_definition_ranges_require_every_id`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::projected_filters_and_aggregates_equal_the_original_rows`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::projection_checks_the_columns_that_decide_the_answer`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::plans_on_columns_equal_plans_on_lines`

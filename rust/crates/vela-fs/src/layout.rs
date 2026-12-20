@@ -19,17 +19,30 @@ pub(crate) fn active_name(n: u64) -> String {
 
 #[must_use]
 pub(crate) fn col_name(n: u64) -> String {
-    format!("seg-{n:020}.col")
+    segment_name(n, ".col")
+}
+
+fn segment_name(n: u64, suffix: &str) -> String {
+    let mut digits = [b'0'; 20];
+    crate::col::text::decimal_digits(&mut digits, n);
+    let mut name = String::with_capacity(24 + suffix.len());
+    name.push_str("seg-");
+    name.push_str(std::str::from_utf8(&digits).expect("decimal digits"));
+    name.push_str(suffix);
+    name
 }
 
 /// The payload of generation `n`.
 pub(crate) fn payload(dir: &Path, n: u64) -> PathBuf {
-    dir.join(col_name(n))
+    let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 29);
+    path.push(dir);
+    path.push(col_name(n));
+    path
 }
 
 #[must_use]
 pub(crate) fn idx_name(n: u64) -> String {
-    format!("seg-{n:020}.idx.json")
+    segment_name(n, ".idx.json")
 }
 
 #[must_use]
@@ -53,8 +66,14 @@ pub enum StoreName {
 }
 
 fn parse_number(digits: &str) -> Option<u64> {
-    if digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()) {
-        digits.parse().ok()
+    if digits.len() == 20 && digits.as_bytes()[0].is_ascii_digit() {
+        // Parsing checks digits and overflow. Exclude a leading plus even
+        // after stripping the padding.
+        match digits.trim_start_matches('0') {
+            "" => Some(0),
+            rest if rest.starts_with('+') => None,
+            rest => rest.parse().ok(),
+        }
     } else {
         None
     }
@@ -664,6 +683,24 @@ fn readable_prefix(limit: Option<(u64, Option<u64>)>, len: u64) -> io::Result<u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_names_match_decimal_formatting() {
+        let mut n = 0_u64;
+        for _ in 0..2000 {
+            assert_eq!(col_name(n), format!("seg-{n:020}.col"));
+            assert_eq!(idx_name(n), format!("seg-{n:020}.idx.json"));
+            assert_eq!(parse_store_name(&col_name(n)), Some(StoreName::Segment(n)));
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        }
+        for bad in [
+            "000000000000000000+1",
+            "+0000000000000000001",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_number(bad), None);
+        }
+    }
 
     #[test]
     fn parses_store_names_and_rejects_others() {

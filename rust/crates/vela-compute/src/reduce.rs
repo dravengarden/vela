@@ -405,7 +405,18 @@ impl<'a> Engine<'a> {
         }
         let p = self.plan;
         for (key, g) in other.groups {
-            merge(p, admit(p, &mut self.groups, &mut self.overflow, key), g);
+            if self.groups.len() < p.logical.plan.max_groups {
+                match self.groups.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(g);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        merge(p, entry.get_mut(), g);
+                    }
+                }
+            } else {
+                merge(p, admit(p, &mut self.groups, &mut self.overflow, key), g);
+            }
         }
         if let Some(g) = other.overflow {
             merge(p, self.overflow.get_or_insert_with(|| group(p)), g);
@@ -720,17 +731,16 @@ fn admit<'a>(
 ) -> &'a mut Group {
     // Keep the lexicographically smallest keys, independently of arrival order.
     // Evicted state is merged exactly once into a distinct, unforgeable bucket.
-    if groups.len() == p.logical.plan.max_groups && !groups.contains_key(&key) {
-        let overflow = extra.get_or_insert_with(|| group(p));
+    if groups.len() == p.logical.plan.max_groups {
         if &key > groups.last_key_value().unwrap().0 {
-            overflow
-        } else {
-            merge(p, overflow, groups.pop_last().unwrap().1);
-            groups.entry(key).or_insert_with(|| group(p))
+            return extra.get_or_insert_with(|| group(p));
         }
-    } else {
-        groups.entry(key).or_insert_with(|| group(p))
+        if !groups.contains_key(&key) {
+            let overflow = extra.get_or_insert_with(|| group(p));
+            merge(p, overflow, groups.pop_last().unwrap().1);
+        }
     }
+    groups.entry(key).or_insert_with(|| group(p))
 }
 
 #[test]

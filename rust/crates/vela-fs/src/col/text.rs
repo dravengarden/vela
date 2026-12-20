@@ -48,6 +48,23 @@ impl Flat {
         self.bytes.is_ascii().then_some(&self.bytes)
     }
 
+    /// Search the joined bytes, but never count a match crossing a row
+    /// boundary. In either case no later start in that row is needed.
+    pub(crate) fn matches(&self, needle: &crate::prefilter::IgnoreCase) -> Vec<bool> {
+        let mut hits = vec![false; self.len()];
+        let mut start = 0;
+        let mut row = 0;
+        while let Some((offset, len)) = needle.find(&self.bytes[start..]) {
+            let at = start + offset;
+            while self.ends[row] as usize <= at {
+                row += 1;
+            }
+            start = self.ends[row] as usize;
+            hits[row] = at + len <= start;
+        }
+        hits
+    }
+
     fn end(&mut self) -> io::Result<()> {
         if self.bytes.len() > MAX_DECODED {
             return Err(damaged());
@@ -199,7 +216,7 @@ fn nested(out: &mut Sink, all: &[&[u8]], depth: u8) {
 }
 
 /// Write at the end of a zero-padded buffer and return the first digit.
-pub(super) fn decimal_digits(digits: &mut [u8; 20], number: u64) -> usize {
+pub(crate) fn decimal_digits(digits: &mut [u8; 20], number: u64) -> usize {
     const DECIMAL_PAIRS: [[u8; 2]; 100] = {
         let mut pairs = [[0; 2]; 100];
         let mut i = 0;
@@ -522,6 +539,27 @@ fn read_nested(input: &mut Source<'_>, count: usize, depth: u8) -> io::Result<Te
 }
 
 fn read_codes(input: &mut Source<'_>, count: usize, size: usize) -> io::Result<Vec<u32>> {
+    // Keep the same stream and allocation checks, but avoid a temporary
+    // vector of wide integers for short dictionary and template codes.
+    if input.has_small_planes() {
+        let (low, high) = super::pack::small_planes(input, count)?.ok_or_else(damaged)?;
+        let codes: Vec<u32> = if high.is_empty() {
+            low.iter().map(|&lo| u32::from(lo)).collect()
+        } else {
+            low.iter()
+                .zip(high)
+                .map(|(&lo, &hi)| u32::from(u16::from_le_bytes([lo, hi])))
+                .collect()
+        };
+        if codes
+            .iter()
+            .max()
+            .is_some_and(|&most| most as usize >= size)
+        {
+            return Err(damaged());
+        }
+        return Ok(codes);
+    }
     let codes = read_numbers(input, count, None)?;
     if codes.iter().max().is_some_and(|&most| most >= size as u64) {
         return Err(damaged());
@@ -989,6 +1027,68 @@ mod tests {
             assert_eq!(back.get(row), text.as_slice(), "row {row}");
         }
         streams.iter().map(Vec::len).sum()
+    }
+
+    #[test]
+    fn short_codes_match_wide_numbers() {
+        let mut seed = 1;
+        for width in 1..=16 {
+            let size = 1_usize << width;
+            let codes: Vec<_> = (0..4096)
+                .map(|_| {
+                    seed = crate::col::fuse::splitmix64(seed);
+                    seed % size as u64
+                })
+                .collect();
+            let mut out = Sink::default();
+            numbers(&mut out, &codes, None);
+            let streams = out.into_streams();
+            let read = |size| {
+                let mut input = Source::new(&streams)?;
+                let result = read_codes(&mut input, codes.len(), size)?;
+                input.finish()?;
+                io::Result::Ok(result)
+            };
+            assert!(read(*codes.iter().max().unwrap() as usize).is_err());
+            assert!(
+                read(size)
+                    .unwrap()
+                    .into_iter()
+                    .map(u64::from)
+                    .eq(codes.iter().copied())
+            );
+        }
+    }
+
+    #[test]
+    fn joined_search_respects_every_boundary() {
+        let mut state = 73_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state >> 32
+        };
+        let mut flat = Flat::default();
+        for _ in 0..1000 {
+            let bytes: Vec<_> = (0..next() % 63)
+                .map(|_| b"aAbB., 0"[next() as usize % 8])
+                .collect();
+            flat.push(&bytes).unwrap();
+        }
+        for pattern in ["A", "ab", "BaB", "0.a", "A A", "xyz", "aabbab", ""] {
+            let needle = crate::prefilter::IgnoreCase::new(pattern);
+            let want: Vec<_> = (0..flat.len())
+                .map(|i| {
+                    !pattern.is_empty()
+                        && flat
+                            .get(i)
+                            .windows(pattern.len())
+                            .any(|w| w.eq_ignore_ascii_case(pattern.as_bytes()))
+                })
+                .collect();
+            assert_eq!(flat.matches(&needle), want, "{pattern:?}");
+        }
     }
 
     #[test]

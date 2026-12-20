@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-from common import HOST, RESOURCE, otlp, send, server
+from common import HOST, RESOURCE, ask, otlp, resident, send, server
 
 
 def request_id(i):
@@ -27,6 +27,12 @@ def unique(i):
     """Identifiers as in practice. They are stored as bytes, unlike numbers."""
     h = random.Random(i).randbytes(16).hex()
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
+def ulid(i):
+    """Letters and digits without a compact form of their own."""
+    rng = random.Random(i)
+    return "01J" + "".join(rng.choices("0123456789ABCDEFGHJKMNPQRSTVWXYZ", k=23))
 
 
 def nested(i):
@@ -42,11 +48,11 @@ def nested(i):
 EMPTY = otlp.s(1, "empty") + otlp.ld(2, b"")
 
 
-def ingest(old, root, rng, base, start, count, special):
+def ingest(old, root, rng, base, start, count, special, numbers):
     with server(root, sync="0s", binary=old, segment="8 MiB") as (_, port):
         with contextlib.closing(HTTPConnection(HOST, port, timeout=30)) as conn:
             for first in range(start, start+count, 512):
-                logs, spans, gauges, counters = [], [], [], []
+                logs, spans, gauges, counters, again = [], [], [], [], []
                 value = 0
                 for i in range(first, min(first+512, start+count)):
                     t = (base+i*500)*10**6
@@ -58,7 +64,11 @@ def ingest(old, root, rng, base, start, count, special):
                              ("user", f"user-{i:08d}"), ("txn", f"order-{i:08d}"),
                              ("sequence", str(i)), ("worker", str(i+1)),
                              ("uuid", unique(i)), ("key", "k:" + unique(i)[:8]),
-                             ("shared", unique(i//9))]
+                             ("shared", unique(i//9)), ("ulid", ulid(i))]
+                    if i % 3:
+                        attrs.append(("count", 5 + i % 4))
+                    if i % 97 == 0:
+                        attrs.append((f"rare_{i % 3}", f"seldom-{i}"))
                     if i % 7:
                         attrs.append(("optional", str(i) if i % 2 else i))
                     attrs += [("ratio", rng.choice([0.5, -1.25, 1e300, i / 7])),
@@ -67,7 +77,7 @@ def ingest(old, root, rng, base, start, count, special):
                         attrs.append((special, f"own-{i % 8}"))
                     trace, span = (trace, span) if i % 13 else (b"", b"")
                     doc = nested(i) if i % 4 else None
-                    logs.append(otlp.log_record(t, rng.choice(["debug", "info", "warn", "error"]),
+                    logs.append(otlp.log_record(t, rng.choice(["debug", "info", "warn", "error", "fatal"]),
                                                 rng.choice(["", f"event {i} {tag}", "same text"]),
                                                 attrs, trace, span)
                                 + (otlp.ld(6, doc) if doc else b"")
@@ -76,14 +86,24 @@ def ingest(old, root, rng, base, start, count, special):
                     spans.append(otlp.span(trace, span, b"", "fetch " + tag, 2,
                                            t, t+1200000, attrs, i % 3)
                                  + (otlp.ld(9, doc) if doc else b""))
-                    labels = [("lane", str(i % 4))]
+                    # The order of the zones is not that of the lanes, and one
+                    # series has a label that is a number.
+                    lane = i % 4
+                    labels = [("lane", str(lane)), ("zone", "cab"[lane % 3])]
                     value += rng.randrange(10)
                     gauges.append(otlp.number_point(t, 0, rng.uniform(-50, 50), labels))
                     counters.append(otlp.number_point(t, base*10**6-1, value, labels))
+                    if numbers and lane == 2:
+                        gauges.append(otlp.number_point(t, 0, i, [("lane", 2), ("zone", "n")]))
+                    if i % 64 < 8:
+                        # A later sample of the same time replaces the first.
+                        again.append(otlp.number_point(t, 0, -i, labels))
                 send(conn, "/v1/logs", otlp.logs_request([(RESOURCE, logs)]))
                 send(conn, "/v1/traces", otlp.traces_request([(RESOURCE, spans)]))
                 metrics = [otlp.metric("depth", "", gauges, False),
                            otlp.metric("hits_total", "", counters, True)]
+                send(conn, "/v1/metrics", otlp.metrics_request([(RESOURCE, metrics)]))
+                metrics = [otlp.metric("depth", "", again, False)]
                 send(conn, "/v1/metrics", otlp.metrics_request([(RESOURCE, metrics)]))
 
 
@@ -156,10 +176,11 @@ def expression(rng):
         fn = rng.choice([f"{f}_over_time" for f in
                          ["sum", "count", "avg", "min", "max", "last", "stddev", "present"]])
     if rng.random() < .3:
-        series += rng.choice(['{lane="2"}', '{lane=~"1|3"}', '{lane!="0"}', '{lane="none"}'])
+        series += rng.choice(['{lane="2"}', '{lane=~"1|3"}', '{lane!="0"}', '{lane="none"}',
+                              '{lane=~"none|1"}', '{zone=~"a|b",lane="1"}', '{lane="2"}'])
     inner = f"{fn}({series}[{width}s]"
     inner += f" offset {rng.randint(1, 400)}s)" if rng.random() < .2 else ")"
-    outer = rng.choice(["", "sum by (lane) ", "sum ", "avg without (lane) ", "max by (lane) ",
+    outer = rng.choice(["", "sum by (lane) ", "sum by (zone) ", "sum ", "avg without (lane) ", "max by (lane) ",
                         "count ", "topk by (lane) (1, ", "quantile(0.4, "])
     if outer.startswith(("topk", "quantile")):
         return f"{outer}{inner})"
@@ -167,7 +188,7 @@ def expression(rng):
 
 
 NAMES = ["zone", "optional", "attempt", "ratio", "flag", "mixed", "doc", "doc.http.route",
-         "doc.n", "empty", "uuid", "sequence", "event_name", "span_id", "absent", "duration_ms", "service.name"]
+         "doc.n", "empty", "uuid", "ulid", "count", "rare_0", "sequence", "event_name", "span_id", "absent", "duration_ms", "service.name"]
 
 
 def condition(rng, size, depth=0):
@@ -205,7 +226,11 @@ def scans(rng, stream, base, size, threads):
         args += ["--metric-field", rng.choice(NAMES)] if rng.random() < .7 else []
         args += ["--filter", condition(rng, size)] if rng.random() < .5 else []
         args += ["--bucket", "5m"] if rng.random() < .2 else []
+        args += ["--level", rng.choice(["debug", "warn", "fatal"])] if rng.random() < .3 else []
         yield [*args, *bounds, *threads]
+    # Text that only a rare attribute, or one with the name of an id, has.
+    for term in ("seldom", "own-3"):
+        yield ["query", "--dir", stream, "--contains", term, "--limit", "500", *threads]
     for _ in range(8):
         args = ["query", "--dir", stream, "--limit", str(rng.choice([1, 20, 500]))]
         args += ["--filter", condition(rng, size)] if rng.random() < .7 else []
@@ -248,7 +273,7 @@ def questions(data, tmp, rng, base, size, old, external):
         for n in [0, size-1, 4095, 4096, *(rng.randrange(size) for _ in range(4))]:
             wanted += [("uuid", unique(n)), ("key", "k:" + unique(n)[:8]),
                        ("uuid", unique(n)[:-1] + "0"), ("uuid", unique(n).upper()),
-                       ("shared", unique(n//9))]
+                       ("shared", unique(n//9)), ("ulid", ulid(n)), ("ulid", ulid(n)[:-1])]
             wanted.append(rng.choice([("request_id", request_id(n)), ("user", f"user-{n:08d}"),
                                       ("txn", f"order-{n:08d}"), ("sequence", str(n)),
                                       ("optional", str(n)), ("attempt", str(n))]))
@@ -264,6 +289,14 @@ def questions(data, tmp, rng, base, size, old, external):
             plan = {"version": 1, "fields": fields, "select": select,
                     "group_by": ["z"] if grouped else [], "reduce": {"n": {"op": "count"}}}
             file = tmp / "plan.json"
+            file.write_text(json.dumps(plan))
+            yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
+        # Groups of a whole column: numbers, texts, and both with missing values.
+        for name, kind in [("count", "int"), ("attempt", "int"), ("zone", "string"),
+                           (rng.choice(["flag", "mixed", "empty"]), "string")]:
+            fields = {"k": {"attr": "attributes."+name, "type": kind, "missing": "unknown"}}
+            plan = {"version": 1, "fields": fields, "select": "true", "group_by": ["k"],
+                    "reduce": {"n": {"op": "count"}}}
             file.write_text(json.dumps(plan))
             yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
     if any((data / s).is_dir() for s in ("logs", "traces")):
@@ -283,6 +316,7 @@ def questions(data, tmp, rng, base, size, old, external):
                        "--from", str(end-3600000), "--to", str(end), "--step", "1m", *threads]
         for expr in ['depth{lane="%d"}' % rng.randrange(4),
                      f"sum by (lane) (rate(hits_total[{rng.randrange(30, 240)}s]))",
+                     "sum by (zone) (rate(hits_total[60s]))", 'depth{lane="2"}', 'depth{lane=~"none|1"}',
                      rng.choice(["max_over_time(depth[3m])", "topk(2, depth)"]),
                      *(expression(rng) for _ in range(8))]:
             # Ends on a sample, between two, or after all of them. Steps are
@@ -293,6 +327,50 @@ def questions(data, tmp, rng, base, size, old, external):
             step = max(step, (end-start)//900)
             yield ["metrics", "query", "--dir", data, "--expr", expr, "--from", str(start),
                    "--to", str(end), "--step", f"{step}ms", *threads]
+
+
+def request(args, tmp, base, size):
+    """The question of a CLI call for a resident server, if it has one."""
+    ranged = {"from_ms": base - 1000, "to_ms": base + size*500 + 1000}
+    if args[:2] == ["plan", "run"]:
+        op = {"op": "plan", "signal": args[args.index("--signal")+1],
+              "plan": json.loads((tmp / "plan.json").read_text())}
+    elif args[:2] == ["metrics", "query"]:
+        value = {name: args[args.index(name)+1] for name in ("--expr", "--from", "--to", "--step")}
+        op = {"op": "metrics", "query": value["--expr"],
+              "step_ms": max(int(value["--step"].removesuffix("ms")), 2000)}
+        ranged = {"from_ms": int(value["--from"]), "to_ms": int(value["--to"]) + 1}
+    else:
+        return None
+    return {"v": 1, "operation": op, "targets": {"mode": "local"}, "range": ranged,
+            "budget": {"deadline_ms": 30000, "max_rows": 4096, "max_bytes": 4194304, "max_groups": 4096}}
+
+
+# Times and identities of a run.
+VOLATILE = {"elapsed_ms", "throttled_ms", "epoch", "node_id", "received_unix_nano", "observed_at_ms",
+            "as_of_ms", "latency_ms", "freshness_ns", "wall_ms", "cpu_ms"}
+
+
+def steady(value):
+    if isinstance(value, dict):
+        return {k: steady(v) for k, v in value.items() if k not in VOLATILE}
+    return [steady(v) for v in value] if isinstance(value, list) else content(value)
+
+
+def warm(old, new, root, other, seed, base, rows):
+    """Resident servers keep dictionaries, footers and postings between
+    queries. Ask everything twice and in the same order."""
+    rng = random.Random(seed)
+    asked = [q for args in questions(root / "data", root, rng, base, rows, old, False)
+             if (q := request(args, root, base, rows))]
+    with resident(root, old) as left, resident(other, new) as right:
+        for turn in range(2):
+            for q in asked:
+                before, after = steady(ask(left, q)), steady(ask(right, q))
+                if "data" not in before:
+                    raise AssertionError((seed, "resident", q, before))
+                if diff := different(before, after):
+                    raise AssertionError((seed, "resident", turn, q, diff))
 
 
 # What differs between two stores of the same requests.
@@ -315,8 +393,9 @@ def cycle(old, new, seed):
     base = (int(time.time())-3600)*1000
     size = rng.randint(4200, 5200)
     # Names that also exist outside of the attributes. Every second store has one.
-    special = random.Random(seed).choice([""]*5 + ["event_name", "span_id", "service",
-                                                   "legacy.code", "legacy.id"])
+    special = ["", "span_id", "", "event_name", "", "service", "", "legacy.code", "span_id",
+               "legacy.id"][seed % 10]
+    numbers = seed % 2 == 0
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         external = os.environ.get("STORE")
@@ -336,11 +415,11 @@ def cycle(old, new, seed):
             for binary, place in writers:
                 rng.setstate(state)
                 if phase == "active":
-                    ingest(binary, place, rng, base, 0, size, special)
+                    ingest(binary, place, rng, base, 0, size, special, numbers)
                 elif phase == "sealed":
                     seal(binary, place)
                 elif phase == "mixed":
-                    ingest(binary, place, rng, base, size, 200, special)
+                    ingest(binary, place, rng, base, size, 200, special, numbers)
             if phase == "damaged":
                 shutil.copytree(data, root / "clean")
                 damage(data, rng)
@@ -371,6 +450,13 @@ def cycle(old, new, seed):
                 if diff:
                     plan = (root / "plan.json").read_text() if args[0] == "plan" else ""
                     raise AssertionError((seed, phase, args, plan, diff))
+            if phase == "sealed" and not external:
+                place = writers[-1][1]
+                if not own:
+                    place = Path(folder) / "copy"
+                    place.mkdir()
+                    shutil.copytree(data, place / "data", copy_function=shutil.copy2)
+                warm(old, new, root, place, seed, base, rows)
 
 
 def main(old, new, seed, minutes):

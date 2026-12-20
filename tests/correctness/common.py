@@ -53,6 +53,7 @@ def server(root, sync="1s", binary=VELA, segment="64 KiB"):
     config.write_text(f'''machine = "probe"
 [server]
 http_listen = "{HOST}:{port}"
+query_socket = "{root / 'q.sock'}"
 [storage]
 data_dir = "{root / 'data'}"
 [signals.logs]
@@ -75,6 +76,28 @@ def send(conn, path, body):
     # The protobuf success response is empty. Never credit partial success.
     if response.status not in (200, 204) or payload:
         raise RuntimeError((path, response.status, payload[:300]))
+
+
+def ask(stream, request):
+    """One request line to a resident server, and its answer."""
+    stream.write(json.dumps(request).encode() + b"\n")
+    stream.flush()
+    line = stream.readline()
+    if not line:
+        raise RuntimeError("the query socket was closed")
+    return json.loads(line)
+
+
+@contextlib.contextmanager
+def resident(root, binary=VELA):
+    """A server that keeps its caches, with a connection for queries."""
+    with server(root, sync="0s", binary=binary):
+        with contextlib.closing(socket.socket(socket.AF_UNIX)) as sock:
+            sock.settimeout(60)
+            sock.connect(str(root / "q.sock"))
+            with sock.makefile("rwb") as stream:
+                ask(stream, {"hello": 1})
+                yield stream
 
 
 def query(*args):

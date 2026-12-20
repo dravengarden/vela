@@ -43,6 +43,11 @@ impl Flat {
         let start = at.checked_sub(1).map_or(0, |before| self.ends[before]);
         &self.bytes[start as usize..self.ends[at] as usize]
     }
+    /// An ASCII buffer has valid UTF-8 at every possible row boundary.
+    pub(crate) fn ascii(&self) -> Option<&[u8]> {
+        self.bytes.is_ascii().then_some(&self.bytes)
+    }
+
     fn end(&mut self) -> io::Result<()> {
         if self.bytes.len() > MAX_DECODED {
             return Err(damaged());
@@ -61,13 +66,56 @@ impl Flat {
 }
 
 /// Decoded texts: equal ones are stored once if the column had a dictionary.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Texts {
     pub(crate) distinct: Flat,
     /// The text of each row. Without it, each row has its own.
     pub(crate) codes: Option<Vec<u32>>,
 }
 impl Texts {
+    /// Count one value in a dictionary of valid plan strings. Do not
+    /// assume a stored dictionary has no duplicates.
+    pub(crate) fn count_one(&self, want: &str) -> Option<u64> {
+        let codes = self.codes.as_ref()?;
+        let ascii = self.distinct.bytes.is_ascii();
+        let mut hit = None;
+        for i in 0..self.distinct.len() {
+            let bytes = self.distinct.get(i);
+            if bytes.len() > vela_compute::MAX_TEXT || !ascii && std::str::from_utf8(bytes).is_err()
+            {
+                return None;
+            }
+            if bytes == want.as_bytes() && hit.replace(i as u32).is_some() {
+                return None;
+            }
+        }
+        Some(hit.map_or(0, |code| {
+            codes.iter().filter(|&&c| c == code).count() as u64
+        }))
+    }
+
+    pub(crate) fn excludes(&self, wanted: &[&str]) -> bool {
+        if self.codes.is_none()
+            && let Some(bytes) = self.distinct.ascii()
+            && wanted
+                .iter()
+                .all(|s| memchr::memmem::find(bytes, s.as_bytes()).is_none())
+        {
+            let mut start = 0;
+            return self.distinct.ends.iter().all(|&end| {
+                let len = end - start;
+                start = end;
+                len as usize <= vela_compute::MAX_TEXT
+            });
+        }
+        self.codes.is_some()
+            && (0..self.distinct.len()).all(|i| {
+                let bytes = self.distinct.get(i);
+                bytes.len() <= vela_compute::MAX_TEXT
+                    && std::str::from_utf8(bytes).is_ok_and(|s| !wanted.contains(&s))
+            })
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.codes.as_ref().map_or(self.distinct.len(), Vec::len)
     }
@@ -604,66 +652,204 @@ pub(super) fn trace(
     }))
 }
 
-/// A common template for identifiers has one shape and fixed-width hex
-/// columns. Compare packed bytes, starting with the first variable part.
-/// Any other encoding, or a possible hit, goes through the full decoder.
+/// One variable part of a common identifier shape. Length bounds also
+/// prove that every decoded value would fit in a plan string.
+enum Piece<'a> {
+    Hex(Packed<'a>),
+    Decimal(Vec<u64>),
+    Plain(&'a [u8], usize),
+}
+
+impl<'a> Piece<'a> {
+    fn read(input: &mut Source<'a>, count: usize) -> io::Result<Option<Self>> {
+        let dictionary = input.peek()? == DICTIONARY;
+        let size = if dictionary {
+            input.byte()?;
+            let size = usize::try_from(input.number()?).map_err(|_| damaged())?;
+            if size == 0 || size > count {
+                return Ok(None);
+            }
+            size
+        } else {
+            count
+        };
+        let mut piece = Self::values(input, size)?;
+        if dictionary && let Some(field) = &mut piece {
+            let codes = read_codes(input, count, size)?;
+            // A miss in the whole dictionary also excludes every row.
+            // Only the hex comparison below needs exact row positions.
+            if let Self::Hex(ids) = field {
+                ids.codes = Some(codes);
+            }
+        }
+        Ok(piece)
+    }
+
+    fn values(input: &mut Source<'a>, count: usize) -> io::Result<Option<Self>> {
+        match input.peek()? {
+            HEX => Ok(Packed::read(input, count)?.map(Self::Hex)),
+            DECIMAL | DIGITS => {
+                input.charge(count * 24)?;
+                let widths = (input.byte()? == DIGITS)
+                    .then(|| read_numbers(input, count, None))
+                    .transpose()?;
+                let numbers = read_numbers(input, count, None)?;
+                if let Some(widths) = widths {
+                    for (&n, width) in numbers.iter().zip(widths) {
+                        if !(1..=20).contains(&width) || width < 20 && n >= 10_u64.pow(width as u32)
+                        {
+                            return Err(damaged());
+                        }
+                    }
+                }
+                // Ignoring leading zeros can only turn a miss into a possible hit.
+                Ok(Some(Self::Decimal(numbers)))
+            }
+            PLAIN => {
+                input.byte()?;
+                let bytes = input.blob()?;
+                input.charge(count * 4 + bytes.len())?;
+                let width = bytes.len() / count;
+                if !bytes.len().is_multiple_of(count)
+                    || !bytes.is_ascii()
+                    || read_numbers(input, count, None)?
+                        .iter()
+                        .any(|&n| n != width as u64)
+                {
+                    return Ok(None);
+                }
+                Ok(Some(Self::Plain(bytes, width)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn width(&self) -> usize {
+        match self {
+            Self::Hex(field) => field.width * 2,
+            Self::Decimal(_) => 20,
+            Self::Plain(_, width) => *width,
+        }
+    }
+}
+
+/// Compare a complete identifier or its parts in their stored form. An
+/// unaligned hit or one in an unused dictionary entry still needs a row test.
 pub(super) fn excludes(input: &mut Source<'_>, count: usize, wanted: &[&str]) -> io::Result<bool> {
-    if count < OWN_PLACES || input.byte()? != TEMPLATE || input.number()? != 1 {
+    if count < OWN_PLACES {
         return Ok(false);
     }
-    input.charge(count * 4)?;
-    let shape = input.blob()?;
-    if shape.len() > vela_compute::MAX_TEXT
-        || !shape.is_ascii()
-        || read_numbers(input, 1, None)? != [shape.len() as u64]
-        || read_numbers(input, count, None)?
-            .iter()
-            .any(|&code| code != 0)
-    {
+    // Ordinary dictionaries can answer directly from their codes.
+    if input.peek()? == DICTIONARY {
         return Ok(false);
     }
-    let mut pieces = shape.split(|&b| b == PLACE);
+    // A shape consisting of just one place wraps the same words
+    // again. Read each wrapper and its shared stream at its own depth.
+    let mut depth = 0;
+    let mut shape = &[PLACE][..];
+    while shape == [PLACE] && input.peek()? == TEMPLATE {
+        if depth == DEPTH {
+            return Err(damaged());
+        }
+        depth += 1;
+        input.byte()?;
+        if input.number()? != 1 {
+            return Ok(false);
+        }
+        input.charge(count * 4)?;
+        shape = input.blob()?;
+        if shape.len() > vela_compute::MAX_TEXT
+            || !shape.is_ascii()
+            || read_numbers(input, 1, None)? != [shape.len() as u64]
+            || read_numbers(input, count, None)?
+                .iter()
+                .any(|&code| code != 0)
+        {
+            return Ok(false);
+        }
+    }
+    let mut pieces = shape.split(|&b| b == PLACE).peekable();
     let prefix = pieces.next().unwrap_or_default();
     let mut len = prefix.len();
     let mut fields = Vec::new();
-    for suffix in pieces {
-        let Some(field) = Packed::read(input, count)? else {
+    while let Some(suffix) = pieces.next() {
+        if depth == DEPTH && input.peek()? == DICTIONARY {
+            return Err(damaged());
+        }
+        let Some(field) = Piece::read(input, count)? else {
             return Ok(false);
         };
-        if fields.len() == MAX_PLACES || field.width > vela_compute::MAX_TEXT / 2 {
+        // Decimal pieces can vary in width. Only a non-digit separator
+        // or the end of the value determines where they end.
+        if let Piece::Decimal(_) = field
+            && suffix
+                .first()
+                .map_or_else(|| pieces.peek().is_some(), u8::is_ascii_digit)
+        {
             return Ok(false);
         }
-        len += field.width * 2 + suffix.len();
+        if fields.len() == MAX_PLACES {
+            return Ok(false);
+        }
+        len += field.width() + suffix.len();
         fields.push((field, suffix));
     }
     if len > vela_compute::MAX_TEXT || len * count > MAX_DECODED {
         return Ok(false);
     }
-    // Shared places are empty but their encoding must still be valid.
-    read_nested(input, 0, 1)?;
+    for level in (1..=depth).rev() {
+        read_nested(input, 0, level)?;
+    }
     'constant: for &text in wanted {
-        if text.len() != len || !text.as_bytes().starts_with(prefix) {
+        let Some(mut rest) = text.as_bytes().strip_prefix(prefix) else {
             continue;
-        }
-        let mut rest = &text.as_bytes()[prefix.len()..];
-        let mut keys = Vec::new();
+        };
+        let mut hex = Vec::new();
         for (field, suffix) in &fields {
-            let (digits, tail) = rest.split_at(field.width * 2);
+            let width = match field {
+                Piece::Decimal(_) => rest.iter().take_while(|b| b.is_ascii_digit()).count(),
+                _ => field.width(),
+            };
+            let Some((part, tail)) = rest.split_at_checked(width) else {
+                continue 'constant;
+            };
             let Some(tail) = tail.strip_prefix(*suffix) else {
                 continue 'constant;
             };
             rest = tail;
-            let Some(key) = packed_key(digits) else {
-                continue 'constant;
-            };
-            // A missing piece rules out the whole string. An unaligned hit
-            // or a hit in an unused dictionary entry still needs the row test.
-            if memchr::memmem::find(field.bytes, &key).is_none() {
-                continue 'constant;
+            match field {
+                Piece::Hex(ids) => {
+                    let Some(key) = packed_key(part) else {
+                        continue 'constant;
+                    };
+                    if memchr::memmem::find(ids.bytes, &key).is_none() {
+                        continue 'constant;
+                    }
+                    hex.push((ids, key));
+                }
+                Piece::Plain(bytes, _) => {
+                    if memchr::memmem::find(bytes, part).is_none() {
+                        continue 'constant;
+                    }
+                }
+                Piece::Decimal(numbers) => {
+                    if width > 20 || width == 0 {
+                        continue 'constant;
+                    }
+                    let Some(n) = part.iter().try_fold(0_u64, |n, b| {
+                        n.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+                    }) else {
+                        continue 'constant;
+                    };
+                    if !numbers.contains(&n) {
+                        continue 'constant;
+                    }
+                }
             }
-            keys.push((field, key));
         }
-        if (0..count).any(|row| keys.iter().all(|(field, key)| field.get(row) == *key)) {
+        if rest.is_empty()
+            && (0..count).any(|row| hex.iter().all(|(field, key)| field.get(row) == *key))
+        {
             return Ok(false);
         }
     }
@@ -729,6 +915,14 @@ fn read_template(
         columns.push(own);
     }
     let shared = read_nested(input, shared_len, depth + 1)?;
+    if let [fields] = &mut columns[..]
+        && let [(values, suffix)] = &mut fields[..]
+        && shapes[0].is_empty()
+        && suffix.is_empty()
+    {
+        *out = flat(std::mem::take(values))?;
+        return Ok(());
+    }
     // Rows use up their places in order, except that shared ones are stored
     // template by template.
     let mut next_shared = vec![0_usize; size];
@@ -831,6 +1025,66 @@ mod tests {
                     .and_then(|_| input.finish())
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn decimal_and_plain_pieces_never_exclude_a_present_value() {
+        for make in [
+            (|i| format!("/file/{i:08}/part/{}", i % 11)) as fn(u64) -> String,
+            |i| format!("A{i:020}Z"),
+            |i| format!("key-{i}-end"),
+            |i| format!("{i:019}"),
+        ] {
+            let ids: Vec<_> = (0..256)
+                .map(|i| make(crate::col::fuse::splitmix64(i) % 100_000_000))
+                .collect();
+            let mut out = Sink::default();
+            texts(
+                &mut out,
+                &ids.iter().map(String::as_bytes).collect::<Vec<_>>(),
+            );
+            let streams = out.into_streams();
+            let probe = |data: &[Vec<u8>], want: &str| -> io::Result<bool> {
+                let mut input = Source::new(data)?;
+                let absent = excludes(&mut input, ids.len(), &[want])?;
+                if absent {
+                    input.finish()?;
+                }
+                Ok(absent)
+            };
+            let absent = make(999_999_999);
+            assert!(probe(&streams, &absent).unwrap(), "{}", ids[0]);
+            for id in &ids {
+                assert!(!probe(&streams, id).unwrap());
+            }
+            for part in 0..streams.len() {
+                let mut damaged = streams.clone();
+                damaged[part].pop();
+                assert!(!matches!(probe(&damaged, &absent), Ok(true)));
+            }
+        }
+    }
+
+    #[test]
+    fn dictionary_counts_require_valid_distinct_entries() {
+        let mut texts = Texts {
+            codes: Some(vec![0, 1, 0]),
+            ..Texts::default()
+        };
+        texts.distinct.push(b"first").unwrap();
+        texts.distinct.push("東京".as_bytes()).unwrap();
+        assert_eq!(texts.count_one("first"), Some(2));
+        assert_eq!(texts.count_one("東京"), Some(1));
+        assert_eq!(texts.count_one("other"), Some(0));
+        for invalid in [
+            &b"first"[..],
+            &[0xff],
+            &vec![b'x'; vela_compute::MAX_TEXT + 1],
+        ] {
+            let mut changed = texts.clone();
+            changed.distinct.push(invalid).unwrap();
+            assert_eq!(changed.count_one("first"), None);
         }
     }
 

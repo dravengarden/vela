@@ -256,10 +256,12 @@ impl Cells<'_> {
 
     /// Group a complete column in one pass. For many distinct values it
     /// pays to filter first. Missing values have a group of their own.
-    fn histogram(&self, rows: usize) -> Option<Vec<(u32, u64)>> {
+    fn histogram(&self, rows: usize, selective: bool) -> Option<Vec<(u32, u64)>> {
+        // Bound the work before allocating a table or walking the codes.
+        let limit = if selective { rows / 32 } else { rows };
         let all = 0..rows as u32;
         match self.data {
-            Data::Texts(texts) if texts.distinct.len() <= rows / 8 => {
+            Data::Texts(texts) if texts.distinct.len() <= limit.min(rows / 8) => {
                 let codes = texts.codes.as_ref()?;
                 let size = texts.distinct.len();
                 Some(match &*self.places {
@@ -279,11 +281,13 @@ impl Cells<'_> {
                 let ints = values.integer_codes()?;
                 let least = *ints.iter().min()?;
                 let width = *ints.iter().max()? - least;
+                // A wide range can still be just two different numbers.
                 if width >= rows as u64 {
                     return None;
                 }
-                Some(Groups::histogram(
+                Groups::bounded(
                     width as usize + 2,
+                    limit,
                     all.map(|row| {
                         let code = self
                             .places
@@ -291,7 +295,7 @@ impl Cells<'_> {
                             .map_or(0, |i| (ints[i] - least) as u32 + 1);
                         (code, row)
                     }),
-                ))
+                )
             }
             Data::Texts(_) => None,
         }
@@ -396,18 +400,32 @@ fn search(
     let mut search = |cells: Option<Cells<'_>>, id: ColumnId| {
         let name = footer.names.get(id.1 as usize);
         let hidden = id.0 == Part::Attribute && name.is_some_and(|n| &*n.text == "span_id");
+        let cells = cells.ok_or_else(damaged)?;
+        match cells.data {
+            Data::Texts(texts)
+                if texts.codes.is_none()
+                    && texts
+                        .distinct
+                        .ascii()
+                        .is_some_and(|bytes| !needle.is_in(bytes)) =>
+            {
+                return Ok(());
+            }
+            Data::Values(values) if id.0 != Part::Body && values.integer_codes().is_some() => {
+                return Ok(());
+            }
+            _ => (),
+        }
         let mut hit = rows.clone();
         hit.retain(|&row| {
             let has_id = |ids: &Cells<'_>| ids.places.get(row as usize).is_some();
             let is_hidden = hidden && ids.as_ref().is_some_and(has_id);
             !found[row as usize] && !is_hidden
         });
-        cells
-            .ok_or_else(damaged)?
-            .retain(&mut hit, false, |value| match value {
-                Decoded::Int(_) | Decoded::Other(_) if id.0 != Part::Body => false,
-                value => needle.is_in(value.message().as_bytes()),
-            })?;
+        cells.retain(&mut hit, false, |value| match value {
+            Decoded::Int(_) | Decoded::Other(_) if id.0 != Part::Body => false,
+            value => needle.is_in(value.message().as_bytes()),
+        })?;
         for row in hit {
             found[row as usize] = true;
         }
@@ -622,17 +640,28 @@ impl Groups {
     }
 
     fn histogram(size: usize, groups: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u64)> {
+        Self::bounded(size, size, groups).expect("at most one group per code")
+    }
+
+    fn bounded(
+        size: usize,
+        limit: usize,
+        groups: impl Iterator<Item = (u32, u32)>,
+    ) -> Option<Vec<(u32, u64)>> {
         let mut counts = vec![0_u32; size];
         let mut first = Vec::new();
         for (group, row) in groups {
             let count = &mut counts[group as usize];
             if *count == 0 {
+                if first.len() == limit {
+                    return None;
+                }
                 first.push((row, group));
             }
             *count += 1;
         }
         let counted = |(row, group): (u32, u32)| (row, u64::from(counts[group as usize]));
-        first.into_iter().map(counted).collect()
+        Some(first.into_iter().map(counted).collect())
     }
 }
 
@@ -851,16 +880,25 @@ impl<'a> Columnar<'a> {
                 self.reader = Some(reader);
                 return Ok(Some(()));
             };
+            // With one valid string column there is no drift to report.
+            // A single equality needs one code count, regardless of skew.
+            if let [want] = wanted.as_slice()
+                && let Column::Values(Places::All, values) = &column
+                && let Some(n) = values.texts().and_then(|texts| texts.count_one(want))
+            {
+                if n > 0 {
+                    let mut slots = self.plan.row();
+                    slots.0[0] = S::text(want);
+                    push.many(bounds.0, &mut slots, n);
+                }
+                self.reader = Some(reader);
+                return Ok(Some(()));
+            }
             // With one field and whole windows the missing rows are one
             // group. They still contribute to drift and follow their policy.
             if let Column::Values(_, values) = &column
                 && let Some(texts) = values.texts()
-                && texts.codes.is_some()
-                && (0..texts.distinct.len()).all(|i| {
-                    let bytes = texts.distinct.get(i);
-                    bytes.len() <= vela_compute::MAX_TEXT
-                        && text(bytes).is_ok_and(|s| !wanted.contains(&s))
-                })
+                && texts.excludes(wanted)
             {
                 let missing = parts.rows - texts.len();
                 if missing > 0 {
@@ -896,9 +934,7 @@ impl<'a> Columnar<'a> {
                 Origin::Attribute(Some(name)) => block.cells((Part::Attribute, *name)),
                 _ => None,
             }
-            && let Some(groups) = cells.histogram(block.rows)
-            // For a selective predicate, avoid projecting many rejected values.
-            && (self.decisive.is_none() || groups.len() <= block.rows / 32)
+            && let Some(groups) = cells.histogram(block.rows, self.decisive.is_some())
         {
             let fields = [Some(cells)];
             let mut slots = self.plan.row();

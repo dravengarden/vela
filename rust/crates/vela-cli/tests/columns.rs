@@ -724,6 +724,18 @@ fn constant_text_filters_agree_with_raw_lines() {
             ),
         };
         rec.attributes.insert("id".into(), json!(id));
+        let n = if rng.below(3) == 0 { 0 } else { rng.below(440) };
+        rec.attributes
+            .insert("skew".into(), json!(format!("zone-{n}")));
+        rec.attributes.insert(
+            "path".into(),
+            json!(format!("/item/{i:08}/page/{}", i % 17)),
+        );
+        rec.attributes.insert(
+            "opaque".into(),
+            json!(format!("Z{i:08}X{:09}", rng.below(100_000))),
+        );
+
         rec.attributes
             .insert("common".into(), json!(rng.one(&["", "é", "a\"b", "1"])));
         if i % 7 != 0 {
@@ -760,6 +772,12 @@ fn constant_text_filters_agree_with_raw_lines() {
         ("id", "a == 'id-abcdef01-abcdef02-END'"),
         ("id", "a == 'id-abcdef01-abcdef03-end' || a == ''"),
         ("id", "a == 'id-abcdef01-abcdef04-end' || a == 'é'"),
+        ("path", "a == '/item/00004096/page/16'"),
+        ("path", "a == '/item/00005000/page/1'"),
+        ("opaque", "a == 'Z00000100X999999999'"),
+        ("skew", "a == 'zone-77'"),
+        ("skew", "a == 'zone-0'"),
+        ("skew", "a == 'zone-999'"),
         ("common", "a == 'absent'"),
         ("common", "a != 'absent'"),
         ("common", "a == '' || a == 'é'"),

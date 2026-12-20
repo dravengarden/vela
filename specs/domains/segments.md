@@ -120,6 +120,8 @@ those after the last selected row.
 - Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::texts_round_trip_in_every_form`
 - Verified-by: `test:rust/crates/vela-fs/src/col/pack.rs::numbers_round_trip`
 - Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::packed_comparisons_require_a_complete_valid_column`
+- Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::decimal_and_plain_pieces_never_exclude_a_present_value`
+- Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::dictionary_counts_require_valid_distinct_entries`
 - Verified-by: `test:rust/crates/vela-fs/src/col/shred.rs::sparse_attributes_check_even_the_unselected_gaps_and_codes`
 - Verified-by: `test:rust/crates/vela-fs/src/col/pack.rs::a_numeric_prefix_still_checks_the_full_planes`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::no_footer_makes_a_reader_panic`
@@ -137,7 +139,11 @@ those of a full scan, except that damage in a skipped block or unreferenced
 column is not reported when it cannot change the answer.
 
 Comparisons against packed identifiers and dictionary entries give the same
-answers as decoding the original lines. Missing attributes still follow the
+answers as decoding the original lines. A missing decimal or fixed-width
+piece can exclude an identifier only after checking all its streams.
+A numeric match alone cannot distinguish different amounts of zero padding.
+Counting one text in a dictionary requires that every entry is valid and
+within the plan text limit. Missing attributes still follow the
 plan's missing-value policy. A trace lookup preserves the stored spelling
 of each matching identifier and the order of its records.
 

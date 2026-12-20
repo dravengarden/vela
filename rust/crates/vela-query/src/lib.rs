@@ -371,6 +371,7 @@ fn execute_federated(
         },
         query.budget,
     )
+    .map(|(result, _)| result)
 }
 
 /// Canonical store identity and retention watermark behind the transport
@@ -639,6 +640,11 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
 }
 
 fn execute_local(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
+    execute_encoded(query, ctx).map(|(result, _)| result)
+}
+
+/// Keep the exact compact JSON used by the byte budget for line transports.
+fn execute_encoded(query: &QueryV1, ctx: &QueryContext) -> Result<(ResultV1<Value>, String)> {
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     let effective_budget = ctx.policy.admit(query).map_err(anyhow::Error::msg)?;
     let mut bounded = query.clone();
@@ -866,7 +872,10 @@ fn redact_projection(value: &mut Value) {
     }
 }
 
-fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<ResultV1<Value>> {
+fn bounded_result(
+    mut result: ResultV1<Value>,
+    budget: QueryBudget,
+) -> Result<(ResultV1<Value>, String)> {
     if matches!(result.op.as_str(), "records" | "trace") && result.data.get("_order").is_some() {
         return pages::finish(result, budget);
     }
@@ -897,53 +906,57 @@ fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<Re
             }
         }
     }
-    if serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
-        result.truncated = true;
-        if result.op == "plan" {
-            result.coverage = Coverage::Partial;
+    let line = serde_json::to_string(&result)?;
+    if line.len() <= budget.max_bytes as usize {
+        return Ok((result, line));
+    }
+    drop(line);
+    result.truncated = true;
+    if result.op == "plan" {
+        result.coverage = Coverage::Partial;
+        result.data = json!({});
+    }
+    result.reasons.push("byte_budget".into());
+    // Retain a bounded prefix (newest suffix for logs) when possible.
+    while serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
+        let Some(rows) = result.data.as_object_mut().and_then(|map| {
+            map.iter_mut()
+                .filter(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "rows"
+                            | "services"
+                            | "groups"
+                            | "error_groups"
+                            | "spans"
+                            | "series"
+                            | "items"
+                            | "logs"
+                            | "episodes"
+                    )
+                })
+                .filter_map(|(_, v)| v.as_array_mut())
+                .filter(|a| !a.is_empty())
+                .max_by_key(|a| a.len())
+        }) else {
             result.data = json!({});
-        }
-        result.reasons.push("byte_budget".into());
-        // Retain a bounded prefix (newest suffix for logs) when possible.
-        while serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
-            let Some(rows) = result.data.as_object_mut().and_then(|map| {
-                map.iter_mut()
-                    .filter(|(k, _)| {
-                        matches!(
-                            k.as_str(),
-                            "rows"
-                                | "services"
-                                | "groups"
-                                | "error_groups"
-                                | "spans"
-                                | "series"
-                                | "items"
-                                | "logs"
-                                | "episodes"
-                        )
-                    })
-                    .filter_map(|(_, v)| v.as_array_mut())
-                    .filter(|a| !a.is_empty())
-                    .max_by_key(|a| a.len())
-            }) else {
-                result.data = json!({});
-                break;
-            };
-            if result.op == "logs" {
-                rows.drain(..rows.len().div_ceil(2));
-            } else {
-                rows.truncate(rows.len() / 2);
-            }
-        }
-        if result.data == json!({}) {
-            result.coverage = Coverage::Partial;
-            result.reasons = vec!["byte_budget".into()];
-        }
-        if serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
-            bail!("byte budget too small for ResultV1 scope");
+            break;
+        };
+        if result.op == "logs" {
+            rows.drain(..rows.len().div_ceil(2));
+        } else {
+            rows.truncate(rows.len() / 2);
         }
     }
-    Ok(result)
+    if result.data == json!({}) {
+        result.coverage = Coverage::Partial;
+        result.reasons = vec!["byte_budget".into()];
+    }
+    let line = serde_json::to_string(&result)?;
+    if line.len() > budget.max_bytes as usize {
+        bail!("byte budget too small for ResultV1 scope");
+    }
+    Ok((result, line))
 }
 
 fn federated_population_label(op: &OperationV1) -> &'static str {
@@ -2857,6 +2870,49 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn budgeted_json_matches_the_final_masked_result() {
+        let mut state = 19_u64;
+        for _ in 0..100 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let rows: Vec<_> = (0..state % 31)
+                .map(|i| json!({"id":i,"X-API-Key":"hidden","msg":"password=hidden"}))
+                .collect();
+            let result = ResultV1 {
+                v: PROTOCOL_VERSION,
+                op: "logs".into(),
+                query_hash: "q".into(),
+                coverage: Coverage::Complete,
+                resolution: Resolution::L0,
+                as_of_ms: 0,
+                population: "logs".into(),
+                truncated: false,
+                telemetry_untrusted: true,
+                authority: None,
+                scope: Scope {
+                    basis: ScopeBasis::Explicit,
+                    expected: 1,
+                    answered: 1,
+                    missing: vec![],
+                    targets: vec![],
+                },
+                reasons: vec![],
+                data: json!({"rows":rows}),
+                next: None,
+            };
+            let budget = QueryBudget {
+                max_bytes: 512 + (state >> 32) as u32 % 1800,
+                ..Default::default()
+            };
+            let (answer, line) = bounded_result(result, budget).unwrap();
+            assert_eq!(line.as_bytes(), serde_json::to_vec(&answer).unwrap());
+            assert!(line.len() <= budget.max_bytes as usize);
+            assert!(!line.contains("hidden"));
+        }
     }
 
     #[test]

@@ -304,11 +304,19 @@ pub fn build_leaf_context(
 /// Parse, validate, force `TargetSelector::Local`, and execute one `QueryV1`
 /// JSON line against a local leaf `QueryContext`.
 pub fn execute_exec_query_line(trimmed: &str, ctx: &QueryContext) -> Result<ResultV1<Value>> {
+    execute_exec_encoded(trimmed, ctx).map(|(result, _)| result)
+}
+
+/// Execute one request and return both the result and its budgeted wire form.
+pub fn execute_exec_encoded(
+    trimmed: &str,
+    ctx: &QueryContext,
+) -> Result<(ResultV1<Value>, String)> {
     let mut query: QueryV1 = serde_json::from_str(trimmed).context("decode QueryV1 JSON")?;
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     // Exec leaves execute locally only (single-level federation invariant).
     query.targets = TargetSelector::Local;
-    crate::execute_local_query(&query, ctx)
+    crate::execute_encoded(&query, ctx)
 }
 
 /// Read one bounded JSON `QueryV1` from `reader`, enforce `policy`, execute
@@ -335,8 +343,7 @@ pub fn serve_exec_once<R: Read, W: Write>(
         trimmed = read_request(&mut reader)?;
     }
     let ctx = build_leaf_context(policy, default_data_dir, None)?;
-    let result = execute_exec_query_line(&trimmed, &ctx)?;
-    let line = serde_json::to_string(&result).context("encode ResultV1 JSON")?;
+    let (result, line) = execute_exec_encoded(&trimmed, &ctx)?;
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()?;
@@ -375,10 +382,10 @@ pub fn serve_exec_stream<R: Read, W: Write>(
             writer.flush()?;
             continue;
         }
-        let line = match execute_exec_query_line(&trimmed, &ctx) {
-            Ok(result) => {
+        let line = match execute_exec_encoded(&trimmed, &ctx) {
+            Ok((_, line)) => {
                 served += 1;
-                serde_json::to_string(&result).context("encode ResultV1 JSON")?
+                line
             }
             Err(err) => serde_json::json!({ "error": err.to_string() }).to_string(),
         };

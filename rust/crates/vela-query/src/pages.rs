@@ -665,7 +665,10 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
     let (data, truncated) = page.finish(coverage, &fence)?;
     Ok((data, coverage, reasons, truncated, None))
 }
-pub(super) fn finish(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<ResultV1<Value>> {
+pub(super) fn finish(
+    mut result: ResultV1<Value>,
+    budget: QueryBudget,
+) -> Result<(ResultV1<Value>, String)> {
     let order = std::mem::take(&mut result.data["_order"]);
     let as_of = std::mem::take(&mut result.data["_as_of"]);
     let fences = std::mem::take(&mut result.data["_fences"]);
@@ -719,8 +722,9 @@ pub(super) fn finish(mut result: ResultV1<Value>, budget: QueryBudget) -> Result
                 }
             }
         }
-        if serde_json::to_vec(&result)?.len() <= budget.max_bytes as usize {
-            return Ok(result);
+        let line = serde_json::to_string(&result)?;
+        if line.len() <= budget.max_bytes as usize {
+            return Ok((result, line));
         }
         result.truncated = true;
         if key == "spans" {

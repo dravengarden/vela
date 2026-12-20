@@ -94,6 +94,10 @@ are rejected immediately. Query work runs on a dedicated bounded worker pool
 clean shutdown draining. Offline lock-free CLI diagnostics remain fully
 supported when `vela serve` is stopped or `query_socket` is unconfigured.
 
+The compact JSON sent by a leaf is the byte sequence admitted by the
+response budget after masking and any truncation. Sensitive key matching
+ignores ASCII case and treats hyphens as underscores anywhere in the key.
+
 Provide a declarative `targets.toml` resolver supporting `local`, `unix`, and
 `ssh` transports and named target groups, usable via `--target` / `--at`.
 `unix://` targets perform the same versioned hello negotiation as `ssh://`
@@ -128,6 +132,8 @@ and `wasm32`):
   combine coverage conservatively against `scope.expected`.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `test:rust/crates/vela-query/src/lib.rs::budgeted_json_matches_the_final_masked_result`
+- Verified-by: `test:rust/crates/vela-core/src/webhook.rs::key_scan_matches_normalized_substrings`
 - Verified-by: `test:rust/crates/vela-query/src/exec.rs::ssh_argv_enforces_batch_mode_and_fixed_command`
 - Verified-by: `test:rust/crates/vela-query/src/exec.rs::exec_policy_rejects_unsafe_options_and_enforces_allowed_ops`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::federation_retains_local_answer_on_timeout`

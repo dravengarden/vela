@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, Semaphore, watch};
 #[cfg(unix)]
 use vela_query::exec::{
-    ExecPolicy, HELLO_REQUEST, MAX_EXEC_REQUEST_BYTES, build_leaf_context, execute_exec_query_line,
+    ExecPolicy, HELLO_REQUEST, MAX_EXEC_REQUEST_BYTES, build_leaf_context, execute_exec_encoded,
 };
 
 #[cfg(unix)]
@@ -367,9 +367,8 @@ pub(crate) async fn serve_query_connection(
         let outcome = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _req_guard = req_guard;
-            match execute_exec_query_line(&req_line, &ctx) {
-                Ok(result) => serde_json::to_string(&result)
-                    .unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}).to_string()),
+            match execute_exec_encoded(&req_line, &ctx) {
+                Ok((_, line)) => line,
                 Err(err) => serde_json::json!({"error": err.to_string()}).to_string(),
             }
         })

@@ -150,8 +150,37 @@ const SENSITIVE_KEY_NEEDLES: &[&str] = &[
 
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase().replace('-', "_");
-    SENSITIVE_KEY_NEEDLES.iter().any(|n| normalized.contains(n))
+    // A key may contain a sensitive name anywhere. Index the names by
+    // their first byte and normalize only bytes being compared.
+    const STARTS: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < SENSITIVE_KEY_NEEDLES.len() {
+            table[SENSITIVE_KEY_NEEDLES[i].as_bytes()[0] as usize] |= 1 << i;
+            i += 1;
+        }
+        table
+    };
+    let normalize = |b: u8| {
+        if b == b'-' {
+            b'_'
+        } else {
+            b.to_ascii_lowercase()
+        }
+    };
+    for (at, b) in key.bytes().enumerate() {
+        let mut candidates = STARTS[usize::from(normalize(b))];
+        while candidates != 0 {
+            let name = SENSITIVE_KEY_NEEDLES[candidates.trailing_zeros() as usize];
+            if let Some(bytes) = key.as_bytes().get(at..at + name.len())
+                && bytes.iter().copied().map(normalize).eq(name.bytes())
+            {
+                return true;
+            }
+            candidates &= candidates - 1;
+        }
+    }
+    false
 }
 
 /// Recursively scrub sensitive keys and secret patterns in any JSON value.
@@ -600,6 +629,36 @@ impl WebhookEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_scan_matches_normalized_substrings() {
+        let mut state = 13_u64;
+        for needle in SENSITIVE_KEY_NEEDLES
+            .iter()
+            .chain(&["ordinary", "aπi_key", "pass", ""])
+        {
+            for _ in 0..100 {
+                let mut name = String::new();
+                for c in format!("é.{needle}-tail").chars() {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    match state >> 61 {
+                        0 => (),
+                        1 if c == '_' => name.push('-'),
+                        2..=4 => name.push(c.to_ascii_uppercase()),
+                        _ => name.push(c),
+                    }
+                }
+                let normalized = name.to_ascii_lowercase().replace('-', "_");
+                assert_eq!(
+                    is_sensitive_key(&name),
+                    SENSITIVE_KEY_NEEDLES.iter().any(|n| normalized.contains(n)),
+                    "{name}"
+                );
+            }
+        }
+    }
 
     #[derive(Deserialize)]
     struct VectorFile {

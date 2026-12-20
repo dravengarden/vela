@@ -197,7 +197,9 @@ a request waiting for them cannot block them. Background work yields
 before ingest is refused. Space reclamation is never delayed by these limits.
 
 Count requests in flight, queued records, caches and resident indexes toward
-`max_memory_bytes`, and state that it is not a process ceiling. Report every
+`max_memory_bytes`, and state that it is not a process ceiling. The latest
+measurement of resident memory reduces the space available for new
+requests. Report every
 limit, its current use and how often it was reached via `/stats` and
 `vela exec --hello`.
 

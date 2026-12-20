@@ -598,9 +598,7 @@ async fn start_server_inner(
                 if raw_sync_due && let Some(period) = raw_sync_period {
                     next_raw_sync = Some(now + period);
                 }
-                if mgr.limits.limits_memory() {
-                    mgr.measure_memory();
-                }
+                mgr.limits.sample_memory(|| mgr.measure_memory());
                 let raw_due = !deferred && now >= resting;
                 if !sweep && !idle_due && !raw_sync_due && !raw_due {
                     continue;

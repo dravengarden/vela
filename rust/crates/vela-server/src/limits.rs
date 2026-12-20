@@ -291,6 +291,9 @@ pub(crate) struct Limits {
     requests: AtomicU64,
     /// Caches, queues and indexes, as of the last measurement.
     resident: AtomicU64,
+    /// A test that supplies its own measurements can pause the periodic sampler.
+    #[cfg(test)]
+    sampler: Mutex<()>,
     fixed: u64,
     memory_reached: AtomicU64,
     connections: AtomicUsize,
@@ -328,6 +331,8 @@ impl Limits {
         Ok(Arc::new(Self {
             requests: AtomicU64::new(0),
             resident: AtomicU64::new(0),
+            #[cfg(test)]
+            sampler: Mutex::new(()),
             fixed,
             memory_reached: AtomicU64::new(0),
             connections: AtomicUsize::new(0),
@@ -427,8 +432,14 @@ impl Limits {
         usize::try_from(spare).unwrap_or(usize::MAX)
     }
 
-    pub(crate) fn limits_memory(&self) -> bool {
-        self.values.memory.is_some()
+    pub(crate) fn sample_memory(&self, sample: impl FnOnce()) {
+        #[cfg(test)]
+        let Ok(_sampling) = self.sampler.try_lock() else {
+            return;
+        };
+        if self.values.memory.is_some() {
+            sample();
+        }
     }
 
     pub(crate) fn receive(&self, bytes: usize) -> Result<(), Refused> {
@@ -760,6 +771,12 @@ mod tests {
         with_server(&config, |server, url| {
             let limits = &server.manager.limits;
             assert_eq!(send(url, &logs(0, 1)).0, 200);
+            // The first timer tick can already have counted the two writers.
+            // Exercise a real measurement, then control both samples exactly.
+            let sampling = limits.sampler.lock().unwrap();
+            server.manager.measure_memory();
+            assert!(limits.resident.load(Relaxed) > 0);
+            limits.measured(0);
             let other = limits.hold_memory(20 << 20).ok().unwrap();
             assert_eq!(send(url, &logs(1, 1)), (503, Some(1)));
             assert!(limits.stats().max_memory_bytes.used >= f64::from(52 << 20));
@@ -767,6 +784,7 @@ mod tests {
             // A large cache leaves less for requests.
             limits.measured(20 << 20);
             assert_eq!(send(url, &logs(2, 1)).0, 503);
+            drop(sampling);
             server.manager.measure_memory();
             assert_eq!(send(url, &logs(3, 1)).0, 200);
             assert_eq!(limits.stats().max_memory_bytes.reached, 2);

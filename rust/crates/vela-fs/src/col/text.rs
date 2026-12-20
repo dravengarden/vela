@@ -322,6 +322,53 @@ pub(crate) fn read_texts(input: &mut Source<'_>, count: usize) -> io::Result<Tex
     read_nested(input, count, 0)
 }
 
+const PAIRS: [[u8; 2]; 256] = {
+    let digits = b"0123456789abcdef";
+    let mut pairs = [[0; 2]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        pairs[byte] = [digits[byte >> 4], digits[byte & 15]];
+        byte += 1;
+    }
+    pairs
+};
+
+fn hex_bytes<'a>(input: &mut Source<'a>, count: usize) -> io::Result<(usize, &'a [u8])> {
+    let width = usize::try_from(input.number()?).map_err(|_| damaged())?;
+    let bytes = input.blob()?;
+    if width == 0 || Some(bytes.len()) != count.checked_mul(width) {
+        return Err(damaged());
+    }
+    input.charge(bytes.len() * 2)?;
+    if bytes.len() * 2 > MAX_DECODED {
+        return Err(damaged());
+    }
+    Ok((width, bytes))
+}
+
+pub(super) fn selected_hex(
+    input: &mut Source<'_>,
+    count: usize,
+    selected: impl Iterator<Item = usize>,
+) -> io::Result<Option<Texts>> {
+    if input.byte()? != HEX {
+        return Ok(None);
+    }
+    input.charge(count * 4)?;
+    let (width, bytes) = hex_bytes(input, count)?;
+    let mut distinct = Flat::default();
+    for row in selected {
+        for &byte in &bytes[row * width..(row + 1) * width] {
+            distinct.bytes.extend(PAIRS[usize::from(byte)]);
+        }
+        distinct.end()?;
+    }
+    Ok(Some(Texts {
+        distinct,
+        codes: None,
+    }))
+}
+
 fn read_nested(input: &mut Source<'_>, count: usize, depth: u8) -> io::Result<Texts> {
     if depth > DEPTH {
         return Err(damaged());
@@ -363,25 +410,7 @@ fn read_nested(input: &mut Source<'_>, count: usize, depth: u8) -> io::Result<Te
             out.bytes = bytes.to_vec();
         }
         HEX => {
-            const PAIRS: [[u8; 2]; 256] = {
-                let digits = b"0123456789abcdef";
-                let mut pairs = [[0; 2]; 256];
-                let mut byte = 0;
-                while byte < 256 {
-                    pairs[byte] = [digits[byte >> 4], digits[byte & 15]];
-                    byte += 1;
-                }
-                pairs
-            };
-            let width = usize::try_from(input.number()?).map_err(|_| damaged())?;
-            let bytes = input.blob()?;
-            if width == 0 || Some(bytes.len()) != count.checked_mul(width) {
-                return Err(damaged());
-            }
-            input.charge(bytes.len() * 2)?;
-            if bytes.len() * 2 > MAX_DECODED {
-                return Err(damaged());
-            }
+            let (width, bytes) = hex_bytes(input, count)?;
             out.bytes.resize(bytes.len() * 2, 0);
             for (pair, &byte) in out.bytes.chunks_exact_mut(2).zip(bytes) {
                 pair.copy_from_slice(&PAIRS[usize::from(byte)]);
@@ -430,6 +459,147 @@ fn read_codes(input: &mut Source<'_>, count: usize, size: usize) -> io::Result<V
         return Err(damaged());
     }
     Ok(codes.into_iter().map(|code| code as u32).collect())
+}
+
+/// Fixed-width lowercase hexadecimal strings, possibly dictionary coded.
+struct Packed<'a> {
+    width: usize,
+    bytes: &'a [u8],
+    codes: Option<Vec<u32>>,
+}
+
+impl<'a> Packed<'a> {
+    fn read(input: &mut Source<'a>, count: usize) -> io::Result<Option<Self>> {
+        let dictionary = match input.byte()? {
+            HEX => None,
+            DICTIONARY => {
+                let size = usize::try_from(input.number()?).map_err(|_| damaged())?;
+                if size > count || input.byte()? != HEX {
+                    return Ok(None);
+                }
+                Some(size)
+            }
+            _ => return Ok(None),
+        };
+        let size = dictionary.unwrap_or(count);
+        input.charge(size * 4)?;
+        let (width, bytes) = hex_bytes(input, size)?;
+        let codes = dictionary
+            .map(|n| read_codes(input, count, n))
+            .transpose()?;
+        Ok(Some(Self {
+            width,
+            bytes,
+            codes,
+        }))
+    }
+
+    fn get(&self, row: usize) -> &[u8] {
+        let index = self.codes.as_ref().map_or(row, |codes| codes[row] as usize);
+        let start = index * self.width;
+        &self.bytes[start..start + self.width]
+    }
+}
+
+fn packed_key(digits: &[u8]) -> Option<Vec<u8>> {
+    let digit = |b| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    digits
+        .chunks_exact(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect()
+}
+
+/// The selected rows all have the same trace id. Keep just one copy for
+/// writing their lines. A packed column always decodes to lowercase.
+pub(super) fn trace(
+    input: &mut Source<'_>,
+    wanted: &str,
+    keep: &mut [bool],
+) -> io::Result<Option<Texts>> {
+    let Some(ids) = Packed::read(input, keep.len())? else {
+        return Ok(None);
+    };
+    if ids.width != 16 || wanted.len() != 32 {
+        return Ok(None);
+    }
+    let lower = wanted.to_ascii_lowercase();
+    let Some(key) = packed_key(lower.as_bytes()) else {
+        return Ok(None);
+    };
+    let mut distinct = Flat::default();
+    distinct.push(lower.as_bytes())?;
+    for (row, keep) in keep.iter_mut().enumerate() {
+        *keep &= ids.get(row) == key;
+    }
+    Ok(Some(Texts {
+        distinct,
+        codes: Some(vec![0; keep.len()]),
+    }))
+}
+
+/// A common template for identifiers has one shape and fixed-width hex
+/// columns. Compare packed bytes, starting with the first variable part.
+/// Any other encoding, or a possible hit, goes through the full decoder.
+pub(super) fn excludes(input: &mut Source<'_>, count: usize, wanted: &[&str]) -> io::Result<bool> {
+    if count < OWN_PLACES || input.byte()? != TEMPLATE || input.number()? != 1 {
+        return Ok(false);
+    }
+    input.charge(count * 4)?;
+    let shape = input.blob()?;
+    if shape.len() > vela_compute::MAX_TEXT
+        || !shape.is_ascii()
+        || read_numbers(input, 1, None)? != [shape.len() as u64]
+        || read_numbers(input, count, None)?
+            .iter()
+            .any(|&code| code != 0)
+    {
+        return Ok(false);
+    }
+    let mut pieces = shape.split(|&b| b == PLACE);
+    let prefix = pieces.next().unwrap_or_default();
+    let mut len = prefix.len();
+    let mut fields = Vec::new();
+    for suffix in pieces {
+        let Some(field) = Packed::read(input, count)? else {
+            return Ok(false);
+        };
+        if fields.len() == MAX_PLACES || field.width > vela_compute::MAX_TEXT / 2 {
+            return Ok(false);
+        }
+        len += field.width * 2 + suffix.len();
+        fields.push((field, suffix));
+    }
+    if len > vela_compute::MAX_TEXT || len * count > MAX_DECODED {
+        return Ok(false);
+    }
+    // Shared places are empty but their encoding must still be valid.
+    read_nested(input, 0, 1)?;
+    'constant: for &text in wanted {
+        if text.len() != len || !text.as_bytes().starts_with(prefix) {
+            continue;
+        }
+        let mut rest = &text.as_bytes()[prefix.len()..];
+        let mut keys = Vec::new();
+        for (field, suffix) in &fields {
+            let (digits, tail) = rest.split_at(field.width * 2);
+            let Some(tail) = tail.strip_prefix(*suffix) else {
+                continue 'constant;
+            };
+            rest = tail;
+            let Some(key) = packed_key(digits) else {
+                continue 'constant;
+            };
+            keys.push((field, key));
+        }
+        if (0..count).any(|row| keys.iter().all(|(field, key)| field.get(row) == *key)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn read_template(
@@ -547,6 +717,43 @@ mod tests {
             assert_eq!(back.get(row), text.as_slice(), "row {row}");
         }
         streams.iter().map(Vec::len).sum()
+    }
+
+    #[test]
+    fn packed_comparisons_require_a_complete_valid_column() {
+        let ids: Vec<_> = (0..512)
+            .map(|n| format!("id-{n:08x}-{:04x}-end", 0xabcd + n % 3))
+            .collect();
+        let mut out = Sink::default();
+        texts(
+            &mut out,
+            &ids.iter().map(String::as_bytes).collect::<Vec<_>>(),
+        );
+        let streams = out.into_streams();
+        let probe = |data: &[Vec<u8>], wanted: &[&str]| {
+            let mut input = Source::new(data)?;
+            let absent = excludes(&mut input, ids.len(), wanted)?;
+            if absent {
+                input.finish()?;
+            }
+            io::Result::Ok(absent)
+        };
+        let missing = ["id-00000000-abce-end", "id-00000001-abcd-end"];
+        assert!(probe(&streams, &missing).unwrap());
+        for id in &ids {
+            assert!(!probe(&streams, &[missing[0], id]).unwrap());
+        }
+        for stream in 0..streams.len() {
+            let mut changed = streams.clone();
+            changed[stream].pop();
+            assert!(!matches!(probe(&changed, &missing), Ok(true)));
+            let mut input = Source::new(&changed).unwrap();
+            assert!(
+                read_texts(&mut input, ids.len())
+                    .and_then(|_| input.finish())
+                    .is_err()
+            );
+        }
     }
 
     fn of(all: &[&str]) -> Vec<Vec<u8>> {

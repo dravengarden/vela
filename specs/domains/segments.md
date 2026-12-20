@@ -98,6 +98,7 @@ Give the dictionary codes of both one common meaning before grouping by them.
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::keys_over_budget_are_marked_and_never_pruned`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_are_dropped_before_the_index_is_omitted`
 - Verified-by: `test:rust/crates/vela-fs/src/col/shred.rs::any_lines_come_back_as_they_were`
+- Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::packed_comparisons_require_a_complete_valid_column`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::no_footer_makes_a_reader_panic`
 - Verified-by: `test:rust/crates/vela-fs/src/col/fuse.rs::golden_vectors`
 - Verified-by: `test:rust/crates/vela-fs/src/col/token.rs::no_part_of_a_text_is_missed`
@@ -112,6 +113,11 @@ records from intact blocks. Results, order, truncation, and coverage equal
 those of a full scan, except that damage in a skipped block or unreferenced
 column is not reported when it cannot change the answer.
 
+Comparisons against packed identifiers and dictionary entries give the same
+answers as decoding the original lines. Missing attributes still follow the
+plan's missing-value policy. A trace lookup preserves the stored spelling
+of each matching identifier and the order of its records.
+
 Answer counts by service and level, with an optional time range, directly
 from trusted joint `(service, level, count)` block entries for blocks
 wholly inside the range when no other predicates require row evidence;
@@ -119,6 +125,8 @@ decode boundary or filtered blocks. Never mix index counts and row decoding
 for the same block. Replay and `--verify` read full blocks/generations.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`
+- Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::constant_text_filters_agree_with_raw_lines`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::a_damaged_identifier_column_reports_the_same_gap_for_equality`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
 - Verified-by: `test:rust/crates/vela-core/src/record.rs::intact_records_are_those_that_decode`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::damage_in_a_skipped_block_does_not_change_a_complete_answer`

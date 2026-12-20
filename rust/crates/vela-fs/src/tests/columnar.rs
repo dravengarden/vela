@@ -523,3 +523,34 @@ fn golden_segment() {
         "61f0751c76e53651797e5d0ec501ad481570dccfb38b44be70cbae23dcd6f41e"
     );
 }
+
+#[test]
+fn a_damaged_identifier_column_reports_the_same_gap_for_equality() {
+    let tmp = TempDir::new("col-id-gap");
+    let dir = &tmp.0;
+    let records = rows_lines((0..4096).map(|i| {
+        let mut row = rec(i, T0);
+        row.fields.clear();
+        row.fields
+            .insert("id".into(), json!(format!("id-{i:08x}-abcd")));
+        row
+    }));
+    sealed(dir, 1, &records);
+    let scan = |select| {
+        let plan = json!({"version": 1, "fields": {"a": {"attr": "attributes.id", "type": "string"}},
+            "select": select, "reduce": {"n": {"op": "count"}}});
+        let plan = vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap();
+        json!(compute::filtered_scan(dir, &plan, &compute::fast(), &QuerySpec::default()).unwrap())
+    };
+    let eq = "a == 'id-ffffffff-abcd'";
+    assert_eq!(scan(eq)["coverage"], "complete");
+    let seg = dir.join(col_name(1));
+    let mut bytes = fs::read(&seg).unwrap();
+    bytes[place_of_column(&seg, Part::Attribute).unwrap()].fill(0);
+    fs::write(&seg, bytes).unwrap();
+    let answer = scan(eq);
+    let other = scan("a != 'id-ffffffff-abcd'");
+    assert_ne!(answer["coverage"], "complete");
+    assert_eq!(answer["coverage"], other["coverage"]);
+    assert_eq!(answer["reasons"], other["reasons"]);
+}

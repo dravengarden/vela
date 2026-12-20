@@ -275,6 +275,28 @@ pub(crate) fn read_numbers(
         vec![least; count]
     } else if flags & PLANES == 0 {
         unpack_bits(input.blob()?, count, width, least)?
+    } else if width <= 16 {
+        // The short codes and gaps of sparse attributes usually have one
+        // or two planes. Combine them and the offset in one pass.
+        let low = input.blob()?;
+        if low.len() != count {
+            return Err(damaged());
+        }
+        let mut all = vec![0_u64; count];
+        if width <= 8 {
+            for (slot, &n) in all.iter_mut().zip(low) {
+                *slot = least.wrapping_add(u64::from(n));
+            }
+        } else {
+            let high = input.blob()?;
+            if high.len() != count {
+                return Err(damaged());
+            }
+            for ((slot, &lo), &hi) in all.iter_mut().zip(low).zip(high) {
+                *slot = least.wrapping_add(u64::from(u16::from_le_bytes([lo, hi])));
+            }
+        }
+        all
     } else {
         let mut all = vec![0_u64; count];
         for plane in 0..width.div_ceil(8) {
@@ -363,9 +385,15 @@ pub(crate) fn read_bits(input: &mut Source<'_>, count: usize) -> io::Result<Vec<
             if bytes.len() != count.div_ceil(8) {
                 return Err(damaged());
             }
-            (0..count)
-                .map(|at| bytes[at / 8] >> (at % 8) & 1 == 1)
-                .collect()
+            let mut bits = vec![false; count];
+            let (whole, tail) = bits.as_chunks_mut::<8>();
+            for (chunk, &byte) in whole.iter_mut().zip(bytes) {
+                *chunk = std::array::from_fn(|bit| byte & (1 << bit) != 0);
+            }
+            for (bit, set) in tail.iter_mut().enumerate() {
+                *set = bytes[whole.len()] & (1 << bit) != 0;
+            }
+            bits
         }
         _ => return Err(damaged()),
     })

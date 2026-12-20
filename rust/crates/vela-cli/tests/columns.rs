@@ -699,3 +699,88 @@ fn blocks_without_the_columns_of_a_plan_are_counted() {
         );
     }
 }
+
+#[test]
+fn constant_text_filters_agree_with_raw_lines() {
+    let dir = Temp::new("constant");
+    let raw = Temp::new("constant-raw");
+    drop(LogFsStore::open(&raw.0, None).unwrap());
+    let mut store = LogFsStore::open(&dir.0, None).unwrap();
+    let mut rng = Random(0x1234_abc9_5476_4312);
+    for i in 0..5000 {
+        let mut rec = LogRecord {
+            received_unix_nano: (T0 + i) * 1_000_000,
+            trace_id: Some(format!("{:032x}", 0x00ab_cdef + i / 5)),
+            span_id: Some(format!("{:016x}", 0x0012_3abc + i)),
+            ..LogRecord::default()
+        };
+        let id = match i {
+            0 => "id-abcdef01-abcdef02-end".to_string(),
+            1 => "id-abcdef01-abcdef03-end".to_string(),
+            _ => format!(
+                "id-{:08x}-{:08x}-end",
+                rng.below(1 << 32),
+                rng.below(1 << 32)
+            ),
+        };
+        rec.attributes.insert("id".into(), json!(id));
+        rec.attributes
+            .insert("common".into(), json!(rng.one(&["", "é", "a\"b", "1"])));
+        if i % 7 != 0 {
+            rec.attributes.insert("sparse".into(), json!("always"));
+            rec.attributes.insert(
+                "mixed".into(),
+                rng.one(&[json!(1), json!("1"), json!(null), json!(format!("x{i}"))]),
+            );
+        }
+        store.write(&rec, None).unwrap();
+    }
+    store.flush().unwrap();
+    let name = "active-00000000000000000001.jsonl";
+    std::fs::copy(dir.0.join(name), raw.0.join(name)).unwrap();
+    store.rotate_now(T0).unwrap();
+    for trace in [0x00ab_cdef, 0x00ab_cdef + 819, 0x00ab_cdef + 999] {
+        let spec = QuerySpec {
+            filter: Some(
+                vela_core::Filter::parse(&format!("trace_id = \"{trace:032X}\"")).unwrap(),
+            ),
+            ..QuerySpec::default()
+        };
+        let scan = |dir: &Temp| {
+            let report = vela_fs::query_dir_report(&dir.0, &spec).unwrap();
+            assert!(!report.incomplete());
+            assert_eq!(report.records.len(), 5);
+            report.records
+        };
+        assert_eq!(scan(&dir), scan(&raw));
+    }
+    for (attr, select) in [
+        ("id", "a == 'id-abcdef01-abcdef02-end'"),
+        ("id", "a == 'id-abcdef01-abcdef04-end'"),
+        ("id", "a == 'id-abcdef01-abcdef02-END'"),
+        ("id", "a == 'id-abcdef01-abcdef03-end' || a == ''"),
+        ("id", "a == 'id-abcdef01-abcdef04-end' || a == 'é'"),
+        ("common", "a == 'absent'"),
+        ("common", "a != 'absent'"),
+        ("common", "a == '' || a == 'é'"),
+        ("common", "a == 'a\"b'"),
+        ("mixed", "a == '1'"),
+        ("sparse", "a == 'never'"),
+    ] {
+        let plan = json!({"version": 1, "fields": {"a": {"attr": format!("attributes.{attr}"), "type": "string"}},
+            "select": select, "reduce": {"n": {"op": "count"}}});
+        let plan = vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap();
+        for threads in 1..=4 {
+            let limits = Limits {
+                profile: Some("performance".into()),
+                max_threads: Some(threads),
+                ..Limits::default()
+            };
+            let pace = Pacer::new(limits.resolve().unwrap(), false);
+            let scan = |dir: &Temp| {
+                json!(filtered_scan(&dir.0, &plan, &pace, &QuerySpec::default()).unwrap())
+            };
+            assert_eq!(scan(&dir), scan(&raw), "{select} {threads}");
+        }
+    }
+}

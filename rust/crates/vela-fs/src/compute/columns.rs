@@ -15,7 +15,7 @@ use crate::raw::fold::{Map, State};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use vela_compute::{Pacer, PhysicalPlan, RowSlots, Scalar as S, Type};
+use vela_compute::{Code, Instruction, Pacer, PhysicalPlan, RowSlots, Scalar as S, Type};
 use vela_core::{Line, QuerySpec, Severity, classify, compact, severity_from_number};
 
 /// What reading any column takes, besides its bytes and its rows.
@@ -65,6 +65,39 @@ impl Origin {
     }
 }
 
+/// A list of constant alternatives for the sole string field. Inspect
+/// the lowered comparisons so no other expression can qualify.
+fn alternatives(plan: &PhysicalPlan) -> Option<Vec<&str>> {
+    use Instruction::{Apply, Const, Load};
+    if plan.track.is_some()
+        || plan.logical.plan.fields.len() != 1
+        || plan.logical.plan.fields.values().next()?.ty != Type::String
+    {
+        return None;
+    }
+    let code = &plan.predicate.as_ref()?.code;
+    let mut pending = vec![code.last()?];
+    let mut wanted = Vec::new();
+    while let Some(op) = pending.pop() {
+        match *op {
+            Apply(Code::Or, a, b) => {
+                pending.push(code.get(usize::from(a))?);
+                pending.push(code.get(usize::from(b))?);
+            }
+            Apply(Code::Eq, a, b) => {
+                let (Load(0), Const(S::String(value))) =
+                    (code.get(usize::from(a))?, code.get(usize::from(b))?)
+                else {
+                    return None;
+                };
+                wanted.push(value.as_ref());
+            }
+            _ => return None,
+        }
+    }
+    Some(wanted)
+}
+
 /// What a plan and a query need of one segment.
 pub(super) struct Columnar<'a> {
     blocks: &'a Blocks,
@@ -75,6 +108,7 @@ pub(super) struct Columnar<'a> {
     equal: Vec<(Origin, &'a str)>,
     contains: Option<IgnoreCase>,
     decisive: Option<Decisive>,
+    alternatives: Option<Vec<&'a str>>,
     /// The definition of each id.
     definitions: &'a Definitions,
     /// Opened with the first block that is read.
@@ -524,6 +558,7 @@ impl<'a> Columnar<'a> {
             plan,
             spec,
             decisive,
+            alternatives: alternatives(plan),
             origins,
             equal,
             contains: match spec.contains.as_deref() {
@@ -640,7 +675,48 @@ impl<'a> Columnar<'a> {
             Some(reader) => reader,
             None => self.blocks.open_columns()?,
         };
-        let columns = reader.columns(footer, number, first)?;
+        let columns = if let Some(wanted) = &self.alternatives
+            && let [Origin::Attribute(Some(name))] = self.origins.as_slice()
+            && chosen.len() == 1
+            && chosen.contains(&(Part::Attribute, *name))
+            && shred::needs((Part::Attribute, *name), &footer.names).is_none()
+            && self.contains.is_none()
+            && self.equal.is_empty()
+            && self.spec.service.is_none()
+            && self.spec.code.is_none()
+            && self.spec.min_level.is_none()
+            && !self.partial(bounds)
+            && self.spec.from_ms.is_none_or(|from| from <= bounds.0)
+            && self.spec.to_ms.is_none_or(|to| to >= bounds.1)
+            && dense
+        {
+            let id = (Part::Attribute, *name);
+            let Some(column) = reader.attribute(footer, number, id, wanted)? else {
+                self.reader = Some(reader);
+                return Ok(Some(()));
+            };
+            // With one field and whole windows the missing rows are one
+            // group. They still contribute to drift and follow their policy.
+            if let Column::Values(_, values) = &column
+                && let Some(texts) = values.texts()
+                && texts.codes.is_some()
+                && (0..texts.distinct.len()).all(|i| {
+                    let bytes = texts.distinct.get(i);
+                    bytes.len() <= vela_compute::MAX_TEXT
+                        && text(bytes).is_ok_and(|s| !wanted.contains(&s))
+                })
+            {
+                let missing = parts.rows - texts.len();
+                if missing > 0 {
+                    push.many(bounds.0, &mut self.plan.row(), missing as u64);
+                }
+                self.reader = Some(reader);
+                return Ok(Some(()));
+            }
+            vec![(id, column)]
+        } else {
+            reader.columns(footer, number, first)?
+        };
         let mut block = Block {
             columns,
             rows: parts.rows,
@@ -674,6 +750,9 @@ impl<'a> Columnar<'a> {
         } else {
             None
         };
+        if rows.is_empty() {
+            return Ok(Some(()));
+        }
         let dense = dense && self.same_windows(&block, bounds, &rows);
         self.push(&block, dense, &rows, alike, push)?;
         Ok(Some(()))
@@ -698,6 +777,23 @@ impl<'a> Columnar<'a> {
         };
         let is_message = self.origins[slot] == Origin::Message;
         let has_value = |row: &u32| cells.places.get(*row as usize).is_some();
+        // Only a complete dictionary of valid strings can decide all rows.
+        if ty == Type::String
+            && matches!(*cells.places, Places::All)
+            && let Data::Texts(texts) = cells.data
+            && texts.codes.is_some()
+        {
+            let mut results = (0..texts.distinct.len())
+                .map(|i| predicate.test_text(slot, text(texts.distinct.get(i)).ok()?));
+            if let Some(Some(pass)) = results.next()
+                && results.all(|result| result == Some(pass))
+            {
+                if !pass {
+                    rows.clear();
+                }
+                return Ok(field.only.then_some(slot));
+            }
+        }
         let mut alike = field.only && rows.iter().all(has_value);
         if let Data::Values(values) = cells.data
             && let Some(integer) = values.integers().filter(|_| ty == Type::Int)

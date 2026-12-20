@@ -119,15 +119,22 @@ fn push_counts(
         let mut counts = std::collections::BTreeMap::new();
         for block in &blocks.parts {
             if let Some(windows) = windows(p, block, from_ms, to_ms).filter(|&w| w != 0) {
-                for (row, n) in blocks.count_rows(block) {
+                for &(service, level, n) in &block.counts {
+                    let service = &blocks.services()[service as usize];
                     counts
-                        .entry((windows, row.service.clone(), row.level))
-                        .or_insert((row, 0))
+                        .entry((windows, service, level))
+                        .or_insert((block.min_ts_ms, 0))
                         .1 += n;
                 }
             }
         }
-        for (row, n) in counts.into_values() {
+        // Materialize each service and level once, in the same order as
+        // the counts, with the time of its first contributing block.
+        for ((_, service, level), (ts_ms, n)) in counts {
+            let mut row = vela_core::LogRecord::default().into_row(None);
+            row.service.clone_from(service);
+            row.level = level;
+            row.ts_ms = ts_ms;
             if spec.matches(&row) {
                 slots.project(p, &row, None);
                 engine.push_many(row.ts_ms, &mut slots, n);

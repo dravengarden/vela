@@ -783,20 +783,60 @@ impl Places {
         Self::Some(places)
     }
     fn read(input: &mut Source<'_>, rows: usize) -> io::Result<(Self, usize)> {
-        let there = read_bits(input, rows)?;
-        if there.iter().all(|&there| there) {
+        // Each byte gives eight offsets relative to the first value it
+        // describes. The last byte can have padding, which is ignored.
+        const OFFSETS: [[u32; 8]; 256] = {
+            let mut table = [[NOWHERE; 8]; 256];
+            let mut byte = 0;
+            while byte < 256 {
+                let mut bit = 0;
+                let mut at = 0;
+                while bit < 8 {
+                    if byte & (1 << bit) != 0 {
+                        table[byte][bit] = at;
+                        at += 1;
+                    }
+                    bit += 1;
+                }
+                byte += 1;
+            }
+            table
+        };
+        input.charge(rows)?;
+        let bytes = match input.byte()? {
+            1 => return Ok((Self::All, rows)),
+            0 if rows == 0 => return Ok((Self::All, 0)),
+            0 => {
+                input.charge(rows * 4)?;
+                return Ok((Self::Some(vec![NOWHERE; rows]), 0));
+            }
+            2 => input.blob()?,
+            _ => return Err(damaged()),
+        };
+        if bytes.len() != rows.div_ceil(8) {
+            return Err(damaged());
+        }
+        if bytes
+            .iter()
+            .zip((0..rows).step_by(8))
+            .all(|(&byte, start)| byte.trailing_ones() as usize >= (rows - start).min(8))
+        {
             return Ok((Self::All, rows));
         }
         input.charge(rows * 4)?;
-        let mut next = 0;
-        let places = there
-            .iter()
-            .map(|&there| {
-                let place = if there { next } else { NOWHERE };
-                next += u32::from(there);
-                place
-            })
-            .collect();
+        let mut places = vec![NOWHERE; rows];
+        let mut next = 0_u32;
+        let (whole, tail) = places.as_chunks_mut::<8>();
+        for (chunk, &byte) in whole.iter_mut().zip(bytes) {
+            *chunk = OFFSETS[usize::from(byte)].map(|n| n.saturating_add(next));
+            next += byte.count_ones();
+        }
+        for (bit, place) in tail.iter_mut().enumerate() {
+            if bytes[whole.len()] & (1 << bit) != 0 {
+                *place = next;
+                next += 1;
+            }
+        }
         Ok((Self::Some(places), next as usize))
     }
     pub(crate) fn get(&self, row: usize) -> Option<usize> {
@@ -842,18 +882,26 @@ impl Values {
                     return Err(damaged());
                 }
                 input.charge(count * 8)?;
+                // Floats and JSON share a single sequence of texts.
                 let mut places = Vec::with_capacity(count);
-                for &kind in all {
-                    let seen = counts.get_mut(usize::from(kind)).ok_or_else(damaged)?;
-                    places.push((kind, *seen as u32));
-                    *seen += 1;
-                }
-                // Floats share their texts with other values.
-                let mut other = 0;
-                for (kind, place) in &mut places {
-                    if *kind >= 4 {
-                        *place = other;
-                        other += 1;
+                if all.iter().copied().max().unwrap_or(0) <= 1 {
+                    // Text and integer are common together in the rest.
+                    let mut ints = 0_u32;
+                    places.extend(all.iter().enumerate().map(|(at, &kind)| {
+                        let place = if kind == 0 { at as u32 - ints } else { ints };
+                        ints += u32::from(kind);
+                        (kind, place)
+                    }));
+                    counts[1] = ints as usize;
+                    counts[0] = count - counts[1];
+                } else {
+                    for &kind in all {
+                        if kind > 5 {
+                            return Err(damaged());
+                        }
+                        let seen = &mut counts[usize::from(kind.min(4))];
+                        places.push((kind, *seen as u32));
+                        *seen += 1;
                     }
                 }
                 Err(places)
@@ -1126,6 +1174,47 @@ pub(crate) enum Column {
     Rest(Rest),
 }
 
+/// For a sparse line selection, expand only the requested span ids.
+pub(super) fn selected_hex(
+    id: ColumnId,
+    streams: &[Vec<u8>],
+    rows: usize,
+    selected: &[u32],
+) -> io::Result<Option<Column>> {
+    if id.0 != Part::Span {
+        return Ok(None);
+    }
+    let mut input = Source::new(streams)?;
+    let (places, count) = Places::read(&mut input, rows)?;
+    let positions = selected.iter().filter_map(|&row| places.get(row as usize));
+    let Some(texts) = super::text::selected_hex(&mut input, count, positions)? else {
+        return Ok(None);
+    };
+    input.finish()?;
+    let present: Vec<_> = selected
+        .iter()
+        .copied()
+        .filter(|&row| places.get(row as usize).is_some())
+        .collect();
+    Ok(Some(Column::Texts(Places::of(rows, &present, 0), texts)))
+}
+
+/// Only a present string in every row can bypass missing and invalid policies.
+pub(super) fn excludes(streams: &[Vec<u8>], rows: usize, wanted: &[&str]) -> io::Result<bool> {
+    let mut input = Source::new(streams)?;
+    // Only the constant all-present bitmap.
+    input.charge(rows)?;
+    if input.byte()? != 1
+        || input.byte()? != 0
+        || input.byte()? != 0
+        || !super::text::excludes(&mut input, rows, wanted)?
+    {
+        return Ok(false);
+    }
+    input.finish()?;
+    Ok(true)
+}
+
 /// Read one column of a block with `lines` lines and `rows` records in
 /// columns. `base` is the one that [`needs`] tells.
 pub(crate) fn decode(
@@ -1231,14 +1320,14 @@ pub(crate) fn decode(
                 total += uses as usize;
                 ranges.push((name as u32, start..total));
             }
-            let mut all = Vec::with_capacity(total.min(1 << 20));
             let gaps = read_numbers(input_ref, total, None)?;
+            let mut all = vec![0_u32; total];
             for (_, range) in &ranges {
                 let mut next = 0_u64;
-                for &gap in &gaps[range.clone()] {
+                for (slot, &gap) in all[range.clone()].iter_mut().zip(&gaps[range.clone()]) {
                     let row = next.checked_add(gap).filter(|&row| row < rows as u64);
                     let row = row.ok_or_else(damaged)?;
-                    all.push(row as u32);
+                    *slot = row as u32;
                     next = row + 1;
                 }
             }

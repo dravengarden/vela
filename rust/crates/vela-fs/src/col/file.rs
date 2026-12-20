@@ -891,6 +891,39 @@ impl Reader {
         Ok(read)
     }
 
+    fn streams(&mut self, parts: &Parts, id: ColumnId) -> io::Result<Vec<Vec<u8>>> {
+        let at = parts
+            .columns
+            .binary_search_by_key(&id, |c| c.0)
+            .map_err(|_| damaged())?;
+        let (first, last) = parts.columns[at].1;
+        self.chunks(&parts.chunks[first as usize..last as usize])
+    }
+
+    /// Read a single independent attribute, returning none for a proven miss.
+    pub(crate) fn attribute(
+        &mut self,
+        footer: &Footer,
+        block: usize,
+        id: ColumnId,
+        wanted: &[&str],
+    ) -> io::Result<Option<Column>> {
+        let parts = &footer.blocks[block].1;
+        let streams = self.streams(parts, id)?;
+        if shred::excludes(&streams, parts.rows, wanted)? {
+            return Ok(None);
+        }
+        shred::decode(
+            id,
+            &streams,
+            parts.lines,
+            parts.rows,
+            None,
+            footer.names.len(),
+        )
+        .map(Some)
+    }
+
     /// Those columns of a block that `wanted` accepts and that it has, and
     /// what they need.
     pub(crate) fn columns(
@@ -900,7 +933,7 @@ impl Reader {
         wanted: impl Fn(ColumnId) -> bool,
     ) -> io::Result<Vec<(ColumnId, Column)>> {
         let mut out = Vec::new();
-        self.add_columns(footer, block, wanted, &mut out)?;
+        self.add_columns(footer, block, wanted, &mut out, None)?;
         shred::join_bodies(&mut out)?;
         Ok(out)
     }
@@ -913,6 +946,7 @@ impl Reader {
         block: usize,
         wanted: impl Fn(ColumnId) -> bool,
         known: &mut Vec<(ColumnId, Column)>,
+        selected: Option<&[u32]>,
     ) -> io::Result<()> {
         let parts = &footer.blocks[block].1;
         let wanted = |id: ColumnId| wanted(id) && shred::find(known, id).is_none();
@@ -946,7 +980,13 @@ impl Reader {
                 let base = shred::needs(id, &footer.names).map(|part| (part, 0));
                 let base = base.and_then(|id| shred::find(&out, id).or(shred::find(known, id)));
                 let names = footer.names.len();
-                let column = shred::decode(id, &streams, parts.lines, parts.rows, base, names)?;
+                let column = if let Some(rows) = selected
+                    && let Some(column) = shred::selected_hex(id, &streams, parts.rows, rows)?
+                {
+                    column
+                } else {
+                    shred::decode(id, &streams, parts.lines, parts.rows, base, names)?
+                };
                 out.push((id, column));
             }
             from = to;
@@ -979,7 +1019,7 @@ impl Reader {
             return Err(damaged());
         }
         paid(parts.stored(|id| used.contains(&id.0)))?;
-        self.add_columns(footer, block, |id| used.contains(&id.0), known)?;
+        self.add_columns(footer, block, |id| used.contains(&id.0), known, None)?;
         shred::join_bodies(known)
     }
 
@@ -1018,9 +1058,10 @@ impl Reader {
         if parts.rows == parts.lines && !keep.contains(&true) {
             return Ok(Vec::new());
         }
-        self.add_columns(footer, block, |id| !id.0.is_body(), &mut columns)?;
         let rows = (0..parts.rows as u32).filter(|&row| keep[row as usize]);
         let rows: Vec<u32> = rows.collect();
+        let selected = (rows.len() * 4 < parts.rows).then_some(rows.as_slice());
+        self.add_columns(footer, block, |id| !id.0.is_body(), &mut columns, selected)?;
         self.add_bodies(footer, block, &rows, |_| Ok(()), &mut columns)?;
         let mut lines = shred::Lines::new(columns, &footer.names)?;
         lines.write(out, parts.lines, &footer.definitions, Some(&keep))
@@ -1062,7 +1103,35 @@ impl RowTest {
         let spans = spans.filter(|_| footer.attribute("span_id").is_none());
         for (part, wanted) in [(Part::Trace, self.traces.as_ref()), (Part::Span, spans)] {
             let Some(wanted) = wanted else { continue };
-            reader.add_columns(footer, block, |id| id.0 == part, known)?;
+            let id = (part, 0);
+            if part == Part::Trace
+                && let [trace] = wanted.as_slice()
+                && parts.has(id)
+            {
+                let streams = reader.streams(parts, id)?;
+                let mut input = Source::new(&streams)?;
+                input.charge(parts.rows)?;
+                if input.byte()? == 1
+                    && let Some(texts) = super::text::trace(&mut input, trace, &mut keep)?
+                {
+                    input.finish()?;
+                    known.push((id, Column::Texts(shred::Places::All, texts)));
+                    continue;
+                }
+                known.push((
+                    id,
+                    shred::decode(
+                        id,
+                        &streams,
+                        parts.lines,
+                        parts.rows,
+                        None,
+                        footer.names.len(),
+                    )?,
+                ));
+            } else {
+                reader.add_columns(footer, block, |id| id.0 == part, known, None)?;
+            }
             let Some(Column::Texts(places, texts)) = shred::find(known, (part, 0)) else {
                 keep.fill(false);
                 continue;
@@ -1082,7 +1151,7 @@ impl RowTest {
         }
         let (from, to) = (self.from_ms.unwrap_or(0), self.to_ms.unwrap_or(u64::MAX));
         if (times.min_ts_ms < from || times.max_ts_ms > to) && keep.contains(&true) {
-            reader.add_columns(footer, block, |id| id.0 == Part::Time, known)?;
+            reader.add_columns(footer, block, |id| id.0 == Part::Time, known, None)?;
             if let Some(Column::Numbers(times)) = shred::find(known, (Part::Time, 0)) {
                 for (keep, ns) in keep.iter_mut().zip(times) {
                     *keep &= (from..=to).contains(&(ns / 1_000_000));

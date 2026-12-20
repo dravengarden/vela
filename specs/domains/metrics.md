@@ -137,6 +137,10 @@ Only the owner schedules maintenance. Seal bounded in-memory head buffers or com
 
 Stream sorted cursors with a bounded fan-in heap, remap IDs by canonical identity, spill sorted runs of as few rows as possible when needed, and stream footer construction within combined resident memory and global/metric byte caps (preserving WAL headroom; never exceeding 4 MiB per manifest). On insufficient space or memory discard unpublished work and defer with a reason. Preserve epoch, high water, loss and pruning ledgers, ties and stale markers; collapse only identical sequence copies and abort on conflict or corruption. Fsync staged outputs, rename to fresh immutable names, sync the parent, then write, fsync, rename and directory-sync the versioned manifest; fsync temporary `CURRENT`, atomically replace `CURRENT` and sync its parent before `reclaim()` removes superseded files. Recheck pinned generation before publication, stop mutation on uncertain publication until recovery validates `CURRENT`, and clean orphans only after validation.
 
+When sealing or merging, consecutive rows of a series can be taken together
+within a slice. Keep the same order, timestamp ties and window boundaries as
+sorting individual records.
+- Verified-by: `test:rust/crates/vela-fs/src/raw/writer/merge.rs::sealed_and_merged_runs_match_individually_sorted_rows`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::restart_at_each_publication_operation`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::threshold_spill_daily_reopen_and_prune`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::force_straddling_partition_then_split_at_midnight`

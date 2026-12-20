@@ -1360,6 +1360,10 @@ impl Cursor {
         self.finish(allowance).await?;
         Ok(None)
     }
+    /// Already decoded records of the current series.
+    pub(super) fn buffered(&mut self) -> &mut std::vec::IntoIter<Record> {
+        &mut self.rows
+    }
     /// The canonical bytes of the series of the last row, if they are known.
     pub(super) fn text(&self) -> Option<&[u8]> {
         let read = self.selected.is_none() && self.cached_footer.is_none() && self.started;
@@ -2025,6 +2029,9 @@ pub(super) fn write(
         .complete(stream(root, access, generation, file, level, &slice, rows))
 }
 pub(super) trait Rows {
+    /// Append more of the current series without crossing a chunk or slice
+    /// boundary. Stop before the next row that needs a read or a heap lookup.
+    fn append_run(&mut self, _chunk: &mut Vec<Record>, _room: usize, _slice: &Slice) {}
     async fn read_row(&mut self, allowance: &Allowance) -> io::Result<Option<Record>>;
     /// The canonical bytes of the series of the last row, if they are known.
     fn text(&self) -> Option<&[u8]> {
@@ -2144,6 +2151,11 @@ pub(super) async fn stream(
             builder.chunk(n - 1, std::mem::take(&mut chunk))?;
         }
         chunk.push(r);
+        let remaining =
+            (clb4::MAX_CHUNK_ROWS - chunk.len()).min(index.wrapping_neg() as usize % 2048);
+        let before = chunk.len();
+        rows.append_run(&mut chunk, remaining, slice);
+        index += (chunk.len() - before) as u64;
     }
     drop(checker);
     drop(rows);

@@ -198,6 +198,29 @@ impl<'a> Sorted<'a> {
     }
 }
 impl block::Rows for Sorted<'_> {
+    fn append_run(&mut self, chunk: &mut Vec<Record>, room: usize, slice: &block::Slice) {
+        let Some((series, _, end)) = self.series.last() else {
+            return;
+        };
+        let stop = (*end).min(self.next + room);
+        for &i in &self.order[self.next..stop] {
+            let row = &self.rows[i as usize];
+            if !slice.range.contains(&row.sample.event_ns)
+                || !crate::raw::codec::compatible(&chunk[0].sample.value, &row.sample.value)
+            {
+                break;
+            }
+            chunk.push(Record {
+                sequence: row.sequence,
+                sample: Sample {
+                    series: Arc::clone(series),
+                    value: row.sample.value.clone(),
+                    ..row.sample
+                },
+            });
+            self.next += 1;
+        }
+    }
     async fn read_row(&mut self, _: &block::Allowance) -> io::Result<Option<Record>> {
         Ok(self.next())
     }
@@ -271,6 +294,31 @@ impl Merge {
     }
 }
 impl block::Rows for Merge {
+    fn append_run(&mut self, chunk: &mut Vec<Record>, room: usize, slice: &block::Slice) {
+        let Some(run) = &self.run else {
+            return;
+        };
+        let Some(head) = self.heads[run.input].as_mut() else {
+            return;
+        };
+        let other = self.heap.peek().map(|Reverse((_, key, _))| *key);
+        let rows = self.inputs[run.input].buffered();
+        // Leave one record in the head. As in pop, its successor must still
+        // precede the next input of this series. Leave ties to read_row.
+        for _ in 0..room {
+            let Some(next) = rows.as_slice().first() else {
+                break;
+            };
+            if run.end.is_some_and(|end| next.key() >= end)
+                || Some(head.key()) == other
+                || !slice.range.contains(&head.sample.event_ns)
+                || !crate::raw::codec::compatible(&chunk[0].sample.value, &head.sample.value)
+            {
+                break;
+            }
+            chunk.push(std::mem::replace(head, rows.next().unwrap()));
+        }
+    }
     async fn read_row(&mut self, allowance: &block::Allowance) -> io::Result<Option<Record>> {
         let Some(head) = self.pop(allowance).await? else {
             return Ok(None);
@@ -799,5 +847,97 @@ impl Writer {
             low = n;
         }
         Ok((total, lost, through))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raw::{
+        EvidenceAccess,
+        tests::{Temp, point},
+    };
+    use vela_core::raw::SampleValue;
+
+    #[test]
+    fn sealed_and_merged_runs_match_individually_sorted_rows() {
+        let temp = Temp::new();
+        let access = EvidenceAccess::Private;
+        let mut seed = 19_u64;
+        let mut random = |n| {
+            seed = crate::col::fuse::splitmix64(seed);
+            seed % n
+        };
+        let mut frames = vec![];
+        let mut expected = vec![];
+        let mut sequence = 0_u64;
+        let mut clock = 10;
+        for file in 1..=4 {
+            let mut rows = vec![];
+            clock -= random(10);
+            for _ in 0..6000 {
+                sequence += 1;
+                clock += random(3);
+                let mut sample = point(clock);
+                let s = Arc::make_mut(&mut sample.series);
+                s.name = format!("m{}", random(3)).into();
+                sample.value = if random(50) == 0 {
+                    SampleValue::Double((random(100) as f64).to_bits())
+                } else {
+                    SampleValue::Int(sequence.cast_signed())
+                };
+                rows.push(Record { sequence, sample });
+            }
+            rows.reverse();
+            let frame = block::write(
+                &temp.0,
+                access,
+                1,
+                file,
+                0,
+                64 << 20,
+                Sorted::new(&rows).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            frames.push(frame);
+            expected.extend(rows);
+        }
+        let allowance = Arc::new(block::Allowance::default());
+        let mut stage = Stage {
+            root: temp.0.clone(),
+            access,
+            generation: 2,
+            serial: 0,
+            memory: 128 << 20,
+            catalog: 0,
+            slice: block::Slice::new(Arc::clone(&allowance)),
+        };
+        let job = Job {
+            start: 87,
+            end: clock - 500,
+            level: 1,
+        };
+        let mut task = std::pin::pin!(stage.merge(&frames, job));
+        let merged = loop {
+            allowance.start(64 << 20);
+            if let Poll::Ready(f) = task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                break f.unwrap();
+            }
+        };
+        expected.retain(|r| (job.start..=job.end).contains(&r.sample.event_ns));
+        expected.sort_unstable_by(|a, b| {
+            a.sample
+                .series
+                .name
+                .cmp(&b.sample.series.name)
+                .then(a.key().cmp(&b.key()))
+        });
+        let actual: Vec<_> = merged.rows(&temp.0).unwrap().map(Result::unwrap).collect();
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.sequence, b.sequence);
+            assert_eq!(a.sample, b.sample);
+        }
     }
 }

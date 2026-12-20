@@ -65,7 +65,7 @@ impl Incoming {
     pub(super) fn identified(self) -> io::Result<(Sample, Arc<Identity>)> {
         let mut sample = self.sample;
         let identity = match self.identity {
-            Some(identity) => identity,
+            Some(identity) => return Ok((sample, identity)),
             None => Arc::new(Identity::new(Arc::clone(&sample.series))?),
         };
         sample.series = Arc::clone(&identity.series);

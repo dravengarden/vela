@@ -100,7 +100,10 @@ def compare(expr, actual, expected):
         if key in actual and key in expected:
             if math.isnan(actual[key]) and math.isnan(expected[key]):
                 continue
-            if math.isclose(actual[key], expected[key], rel_tol=1e-9, abs_tol=0):
+            # A quantile between values of opposite signs can cancel to almost
+            # nothing. What is left is the rounding of inputs below 1000.
+            slack = 1e-12 if expr.startswith("quantile(") else 0
+            if math.isclose(actual[key], expected[key], rel_tol=1e-9, abs_tol=slack):
                 continue
         raise AssertionError((expr, key, actual.get(key), expected.get(key)))
 

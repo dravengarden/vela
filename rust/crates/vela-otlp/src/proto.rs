@@ -802,16 +802,12 @@ fn read_plain_log<'a>(
             6 => {
                 require_ld(wire, "KeyValue").ok()?;
                 let mut pair = decode_len_delimited(buf).ok()?;
-                let (tag, wire) = encoding::decode_key(&mut pair).ok()?;
-                if tag != 1 {
-                    return None;
-                }
-                let name = borrow_string(wire, &mut pair, budget)?;
-                let (tag, wire) = encoding::decode_key(&mut pair).ok()?;
-                if tag != 2 {
-                    return None;
-                }
-                let value = borrow_scalar(wire, &mut pair, budget)?;
+                // Canonical KeyValue tags are one byte each. Anything
+                // else goes back through the full protobuf decoder.
+                pair = pair.strip_prefix(&[0x0a])?;
+                let name = borrow_string(WireType::LengthDelimited, &mut pair, budget)?;
+                pair = pair.strip_prefix(&[0x12])?;
+                let value = borrow_scalar(WireType::LengthDelimited, &mut pair, budget)?;
                 if !pair.is_empty() {
                     return None;
                 }

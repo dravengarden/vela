@@ -159,13 +159,13 @@ pub(super) fn suspect(s: &str) -> Suspect {
     let mut at = false;
     // The end of the last run of hexadecimal digits and colons.
     let mut group = 0;
-    for (i, &b) in bytes.iter().enumerate() {
+    let advance = |state: u8, b: u8| {
         let class = usize::from(words.class[usize::from(b)]) % CLASSES;
-        state = words.next[usize::from(state) * CLASSES + class];
-        if state < words.first {
-            continue;
-        }
-        let found = match words.ends[usize::from(state - words.first)] {
+        words.next[usize::from(state) * CLASSES + class]
+    };
+    let mut check = |i: usize, state: u8| {
+        let b = bytes[i];
+        match words.ends[usize::from(state - words.first)] {
             Word::Suspect => true,
             Word::Jwt => b == b'J',
             // One rule takes anything after an AKIA in capitals.
@@ -208,8 +208,27 @@ pub(super) fn suspect(s: &str) -> Suspect {
                 );
                 false
             }
-        };
-        if found {
+        }
+    };
+    // Advance the same automaton in blocks. Only dispatch individual
+    // rules if a state in the block ends a word.
+    let (blocks, tail) = bytes.as_chunks::<4>();
+    for (i, &[a, b, c, d]) in blocks.iter().enumerate() {
+        let a = advance(state, a);
+        let b = advance(a, b);
+        let c = advance(b, c);
+        state = advance(c, d);
+        if a.max(b).max(c.max(state)) >= words.first {
+            for (offset, end) in [a, b, c, state].into_iter().enumerate() {
+                if end >= words.first && check(i * 4 + offset, end) {
+                    return Suspect::Anything;
+                }
+            }
+        }
+    }
+    for (i, &b) in tail.iter().enumerate() {
+        state = advance(state, b);
+        if state >= words.first && check(blocks.len() * 4 + i, state) {
             return Suspect::Anything;
         }
     }

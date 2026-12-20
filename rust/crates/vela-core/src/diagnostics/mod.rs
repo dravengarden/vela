@@ -61,12 +61,27 @@ impl std::hash::Hasher for KeyHasher {
         self.0 ^ self.0 >> 32
     }
     fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.0 = (self.0.rotate_left(23) ^ u64::from_le_bytes(word))
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // Most names fit in two words. Overlapping the last word
+        // avoids a variable-size copy for each short key.
+        let mix = |word: u64| word.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let n = bytes.len();
+        let mut hash = self.0.rotate_left(23) ^ n as u64;
+        if let Some(last) = bytes.last_chunk::<8>() {
+            for word in bytes[..n - 1].as_chunks::<8>().0 {
+                hash = mix(hash ^ u64::from_le_bytes(*word));
+            }
+            hash ^= u64::from_le_bytes(*last);
+        } else if let (Some(first), Some(last)) =
+            (bytes.first_chunk::<4>(), bytes.last_chunk::<4>())
+        {
+            hash ^=
+                u64::from(u32::from_le_bytes(*first)) << 32 | u64::from(u32::from_le_bytes(*last));
+        } else {
+            for &b in bytes {
+                hash = (hash << 8) | u64::from(b);
+            }
         }
+        self.0 = mix(hash);
     }
 }
 

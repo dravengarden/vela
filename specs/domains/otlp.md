@@ -55,12 +55,15 @@ per-request memory budget capped at 16 MiB, item cap of 10,000 and
 nesting limits. The budget must hold ordinary records with short attributes
 in every encoding, so that such a batch is not partly rejected. A definition
 that was decoded before takes as much of the budget as a new one.
+Writing a log line directly from scalar Protobuf fields preserves the
+decoded budget, rejections, redaction and exact bytes of the projected record.
 Reserve aggregate in-flight memory before collection;
 over-budget bodies/decoded payloads return 413, and a body read timeout
 returns 408. Decode and ingest work runs off the asynchronous runtime.
 
 - Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::bounded_json_rejects_amplification_before_tree_build`
 - Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::a_known_definition_changes_nothing`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::borrowed_log_lines_equal_the_projected_records`
 - Verified-by: `test:rust/crates/vela-server/src/definitions.rs::known_definitions_are_the_same_as_new_ones`
 - Verified-by: `test:rust/crates/vela-server/src/server.rs::uncompressed_protobuf_logs_with_short_attributes_are_not_rejected`
 

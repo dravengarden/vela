@@ -93,6 +93,8 @@ persisting removed secret key names:
   verified by GenAI and OpenInference golden vectors.
 - Detect credential prefixes (AWS, Google, JWT, bearer and basic) in any case.
   The quick scan may only pass a text that no rule would change.
+  A text with several matches must yield the same bytes as applying every
+  rule in order, including when a pattern spans a scan boundary.
 - Avoid matching arbitrary code identifiers such as `const vars = ...` as
   local-variable dumps, and preserve raw JSON string bytes verbatim (including
   key order) whenever recursive scrubbing makes no modification.

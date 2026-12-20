@@ -202,8 +202,7 @@ impl Index {
                     }
                 }
                 FieldView::Other(value) => {
-                    let mut path = key.to_owned();
-                    self.json(&mut path, value);
+                    self.json(key, value);
                     if let Some(longest) = longest(key, value) {
                         self.reach(longest);
                     }
@@ -275,8 +274,7 @@ impl Index {
     /// A value as `QuerySpec::field_equals` and filter paths compare it: a
     /// string by its text, anything else by its JSON text. The fields of an
     /// object are also reachable under their keys joined with `.`.
-    /// `path` is the same afterwards.
-    fn json(&mut self, path: &mut String, value: &Value) {
+    fn json(&mut self, path: &str, value: &Value) {
         if let Value::String(text) = value {
             self.insert(path, text.as_bytes(), false);
             return;
@@ -288,11 +286,12 @@ impl Index {
         self.insert(path, &text, false);
         self.text = text;
         if let Value::Object(fields) = value {
+            let mut path = path.to_owned();
             let len = path.len();
             for (name, value) in fields {
                 path.push('.');
                 path.push_str(name);
-                self.json(path, value);
+                self.json(&path, value);
                 path.truncate(len);
             }
         }

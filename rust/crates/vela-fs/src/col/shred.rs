@@ -327,37 +327,36 @@ fn record<'a>(line: &'a [u8], fields: &mut Vec<(bool, &'a str, Value<'a>)>) -> O
     let mut at = Scanner { line, at: 0 };
     let mut out = Record::default();
     let mut first = true;
-    let mut member = |at: &mut Scanner<'a>, name: &[u8]| {
-        let start = at.at;
-        let found = (first || at.literal(b","))
-            && at.literal(b"\"")
-            && at.literal(name)
-            && at.literal(b"\":");
-        if found {
-            first = false;
-        } else {
-            at.at = start;
-        }
-        found
-    };
+    // Match each complete member prefix with one constant comparison.
+    macro_rules! member {
+        ($name:literal) => {{
+            let found = if first {
+                at.literal(concat!("\"", $name, "\":").as_bytes())
+            } else {
+                at.literal(concat!(",\"", $name, "\":").as_bytes())
+            };
+            first &= !found;
+            found
+        }};
+    }
     if !at.literal(b"{") {
         return None;
     }
-    if member(&mut at, b"redaction") {
+    if member!("redaction") {
         let Value::Json(text) = at.value()? else {
             return None;
         };
         out.redaction = Some(text);
     }
-    if member(&mut at, b"time_unix_nano") {
+    if member!("time_unix_nano") {
         out.time = Some(at.number()?);
     }
-    if member(&mut at, b"observed_time_unix_nano") {
+    if member!("observed_time_unix_nano") {
         out.observed = Some(at.number()?);
     }
-    if member(&mut at, b"received_unix_nano") {
+    if member!("received_unix_nano") {
         out.received = at.number()?;
-    } else if member(&mut at, b"vela_c") && at.literal(b"[") {
+    } else if member!("vela_c") && at.literal(b"[") {
         out.received = at.number()?;
         if !at.literal(b",") {
             return None;
@@ -375,40 +374,40 @@ fn record<'a>(line: &'a [u8], fields: &mut Vec<(bool, &'a str, Value<'a>)>) -> O
     } else {
         return None;
     }
-    if member(&mut at, b"severity_number") {
+    if member!("severity_number") {
         out.severity = Some(at.number()?);
     }
-    if member(&mut at, b"severity_text") {
+    if member!("severity_text") {
         out.severity_text = Some(at.plain_string()?);
     }
-    if member(&mut at, b"body") {
+    if member!("body") {
         out.body = Some(at.value()?);
     }
-    if member(&mut at, b"attributes") {
+    if member!("attributes") {
         out.has_span = attributes(&mut at, false, fields)?;
     }
-    if member(&mut at, b"dropped_attributes_count") {
+    if member!("dropped_attributes_count") {
         out.dropped = Some(at.number()?);
     }
-    if member(&mut at, b"trace_id") {
+    if member!("trace_id") {
         out.trace = Some(at.plain_string()?);
     }
-    if member(&mut at, b"span_id") {
+    if member!("span_id") {
         out.span = Some(at.plain_string()?);
     }
-    if member(&mut at, b"flags") {
+    if member!("flags") {
         out.flags = Some(at.number()?);
     }
-    if member(&mut at, b"event_name") {
+    if member!("event_name") {
         out.event = Some(at.plain_string()?);
     }
-    if member(&mut at, b"res") {
+    if member!("res") {
         out.definition = Some(at.number()?);
     }
-    if member(&mut at, b"vela_service_id") {
+    if member!("vela_service_id") {
         out.service_id = Some(at.plain_string()?);
     }
-    (at.literal(b"}") && at.at == line.len()).then_some(out)
+    (!first && at.literal(b"}") && at.at == line.len()).then_some(out)
 }
 
 /// The members of an object, whose names have to be in order. Returns whether
@@ -572,7 +571,14 @@ pub(crate) fn encode(
     let mut records: Vec<Record<'_>> = Vec::new();
     let mut attributes: Map<(bool, &str), Vec<(u32, Value<'_>)>> = Map::default();
     let mut fields = Vec::new();
-    for line in text.split_inclusive(|&b| b == b'\n') {
+    let mut start = 0;
+    let ends = memchr::memchr_iter(b'\n', text).map(|i| i + 1);
+    for end in ends.chain(std::iter::once(text.len())) {
+        let line = &text[start..end];
+        start = end;
+        if line.is_empty() {
+            break;
+        }
         lengths.push(line.len() as u64);
         fields.clear();
         let whole = line.strip_suffix(b"\n").unwrap_or(line);

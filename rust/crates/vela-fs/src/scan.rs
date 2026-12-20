@@ -2,6 +2,7 @@
 //! in which order, does not depend on their number.
 
 use crate::blocks::{Block, BlockReader, Blocks};
+use crate::compute::columns::rows::{Projected, Projection};
 use crate::prefilter::{FilePrefilter, LinePrefilter};
 use crate::{MetaTrust, SegmentMeta, compute, layout};
 use std::collections::BTreeSet;
@@ -224,6 +225,7 @@ impl<'a> Open<'a> {
         &mut self,
         blocks: &'a Blocks,
         number: usize,
+        projection: Option<Projection<'_>>,
         pick: &impl Fn(Row) -> Option<T>,
         found: &mut Found<'a, T>,
     ) -> io::Result<()> {
@@ -234,7 +236,31 @@ impl<'a> Open<'a> {
         let block = &blocks.parts[number];
         let decoding = &mut self.decoding;
         let rows = decoding.prefilter.map(|filter| &filter.rows);
-        let text = reader.read_matching(number, rows)?;
+        let keep = if let Some(projection) = projection
+            && !rows.is_some_and(|test| test.traces.is_some() || test.spans.is_some())
+        {
+            let mut picked = Vec::new();
+            let mut passed = 0;
+            let keep = projection.read(blocks, &mut reader.columns, number, |row| {
+                if let Some(item) = pick(row) {
+                    picked.push((0, item));
+                } else {
+                    passed += 1;
+                }
+            })?;
+            match keep {
+                Projected::Aggregated => {
+                    found.picked = picked;
+                    found.passed = passed;
+                    return Ok(());
+                }
+                Projected::Selected(selection) => Some(selection),
+                Projected::Lines => None,
+            }
+        } else {
+            None
+        };
+        let text = reader.read_filtered(number, rows, keep)?;
         if text.reset {
             *decoding = Decoding::new(decoding.prefilter);
         }
@@ -430,6 +456,17 @@ pub(crate) fn scan<T: Send, V: Visit<T>>(
     pick: impl Fn(Row) -> Option<T> + Sync,
     visitor: &mut V,
 ) -> Gaps {
+    projected(files, prefilter, None, pace, pick, visitor)
+}
+
+pub(crate) fn projected<T: Send, V: Visit<T>>(
+    files: &[StoreFile],
+    prefilter: Option<&LinePrefilter<'_>>,
+    projection: Option<Projection<'_>>,
+    pace: &Pacer,
+    pick: impl Fn(Row) -> Option<T> + Sync,
+    visitor: &mut V,
+) -> Gaps {
     let prefilter = prefilter.filter(|filter| filter.is_active());
     let limits = &pace.limits;
     let window = (limits.max_memory_bytes / UNIT_MEMORY).clamp(1, limits.max_threads * 3);
@@ -458,7 +495,7 @@ pub(crate) fn scan<T: Send, V: Visit<T>>(
             match unit {
                 Unit::Block(blocks, number) => {
                     found.block = Some(&blocks.parts[number]);
-                    if let Err(err) = open.block(blocks, number, &pick, &mut found) {
+                    if let Err(err) = open.block(blocks, number, projection, &pick, &mut found) {
                         // Otherwise retention removed it after it was listed.
                         found.damaged |= err.kind() != io::ErrorKind::NotFound;
                     }

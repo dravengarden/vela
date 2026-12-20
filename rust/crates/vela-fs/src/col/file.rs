@@ -817,6 +817,13 @@ impl Footer {
     }
 }
 
+/// Rows selected from a block and the columns already checked to select
+/// them. A body here already includes both levels.
+pub(crate) struct Selection {
+    pub(crate) keep: Vec<bool>,
+    pub(crate) columns: Vec<(ColumnId, Column)>,
+}
+
 /// Reads the chunks of one open segment.
 pub(crate) struct Reader {
     file: std::fs::File,
@@ -1053,9 +1060,20 @@ impl Reader {
         test: &RowTest,
         out: &mut Vec<u8>,
     ) -> io::Result<Vec<u32>> {
-        let parts = &footer.blocks[block].1;
         let mut columns = Vec::new();
         let keep = test.rows(self, footer, block, &mut columns)?;
+        self.kept_lines(footer, block, Selection { keep, columns }, out)
+    }
+
+    pub(crate) fn kept_lines(
+        &mut self,
+        footer: &Footer,
+        block: usize,
+        selection: Selection,
+        out: &mut Vec<u8>,
+    ) -> io::Result<Vec<u32>> {
+        let parts = &footer.blocks[block].1;
+        let Selection { keep, mut columns } = selection;
         if parts.rows == parts.lines && !keep.contains(&true) {
             return Ok(Vec::new());
         }
@@ -1063,9 +1081,16 @@ impl Reader {
         let rows: Vec<u32> = rows.collect();
         let selected = (rows.len() * 4 < parts.rows).then_some(rows.as_slice());
         self.add_columns(footer, block, |id| !id.0.is_body(), &mut columns, selected)?;
-        self.add_bodies(footer, block, &rows, |_| Ok(()), &mut columns)?;
+        if shred::find(&columns, (Part::Body, 0)).is_none() {
+            self.add_bodies(footer, block, &rows, |_| Ok(()), &mut columns)?;
+        }
         let mut lines = shred::Lines::new(columns, &footer.names)?;
-        lines.write(out, parts.lines, &footer.definitions, Some(&keep))
+        let start = out.len();
+        let written = lines.write(out, parts.lines, &footer.definitions, Some(&keep))?;
+        if written.len() == parts.lines && out.len() - start != parts.raw_len {
+            return Err(damaged());
+        }
+        Ok(written)
     }
 }
 

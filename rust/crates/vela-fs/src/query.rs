@@ -233,9 +233,11 @@ pub fn query_dir_paced(
         spec,
         newest: Newest::new(spec),
     };
-    let mut gaps = scan::scan(
+    let mut gaps = scan::projected(
         &scan::newest_first(listing),
         Some(&LinePrefilter::from_query(spec)),
+        (spec.filter.is_some() || spec.contains.is_some() || !spec.field_equals.is_empty())
+            .then_some(crate::compute::columns::rows::Projection::Query(spec)),
         pace,
         |row| {
             spec.matches(&row).then(|| {

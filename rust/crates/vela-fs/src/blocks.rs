@@ -412,7 +412,7 @@ pub(crate) fn changed_ms(file: &std::fs::Metadata) -> u64 {
 /// Reads blocks in any order.
 pub(crate) struct BlockReader<'a> {
     index: &'a Blocks,
-    columns: ColumnReader,
+    pub(crate) columns: ColumnReader,
     raw: Vec<u8>,
     defined: bool,
 }
@@ -459,11 +459,25 @@ impl BlockReader<'_> {
         number: usize,
         test: Option<&RowTest>,
     ) -> io::Result<Text<'_>> {
+        self.read_filtered(number, test, None)
+    }
+
+    pub(crate) fn read_filtered(
+        &mut self,
+        number: usize,
+        test: Option<&RowTest>,
+        keep: Option<crate::col::file::Selection>,
+    ) -> io::Result<Text<'_>> {
         let index = self.index;
         let footer = &index.columns;
         self.raw.clear();
         let test = test.filter(|test| test.applies(footer, number));
-        let numbers = if let Some(test) = test {
+        let numbers = if let Some(keep) = keep {
+            Some(
+                self.columns
+                    .kept_lines(footer, number, keep, &mut self.raw)?,
+            )
+        } else if let Some(test) = test {
             let read = self
                 .columns
                 .matching_lines(footer, number, test, &mut self.raw);

@@ -1012,7 +1012,14 @@ pub fn aggregate_dir_paced(
             pruned: 0,
         };
         let pick = |row| spec.observed(&row);
-        let mut gaps = scan::scan(&files, Some(&prefilter), pace, pick, &mut visitor);
+        let mut gaps = scan::projected(
+            &files,
+            Some(&prefilter),
+            Some(compute::columns::rows::Projection::Aggregate(spec)),
+            pace,
+            pick,
+            &mut visitor,
+        );
         gaps.unreadable += unreadable;
         let scanned = files.len() - visitor.pruned;
         Ok((visitor, scanned, gaps))

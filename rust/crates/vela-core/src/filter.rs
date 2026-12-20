@@ -542,6 +542,30 @@ impl Filter {
         eval(&self.root, rec)
     }
 
+    /// Collect every attribute the expression can read, including the root
+    /// of each nested path. Return whether it also needs the message.
+    pub fn inputs<'a>(&'a self, fields: &mut std::collections::BTreeSet<&'a str>) -> bool {
+        fn visit<'a>(node: &'a Node, fields: &mut std::collections::BTreeSet<&'a str>) -> bool {
+            match node {
+                Node::And(a, b) | Node::Or(a, b) => visit(a, fields) | visit(b, fields),
+                Node::Not(a) => visit(a, fields),
+                Node::Exists(path)
+                | Node::Cmp(path, ..)
+                | Node::In(path, ..)
+                | Node::Re(path, ..) => {
+                    if let Path::Field(key) = path {
+                        fields.insert(key);
+                        if let Some((root, _)) = key.split_once('.') {
+                            fields.insert(root);
+                        }
+                    }
+                    matches!(path, Path::Msg)
+                }
+            }
+        }
+        visit(&self.root, fields)
+    }
+
     /// Extract sound necessary index-pruning hints from this filter expression.
     #[must_use]
     pub fn index_hints(&self) -> IndexHints {

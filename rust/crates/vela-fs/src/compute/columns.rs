@@ -356,6 +356,8 @@ struct Block {
     first_ms: u64,
 }
 
+pub(crate) mod rows;
+
 fn definitions(footer: &Footer) -> Option<&Definitions> {
     if footer.defined.len() > vela_core::MAX_FILE_DEFS {
         return None;

@@ -126,7 +126,12 @@ answers as decoding the original lines. Missing attributes still follow the
 plan's missing-value policy. A trace lookup preserves the stored spelling
 of each matching identifier and the order of its records.
 
-Counting equal dictionary codes or
+A filter evaluated on projected rows sees both a dotted field and the root
+of the nested path, with the same precedence as on original lines.
+Search includes strings supplied by definitions. Selecting rows before
+rebuilding their lines preserves their original positions. Aggregating
+projected fields preserves scan counts, missing groups, bucket boundaries
+and the order of numeric samples. Counting equal dictionary codes or
 integers together preserves the order of first occurrence and accounts
 for absent values separately.
 
@@ -136,6 +141,8 @@ wholly inside the range when no other predicates require row evidence;
 decode boundary or filtered blocks. Never mix index counts and row decoding
 for the same block. Replay and `--verify` read full blocks/generations.
 
+- Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::projected_filters_and_aggregates_equal_the_original_rows`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::projection_checks_the_columns_that_decide_the_answer`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::plans_on_columns_equal_plans_on_lines`
 - Verified-by: `test:rust/crates/vela-fs/src/compute/columns.rs::groups_are_the_combinations_in_the_order_of_their_first_rows`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`

@@ -784,3 +784,88 @@ fn constant_text_filters_agree_with_raw_lines() {
         }
     }
 }
+
+#[test]
+fn projected_filters_and_aggregates_equal_the_original_rows() {
+    let mut random = Random(0x1dab_5aed_4efb_0942);
+    let defs = definitions();
+    let dir = Temp::new("project");
+    let mut store = LogFsStore::open(&dir.0, None).unwrap();
+    for i in 0..4600 {
+        let mut rec = record(&mut random, i, false);
+        let n = random.below(17);
+        rec.attributes.insert("object".into(), json!({"x":n}));
+        if n > 4 {
+            rec.attributes
+                .insert("small".into(), json!(n.cast_signed() - 9));
+            rec.attributes
+                .insert("word".into(), json!(format!("v{}", n % 4)));
+        }
+        if n % 3 == 1 {
+            rec.attributes.insert("object.x".into(), json!(-1));
+        }
+        if n % 4 == 2 {
+            rec.attributes.insert("span_id".into(), json!("app"));
+        }
+        rec.attributes
+            .insert("offset".into(), json!(i.cast_signed() - 2500));
+        store.write(&rec, random.one(&defs).as_ref()).unwrap();
+    }
+    store.flush().unwrap();
+    let run = || {
+        let mut results = Vec::new();
+        for (name, kind, test) in [("small", "int", "a != 1"), ("word", "string", "a != 'v1'")] {
+            let plan = json!({"version": 1,
+                "fields": {"a": {"attr": format!("attributes.{name}"), "type": kind}},
+                "select": test, "group_by": ["a"], "max_groups": 3, "reduce": {"n": {"op": "count"}}});
+            let plan = vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap();
+            let pace = vela_fs::interactive();
+            results.push(json!(
+                filtered_scan(&dir.0, &plan, &pace, &QuerySpec::default()).unwrap()
+            ));
+        }
+        for expression in [
+            "fields.object.x >= 8 and not exists fields.rare.one",
+            "msg =~ 'cart' or fields.status in [404,503]",
+            "exists fields.resource.zone and fields.cache != 'hit'",
+            "level >= warning or fields.span_id = 'app'",
+            "exists fields.event_name or exists fields.mixed.a.b",
+            "fields.offset > -1300 and fields.offset < 1100",
+        ] {
+            let filter = QuerySpec {
+                filter: Some(vela_core::Filter::parse(expression).unwrap()),
+                limit: 31,
+                max_bytes: 8192,
+                ..QuerySpec::default()
+            };
+            let report = vela_fs::query_dir_report(&dir.0, &filter).unwrap();
+            assert!(!report.incomplete());
+            results.push(json!([
+                report.records,
+                report.truncated,
+                report.discarded_max_ts
+            ]));
+            for metric in ["mixed", "offset", "resource.n"] {
+                let spec = vela_fs::AggregateSpec {
+                    filter: filter.clone(),
+                    group_by: ["service", "code", "field:cache", "object.x", "scope.name"]
+                        .map(String::from)
+                        .into(),
+                    metric_field: Some(metric.into()),
+                    bucket_ms: Some(999),
+                    top: 7,
+                };
+                let result = vela_fs::aggregate_dir(&dir.0, &spec).unwrap();
+                assert_eq!(result.scanned_records, 4600);
+                results.push(json!(result));
+            }
+        }
+        results
+    };
+    let raw = run();
+    store.rotate_now(T0).unwrap();
+    assert!(!dir.0.join("active-00000000000000000001.jsonl").exists());
+    for (before, after) in raw.iter().zip(run()) {
+        assert_eq!(before, &after);
+    }
+}

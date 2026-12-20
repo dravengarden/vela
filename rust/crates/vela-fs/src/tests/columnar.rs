@@ -554,3 +554,55 @@ fn a_damaged_identifier_column_reports_the_same_gap_for_equality() {
     assert_eq!(answer["coverage"], other["coverage"]);
     assert_eq!(answer["reasons"], other["reasons"]);
 }
+
+#[test]
+fn projection_checks_the_columns_that_decide_the_answer() {
+    let tmp = TempDir::new("col-projection");
+    let dir = &tmp.0;
+    let records = rows_lines((0..600).map(|i| {
+        let mut row = rec(i, T0);
+        row.id = None;
+        row.code = None;
+        row
+    }));
+    sealed(dir, 1, &records);
+    let agg = AggregateSpec {
+        metric_field: Some("latency_ms".into()),
+        ..AggregateSpec::default()
+    };
+    let query = |expr| {
+        let filter = Some(vela_core::Filter::parse(expr).unwrap());
+        query_dir_report(
+            dir,
+            &QuerySpec {
+                filter,
+                ..everything_spec()
+            },
+        )
+        .unwrap()
+    };
+    let all = "fields.latency_ms >= 10";
+    let none = "fields.latency_ms < 10";
+    let answer = aggregate_dir(dir, &agg).unwrap();
+    assert_eq!(answer.scanned_records, 600);
+    assert_eq!(query(all).records.len(), 600);
+    let seg = dir.join(col_name(1));
+    let intact = fs::read(&seg).unwrap();
+    for part in [Part::Body, Part::Attribute] {
+        let mut bytes = intact.clone();
+        bytes[place_of_column(&seg, part).unwrap()].fill(0);
+        fs::write(&seg, &bytes).unwrap();
+        let result = aggregate_dir(dir, &agg).unwrap();
+        if part == Part::Body {
+            assert_eq!(json!(result), json!(answer));
+            assert!(!query(none).incomplete());
+        } else {
+            assert_eq!(result.segments_unreadable, 1);
+            assert_eq!(result.matched_records, 0);
+            assert!(query(none).incomplete());
+        }
+        assert!(query(all).incomplete());
+        assert_eq!(verify_dir(dir, &compute::fast()).unwrap().damaged.len(), 1);
+        fs::write(&seg, &intact).unwrap();
+    }
+}

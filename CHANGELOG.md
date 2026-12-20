@@ -34,6 +34,8 @@ shares one lockstep version.
 
 ### Changed
 
+- On sealed logs and traces, `vela agg` can read just the fields it needs.
+  `vela query` can apply text and field filters before rebuilding matching records.
 - Faster grouping, template decoding and seal verification for logs and traces.
 - Faster trace lookups and equality filters on text attributes in sealed segments.
 - Metric queries decode repeated batch keys faster and reuse window boundaries for counters sampled together.

@@ -373,10 +373,7 @@ impl<'a> Rollup<'a> {
             return Ok(Point::new(t, resets as f64));
         }
         let divisor = if self == Self::Increase { 1. } else { seconds };
-        let mut p = Point::new(t, (integer as f64 + double) / divisor);
-        if !p.value.is_finite() {
-            return Err("arithmetic_overflow");
-        }
+        let mut p = Point::new(t, counter_value(integer, double, divisor)?);
         if let Some(mut h) = histogram {
             h.divide(divisor);
             p.histogram = Some(h);
@@ -385,6 +382,14 @@ impl<'a> Rollup<'a> {
         Ok(p)
     }
 }
+pub(super) fn counter_value(integer: i128, double: f64, divisor: f64) -> Estimate<f64> {
+    let value = (integer as f64 + double) / divisor;
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or("arithmetic_overflow")
+}
+
 pub(super) fn seconds(first: u64, last: u64) -> Estimate<f64> {
     let seconds = elapsed(first, last);
     if seconds <= 0. {

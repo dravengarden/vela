@@ -141,6 +141,69 @@ impl<'a> RateWindows<'a> {
 }
 
 impl<'a> Input<'a> {
+    /// When every input has the same first label (__name__), dropping
+    /// it preserves both order and uniqueness. A one-label group cannot
+    /// alias the remaining sets if each has at least two labels.
+    fn grouped_rate(&self, key: &str, reduce: Reduce) -> Option<Fused<'a>> {
+        let selected = self.selected.get(&0)?;
+        if selected.len() != self.labels.len() || key == "__name__" {
+            return None;
+        }
+        let name = selected.first()?.0.get("__name__")?;
+        let name_bytes = "__name__".len() + name.len() + 128;
+        let mut members = Vec::with_capacity(selected.len());
+        let mut groups = super::BTreeMap::new();
+        let mut bytes = 0;
+        let mut previous = None;
+        for (from, data) in selected {
+            let (first, value) = from.first_key_value()?;
+            if first != "__name__"
+                || value != name
+                || from.len() < 3
+                || previous == Some(from.id())
+                || data.has_histograms()
+                || from.is_bucket()
+            {
+                return None;
+            }
+            previous = Some(from.id());
+            let next = groups.len();
+            let group = *groups.entry(from.get(key)).or_insert(next);
+            let size = from.bytes() as u64;
+            let nameless = size - name_bytes as u64;
+            // Charge the interner exactly as if it had made each set.
+            bytes += 2 * nameless;
+            members.push(Member {
+                data,
+                group,
+                bytes: [size + 128, nameless + 128 + 192],
+            });
+        }
+        let mut labels = Interner::default();
+        let empty = labels.intern(super::LabelSet::new());
+        let mut places = vec![0; groups.len()];
+        let mut ordered = Vec::with_capacity(groups.len());
+        for (value, group) in groups {
+            places[group] = ordered.len();
+            ordered.push(match value {
+                None => empty.clone(),
+                Some(v) => labels.intern(super::LabelSet::from([(key.to_owned(), v.clone())])),
+            });
+        }
+        for member in &mut members {
+            member.group = places[member.group];
+        }
+        Some(Fused {
+            select: 0,
+            rollup: Rollup::Rate,
+            pre: true,
+            reduce,
+            members,
+            groups: ordered,
+            labels: bytes + labels.bytes,
+        })
+    }
+
     fn fused(&self) -> Option<Fused<'a>> {
         let c = self.c;
         let [select, rollup, aggregate] = &c.plan.nodes[..] else {
@@ -156,6 +219,13 @@ impl<'a> Input<'a> {
             || op == "absent_over_time"
         {
             return None;
+        }
+        if op == "rate"
+            && aggregate.grouping.as_deref() == Some("by")
+            && let [key] = aggregate.labels.as_slice()
+            && let Some(fused) = self.grouped_rate(key, reduce)
+        {
+            return Some(fused);
         }
         let pre = COUNTER.contains(&op);
         let selected = self.selected.get(&0).map_or(&[][..], Vec::as_slice);
@@ -328,29 +398,37 @@ impl<'a> Input<'a> {
                 return None;
             }
             let cells = &mut cells[member.group * count..][..count];
-            let differences = rates.prepare(fused.rollup, member.data, &bounds);
-            let mut hint = [0; 2];
-            for (k, cell) in cells.iter_mut().enumerate() {
-                let (lo, hi, result) = if let Some(by) = differences {
+            if let Some(by) = rates.prepare(fused.rollup, member.data, &bounds) {
+                for (k, cell) in cells.iter_mut().enumerate() {
                     let (lo, hi, seconds) = rates.windows[k];
                     let sum = by[lo + 1..hi].iter().fold(0., |sum, x| sum + x);
-                    (
-                        lo,
-                        hi,
-                        Rollup::Rate.finish(times[k], 0, sum, 0, seconds, None),
-                    )
-                } else {
-                    let Some(Window { lo, hi, lost }) = member.data.window(bounds[k], &mut hint)
-                    else {
-                        continue;
-                    };
-                    notes[k].extend(lost.into_iter().flatten());
-                    (
-                        lo,
-                        hi,
-                        Samples::Window(member.data, lo, hi).rollup(fused.rollup, &[], times[k]),
-                    )
+                    let result = ops::counter_value(0, sum, seconds);
+                    let tally = &mut tallies[k];
+                    tally.rows += 1;
+                    tally.samples += (hi - lo) as u64;
+                    tally.bytes += member.bytes[0];
+                    match result {
+                        Ok(value) => {
+                            tally.values += 1;
+                            tally.bytes += member.bytes[1];
+                            cell.value = fused.reduce.add(cell.value, value);
+                            cell.count += 1;
+                        }
+                        Err(reason) => {
+                            notes[k].insert(reason);
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut hint = [0; 2];
+            for (k, cell) in cells.iter_mut().enumerate() {
+                let Some(Window { lo, hi, lost }) = member.data.window(bounds[k], &mut hint) else {
+                    continue;
                 };
+                notes[k].extend(lost.into_iter().flatten());
+                let result =
+                    Samples::Window(member.data, lo, hi).rollup(fused.rollup, &[], times[k]);
                 let tally = &mut tallies[k];
                 tally.rows += 1;
                 tally.samples += (hi - lo) as u64;
@@ -674,6 +752,28 @@ mod tests {
                         answer(c.run_with(grid, &data, &pace(threads), true)),
                         expected
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_label_rates_preserve_group_order_and_budgets() {
+        for group in [1, 3] {
+            let mut c = plan("rate", "sum", group, 10_000, "m0");
+            let all = samples(80, 31, 1);
+            let data = dataset(&c, &all);
+            for limit in [u64::MAX, 1_000_000, 2_000_000, 4_000_000] {
+                c.plan.limits.max_intermediate_bytes = limit;
+                for grid in [
+                    GRID,
+                    Grid {
+                        to_ms: GRID.from_ms,
+                        ..GRID
+                    },
+                ] {
+                    let expected = answer(c.run_with(grid, &data, &pace(1), false));
+                    assert_eq!(answer(c.run_with(grid, &data, &pace(4), true)), expected);
                 }
             }
         }

@@ -75,6 +75,7 @@ with a reason. Never silently discard incompatible contributions.
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::a_nan_is_neither_the_least_nor_the_greatest`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::the_answer_is_that_of_the_general_evaluation`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::shared_clocks_match_row_rates_bit_for_bit`
+- Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::single_label_rates_preserve_group_order_and_budgets`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/observed.rs::complete_counter_columns_match_individual_steps`
 
 ### req-p2e003: Evidence-aware absence

@@ -811,7 +811,7 @@ fn streams_of_another_format_are_named_and_never_read() {
     .unwrap();
     let query: vela_core::protocol::QueryV1 = serde_json::from_value(count).unwrap();
     let ctx = vela_query::QueryContext {
-        sources: Some(sources),
+        sources: Some(sources.clone()),
         ..Default::default()
     };
     let answer = json!(vela_query::execute_local_query(&query, &ctx).unwrap());
@@ -823,6 +823,17 @@ fn streams_of_another_format_are_named_and_never_read() {
     );
     assert_eq!(fs::read(old.join("active.jsonl")).unwrap(), before);
     assert_eq!(fs::read_dir(&old).unwrap().count(), 2);
+    // One without any stream is empty, and nothing is missing.
+    let empty = dir.0.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let source = json!({"name":"s","kind":"log_fs","priority":0,"path":empty});
+    fs::write(
+        &sources,
+        json!({"version":1,"sources":[source]}).to_string(),
+    )
+    .unwrap();
+    let answer = json!(vela_query::execute_local_query(&query, &ctx).unwrap());
+    assert_eq!(answer["coverage"], "complete", "{answer}");
 }
 
 /// Every operation that uses raw metrics says that it has none of them.

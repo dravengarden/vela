@@ -996,10 +996,15 @@ fn log_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
                         && let Some(dir) = source.path.map(PathBuf::from).filter(|d| d.is_dir())
                     {
                         // A collection of streams, or one.
+                        let before = dirs.len();
                         match vela_fs::visit_log_streams(&dir, None, |d| {
                             dirs.push(d.to_owned());
                             Ok(Vec::new())
                         }) {
+                            // It has no records, which is an answer.
+                            Ok(issues) if issues.is_empty() && dirs.len() == before => {
+                                dirs.push(dir);
+                            }
                             Ok(issues) => reasons.extend(issues),
                             Err(e) => reasons.push(format!("source_error:{}:{e}", source.name)),
                         }

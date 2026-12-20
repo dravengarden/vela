@@ -19,7 +19,7 @@ def request_id(i):
 
 
 def ingest(old, root, rng, base, start, count):
-    with server(root, binary=old, segment="8 MiB") as (_, port):
+    with server(root, sync="0s", binary=old, segment="8 MiB") as (_, port):
         with contextlib.closing(HTTPConnection(HOST, port, timeout=30)) as conn:
             for first in range(start, start+count, 512):
                 logs, spans, gauges, counters = [], [], [], []
@@ -159,7 +159,7 @@ def questions(data, tmp, rng, base, size, old, external):
         for expr in ['depth{lane="%d"}' % rng.randrange(4),
                      f"sum by (lane) (rate(hits_total[{rng.randrange(30, 240)}s]))",
                      rng.choice(["max_over_time(depth[3m])", "topk(2, depth)"])]:
-            yield ["metrics", "query", "--dir", data, "--expr", expr, "--from", str(base),
+            yield ["metrics", "query", "--dir", data, "--expr", expr, "--from", str(base+300000),
                    "--to", str(base+size*500), "--step", f"{rng.randint(10, 60)}s", *threads]
 
 
@@ -171,7 +171,7 @@ def cycle(old, new, seed):
         root = Path(folder)
         external = os.environ.get("STORE")
         data = Path(external).resolve(strict=True) if external else root / "data"
-        if not any((data/s).is_dir() for s in ("logs", "traces", "raw-metrics-v1")) and external:
+        if external and not any((data/s).is_dir() for s in ("logs", "traces", "raw-metrics-v1")):
             raise ValueError("STORE must be a Vela data root")
         for phase in (["existing"] if external else ["active", "sealed", "mixed", "damaged"]):
             if phase == "active":
@@ -182,8 +182,12 @@ def cycle(old, new, seed):
                 ingest(old, root, rng, base, size, 200)
             elif phase == "damaged":
                 damage(data, rng)
-            for args in questions(data, root, rng, base, size, old, external):
+            # Include the new samples and trace IDs after reopening the store.
+            rows = size + 200 if phase in ("mixed", "damaged") else size
+            for args in questions(data, root, rng, base, rows, old, external):
                 before, after = read(old, args), read(new, args)
+                if not external and phase != "damaged" and before[0] != 0:
+                    raise AssertionError((seed, phase, args, before[1].get("reasons")))
                 diff = different(list(before), list(after))
                 if diff:
                     plan = (root / "plan.json").read_text() if args[0] == "plan" else ""

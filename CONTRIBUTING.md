@@ -58,10 +58,34 @@ always build from this checkout.
   Both strict and grouped sync must preserve every acknowledged record in
   the page cache. This does not simulate power loss.
 - Range queries compare point labels, evaluation times and values against
-  Prometheus. Counter tests check each engine against its own endpoint rules.
+  Prometheus before compaction, on sealed blocks and after more writes. The
+  common prefix must also match exactly between Vela reads, including step
+  quality. The fixture spans midnight and includes a late sample. Vela
+  includes a bounded predecessor in counter windows and uses elapsed time.
+  Prometheus extrapolates to the endpoints. Each has a separate counter
+  oracle. For raw selectors the harness checks the OTLP scope and maps
+  Vela's service to Prometheus's job. The NaN series maps JSON null to NaN.
+  Empty push windows may have unverified coverage. Their rows and timestamps
+  must still match.
 - Ordinary Cargo tests include a short damage sweep. To run more mutations
   alone, use `VELA_DAMAGE_SEED=501 VELA_DAMAGE_ROUNDS=20 nix develop -c cargo test --manifest-path rust/Cargo.toml --test robust_damage`.
-  A watchdog bounds each sweep and Linux also limits address space.
+  A watchdog bounds each sweep and Linux also limits address space. The
+  Linux test writes a short attribute stream both with its original CRC
+  and with the checksums recomputed, so both integrity and decoding run.
+
+To check a reader change against an older binary of the same storage format:
+
+```bash
+nix develop -c just correctness-compare /path/to/old /path/to/new 701 10
+```
+
+Only OLD writes the temporary log, trace and metric stores. Both binaries
+read each store while active, after sealing, after further writes and with
+damaged columns. The comparison includes exit codes, coverage, reasons,
+array order and scan statistics. Only top-level `throttled_ms` is excluded.
+Set `STORE` to an existing data root to skip generation and damage entirely.
+Use a stationary snapshot so both readers see the same data. Replay a printed
+seed with 0 minutes to run exactly one cycle.
 
 ## Repository layout
 

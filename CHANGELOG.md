@@ -35,7 +35,6 @@ shares one lockstep version.
 ### Changed
 
 - Faster trace lookups and equality filters on text attributes in sealed segments.
-||||||| parent of 51fa139 (perf(metrics): narrow verified block reads and share counter window boundaries)
 - Metric queries decode repeated batch keys faster and reuse window boundaries for counters sampled together.
 - **Breaking:** Vela reads and writes one storage format. Logs, traces and raw
   metrics that an earlier version stored can no longer be read, and nothing

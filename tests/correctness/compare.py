@@ -108,6 +108,27 @@ def different(left, right, path="$"):
     return path, repr(left)[:240], repr(right)[:240]
 
 
+def expression(rng):
+    """One of the rollups that share windows, decoding or grouping."""
+    width = rng.choice([1, 2, 7, 30, 90, 300, 1200])
+    if rng.random() < .5:
+        series = "hits_total"
+        fn = rng.choice(["rate", "increase", "changes", "resets"])
+    else:
+        series = "depth"
+        fn = rng.choice([f"{f}_over_time" for f in
+                         ["sum", "count", "avg", "min", "max", "last", "stddev", "present"]])
+    if rng.random() < .3:
+        series += rng.choice(['{lane="2"}', '{lane=~"1|3"}', '{lane!="0"}', '{lane="none"}'])
+    inner = f"{fn}({series}[{width}s]"
+    inner += f" offset {rng.randint(1, 400)}s)" if rng.random() < .2 else ")"
+    outer = rng.choice(["", "sum by (lane) ", "sum ", "avg without (lane) ", "max by (lane) ",
+                        "count ", "topk by (lane) (1, ", "quantile(0.4, "])
+    if outer.startswith(("topk", "quantile")):
+        return f"{outer}{inner})"
+    return f"{outer}({inner})" if outer else inner
+
+
 def questions(data, tmp, rng, base, size, old, external):
     threads = ["--profile", "performance", "--max-threads", str(rng.randint(1, 4))]
     i = rng.randrange(size)
@@ -158,9 +179,16 @@ def questions(data, tmp, rng, base, size, old, external):
                        "--from", str(end-3600000), "--to", str(end), "--step", "1m", *threads]
         for expr in ['depth{lane="%d"}' % rng.randrange(4),
                      f"sum by (lane) (rate(hits_total[{rng.randrange(30, 240)}s]))",
-                     rng.choice(["max_over_time(depth[3m])", "topk(2, depth)"])]:
-            yield ["metrics", "query", "--dir", data, "--expr", expr, "--from", str(base+300000),
-                   "--to", str(base+size*500), "--step", f"{rng.randint(10, 60)}s", *threads]
+                     rng.choice(["max_over_time(depth[3m])", "topk(2, depth)"]),
+                     *(expression(rng) for _ in range(8))]:
+            # Ends on a sample, between two, or after all of them. Steps are
+            # shorter and longer than the windows.
+            start = base + rng.randrange(300000)
+            end = base + size*500 + rng.choice([0, 1, -499, 400000])
+            step = rng.choice([500, 1500, 7000, 60000, 333000])
+            step = max(step, (end-start)//900)
+            yield ["metrics", "query", "--dir", data, "--expr", expr, "--from", str(start),
+                   "--to", str(end), "--step", f"{step}ms", *threads]
 
 
 def cycle(old, new, seed):
@@ -186,7 +214,10 @@ def cycle(old, new, seed):
             rows = size + 200 if phase in ("mixed", "damaged") else size
             for args in questions(data, root, rng, base, rows, old, external):
                 before, after = read(old, args), read(new, args)
-                if not external and phase != "damaged" and before[0] != 0:
+                # Random windows can be empty, start before all samples or have
+                # one sample. The quality of both answers is compared below.
+                silent = args[0] == "metrics" and before[0] == 3
+                if not external and phase != "damaged" and before[0] != 0 and not silent:
                     raise AssertionError((seed, phase, args, before[1].get("reasons")))
                 diff = different(list(before), list(after))
                 if diff:

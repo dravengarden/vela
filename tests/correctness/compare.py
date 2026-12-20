@@ -3,6 +3,7 @@
 With OWN=1 each binary writes a store of its own from the same requests, for
 versions with different storage formats. What depends on the layout is left out.
 """
+import base64
 import contextlib
 from http.client import HTTPConnection
 import json
@@ -67,6 +68,8 @@ def ingest(old, root, rng, base, start, count, special, numbers):
                              ("shared", unique(i//9)), ("ulid", ulid(i))]
                     if i % 3:
                         attrs.append(("count", 5 + i % 4))
+                    if i % 5:
+                        attrs.append(("tier", ["gold", "silver", "bronze"][i % 3]))
                     if i % 97 == 0:
                         attrs.append((f"rare_{i % 3}", f"seldom-{i}"))
                     if i % 7:
@@ -98,6 +101,10 @@ def ingest(old, root, rng, base, start, count, special, numbers):
                     if i % 64 < 8:
                         # A later sample of the same time replaces the first.
                         again.append(otlp.number_point(t, 0, -i, labels))
+                    if start:
+                        # Samples between those that are already sealed.
+                        late = (base + rng.randrange(start)*500 + 250)*10**6
+                        gauges.append(otlp.number_point(late, 0, i / 3, labels))
                 send(conn, "/v1/logs", otlp.logs_request([(RESOURCE, logs)]))
                 send(conn, "/v1/traces", otlp.traces_request([(RESOURCE, spans)]))
                 metrics = [otlp.metric("depth", "", gauges, False),
@@ -113,8 +120,8 @@ def seal(old, root):
         stream = data / signal / "probe"
         subprocess.run([old, "maintain", "--dir", stream, "--force-rotate"],
                        check=True, timeout=60, stdout=subprocess.DEVNULL)
-        segment, = stream.glob("*.col")
-        if int.from_bytes(segment.read_bytes()[-8:-4], "little") < 2:
+        blocks = [int.from_bytes(f.read_bytes()[-8:-4], "little") for f in stream.glob("*.col")]
+        if max(blocks) < 2:
             raise AssertionError("expected a multi-block segment")
     subprocess.run([old, "maintain", "--force-compact", "--config", root / "vela.toml",
                     "--data-dir", data], check=True, timeout=60, stdout=subprocess.DEVNULL)
@@ -229,7 +236,8 @@ def scans(rng, stream, base, size, threads):
         args += ["--level", rng.choice(["debug", "warn", "fatal"])] if rng.random() < .3 else []
         yield [*args, *bounds, *threads]
     # Text that only a rare attribute, or one with the name of an id, has.
-    for term in ("seldom", "own-3"):
+    # Values are stored one after the other. No row has the last two terms.
+    for term in ("seldom", "own-3", "westrequest", f"{rng.randrange(10)}user-"):
         yield ["query", "--dir", stream, "--contains", term, "--limit", "500", *threads]
     for _ in range(8):
         args = ["query", "--dir", stream, "--limit", str(rng.choice([1, 20, 500]))]
@@ -291,6 +299,24 @@ def questions(data, tmp, rng, base, size, old, external):
             file = tmp / "plan.json"
             file.write_text(json.dumps(plan))
             yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
+        # A count of one value, of fields that some rows do not have.
+        for name, kind, target in [("tier", "string", "gold"), ("tier", "string", "iron"),
+                                   ("count", "int", rng.randrange(4, 10)),
+                                   ("attempt", "int", rng.randrange(size)),
+                                   ("optional", "int", rng.randrange(size))]:
+            fields = {"a": {"attr": "attributes."+name, "type": kind,
+                            "missing": rng.choice(["exclude", "unknown"])}}
+            plan = {"version": 1, "fields": fields, "select": "a == " + json.dumps(target),
+                    "group_by": [], "reduce": {"n": {"op": "count"}}}
+            file.write_text(json.dumps(plan))
+            yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
+        # More groups than a plan may have.
+        for name, most in [("zone", rng.randint(1, 5)), ("shared", rng.choice([1, 7, 300]))]:
+            fields = {"k": {"attr": "attributes."+name, "type": "string", "missing": "unknown"}}
+            plan = {"version": 1, "fields": fields, "group_by": ["k"], "max_groups": most,
+                    "reduce": {"n": {"op": "count"}}}
+            file.write_text(json.dumps(plan))
+            yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
         # Groups of a whole column: numbers, texts, and both with missing values.
         for name, kind in [("count", "int"), ("attempt", "int"), ("zone", "string"),
                            (rng.choice(["flag", "mixed", "empty"]), "string")]:
@@ -318,6 +344,8 @@ def questions(data, tmp, rng, base, size, old, external):
                      f"sum by (lane) (rate(hits_total[{rng.randrange(30, 240)}s]))",
                      "sum by (zone) (rate(hits_total[60s]))", 'depth{lane="2"}', 'depth{lane=~"none|1"}',
                      rng.choice(["max_over_time(depth[3m])", "topk(2, depth)"]),
+                     rng.choice(['depth{lane="1"} - depth', "hits_total / hits_total",
+                                 'depth{lane=~"2|3"} + depth{lane=~"1|2"}']),
                      *(expression(rng) for _ in range(8))]:
             # Ends on a sample, between two, or after all of them. Steps are
             # shorter and longer than the windows.
@@ -351,9 +379,29 @@ VOLATILE = {"elapsed_ms", "throttled_ms", "epoch", "node_id", "received_unix_nan
             "as_of_ms", "latency_ms", "freshness_ns", "wall_ms", "cpu_ms"}
 
 
+def pages(rng, base, size, trace):
+    """Questions with answers that can exceed the bytes that they may have."""
+    everything = {"from_ms": base - 1000, "to_ms": base + size*500 + 1000}
+    for op in [{"op": "records"}, {"op": "records", "filter": 'attributes.zone = "west"'},
+               {"op": "logs"}, {"op": "logs", "contains": "same"},
+               {"op": "aggregate", "group_by": "shared"}, {"op": "trace", "trace_id": trace}]:
+        budget = {"deadline_ms": 30000, "max_rows": rng.choice([3, 100, 1000]),
+                  "max_bytes": rng.randrange(6000, 60000), "max_groups": 1000}
+        yield {"v": 1, "operation": op, "targets": {"mode": "local"}, "range": everything,
+               "budget": budget}
+
+
+def place(cursor):
+    """The time and the scope of a cursor, without the time of the query and
+    the identity of the store."""
+    doc = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    return doc["h"], doc["k"][0]
+
+
 def steady(value):
     if isinstance(value, dict):
-        return {k: steady(v) for k, v in value.items() if k not in VOLATILE}
+        return {k: place(v) if k == "cursor" and v else steady(v)
+                for k, v in value.items() if k not in VOLATILE}
     return [steady(v) for v in value] if isinstance(value, list) else content(value)
 
 
@@ -363,13 +411,19 @@ def warm(old, new, root, other, seed, base, rows):
     rng = random.Random(seed)
     asked = [q for args in questions(root / "data", root, rng, base, rows, old, False)
              if (q := request(args, root, base, rows))]
+    for _ in range(8):
+        asked += pages(rng, base, rows, f"{1+rng.randrange(rows)//3:032x}")
     with resident(root, old) as left, resident(other, new) as right:
         for turn in range(2):
             for q in asked:
-                before, after = steady(ask(left, q)), steady(ask(right, q))
-                if "data" not in before:
-                    raise AssertionError((seed, "resident", q, before))
-                if diff := different(before, after):
+                # The digits of a duration can decide if one more row fits.
+                for _ in range(4):
+                    before, after = steady(ask(left, q)), steady(ask(right, q))
+                    if "data" not in before:
+                        raise AssertionError((seed, "resident", q, before))
+                    if not (diff := different(before, after)):
+                        break
+                if diff:
                     raise AssertionError((seed, "resident", turn, q, diff))
 
 
@@ -409,14 +463,14 @@ def cycle(old, new, seed):
         data = Path(external).resolve(strict=True) if external else root / "data"
         if external and not any((data/s).is_dir() for s in ("logs", "traces", "raw-metrics-v1")):
             raise ValueError("STORE must be a Vela data root")
-        phases = ["existing"] if external else ["active", "sealed", "mixed", "damaged"]
-        for phase in phases[:3 if own else 4]:
+        phases = ["existing"] if external else ["active", "sealed", "mixed", "resealed", "damaged"]
+        for phase in phases[:4 if own else 5]:
             state = rng.getstate()
             for binary, place in writers:
                 rng.setstate(state)
                 if phase == "active":
                     ingest(binary, place, rng, base, 0, size, special, numbers)
-                elif phase == "sealed":
+                elif phase in ("sealed", "resealed"):
                     seal(binary, place)
                 elif phase == "mixed":
                     ingest(binary, place, rng, base, size, 200, special, numbers)
@@ -424,7 +478,7 @@ def cycle(old, new, seed):
                 shutil.copytree(data, root / "clean")
                 damage(data, rng)
             # Include the new samples and trace IDs after reopening the store.
-            rows = size + 200 if phase in ("mixed", "damaged") else size
+            rows = size + 200 if phase in ("mixed", "resealed", "damaged") else size
             for args in questions(data, root, rng, base, rows, old, external):
                 before = read(old, args)
                 if own:
@@ -450,10 +504,10 @@ def cycle(old, new, seed):
                 if diff:
                     plan = (root / "plan.json").read_text() if args[0] == "plan" else ""
                     raise AssertionError((seed, phase, args, plan, diff))
-            if phase == "sealed" and not external:
+            if phase in ("sealed", "resealed") and not external:
                 place = writers[-1][1]
                 if not own:
-                    place = Path(folder) / "copy"
+                    place = Path(folder) / ("copy-" + phase)
                     place.mkdir()
                     shutil.copytree(data, place / "data", copy_function=shutil.copy2)
                 warm(old, new, root, place, seed, base, rows)

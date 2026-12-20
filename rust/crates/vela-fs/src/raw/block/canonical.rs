@@ -1,16 +1,29 @@
 //! The canonical JSON of a series, read in place. A dictionary has thousands of
 //! them, and most are neither new nor wanted.
 use super::{Hash, label};
+use vela_core::raw::{Kind, Labels, Series, Temporality};
 
 /// Parts of a canonical text.
 pub(in crate::raw) struct Parts<'a> {
     pub service: &'a str,
+    resource: Labels,
+    resource_schema: &'a str,
+    scope: &'a str,
+    scope_version: &'a str,
+    scope_schema: &'a str,
+    scope_labels: Labels,
+    unit: &'a str,
+    pub(super) kind: Kind,
     pub name: &'a str,
     /// Names without quotes, and values as JSON.
     labels: Vec<(&'a str, &'a str)>,
-    pub exponential: bool,
 }
 impl Parts<'_> {
+    pub(in crate::raw) fn matches(&self, key: &str, value: &str) -> bool {
+        self.labels
+            .iter()
+            .any(|&(k, v)| k == key && &v[1..v.len() - 1] == value)
+    }
     /// As [`super::labels`].
     pub fn keys(&self) -> Vec<Hash> {
         let mut keys = Vec::with_capacity(self.labels.len() + 2);
@@ -27,53 +40,74 @@ impl Parts<'_> {
 /// is not canonical, and also for rare canonical ones: with escaped characters,
 /// or with labels that are not strings.
 pub(in crate::raw) fn parts(text: &str) -> Option<(Parts<'_>, usize)> {
+    scan::<false>(text)
+}
+
+/// Collect owned maps only when a reader needs the full series.
+fn scan<const BUILD: bool>(text: &str) -> Option<(Parts<'_>, usize)> {
     let mut at = Scanner(text);
     at.literal("{\"service\":")?;
     let service = at.string()?;
     at.literal(",\"resource\":")?;
-    at.map(|_, _| ())?;
-    for key in [
-        ",\"resource_schema\":",
-        ",\"scope\":",
-        ",\"scope_version\":",
-        ",\"scope_schema\":",
-    ] {
-        at.literal(key)?;
-        at.string()?;
-    }
+    let resource = at.attributes::<BUILD>()?;
+    at.literal(",\"resource_schema\":")?;
+    let resource_schema = at.string()?;
+    at.literal(",\"scope\":")?;
+    let scope = at.string()?;
+    at.literal(",\"scope_version\":")?;
+    let scope_version = at.string()?;
+    at.literal(",\"scope_schema\":")?;
+    let scope_schema = at.string()?;
     at.literal(",\"scope_labels\":")?;
-    at.map(|_, _| ())?;
+    let scope_labels = at.attributes::<BUILD>()?;
     at.literal(",\"name\":")?;
     let name = at.string()?;
     at.literal(",\"unit\":")?;
-    at.string()?;
+    let unit = at.string()?;
     at.literal(",\"labels\":")?;
     let mut labels = vec![];
     at.map(|k, v| labels.push((k, v)))?;
     at.literal(",\"kind\":")?;
-    let exponential = if at.literal("\"Gauge\"").is_some() {
-        false
+    let kind = if at.literal("\"Gauge\"").is_some() {
+        Kind::Gauge
     } else if at.literal("{\"Sum\":{\"temporality\":").is_some() {
-        at.temporality()?;
+        let temporality = at.temporality()?;
         at.literal(",\"monotonic\":")?;
-        at.literal("true").or_else(|| at.literal("false"))?;
+        let monotonic = at.literal("true").is_some();
+        if !monotonic {
+            at.literal("false")?;
+        }
         at.literal("}}")?;
-        false
+        Kind::Sum {
+            temporality,
+            monotonic,
+        }
     } else {
         let exponential = at.literal("{\"Exponential\":").is_some();
         if !exponential {
             at.literal("{\"Explicit\":")?;
         }
-        at.temporality()?;
+        let t = at.temporality()?;
         at.literal("}")?;
-        exponential
+        if exponential {
+            Kind::Exponential(t)
+        } else {
+            Kind::Explicit(t)
+        }
     };
     at.literal("}")?;
     let parts = Parts {
         service,
+        resource,
+        resource_schema,
+        scope,
+        scope_version,
+        scope_schema,
+        scope_labels,
+        unit,
+        kind,
         name,
         labels,
-        exponential,
     };
     Some((parts, text.len() - at.0.len()))
 }
@@ -83,15 +117,52 @@ pub(super) fn whole(text: &[u8]) -> Option<Parts<'_>> {
     parts(text).and_then(|(parts, len)| (len == text.len()).then_some(parts))
 }
 
+pub(super) fn series(text: &[u8]) -> Option<Series> {
+    let (p, len) = scan::<true>(std::str::from_utf8(text).ok()?)?;
+    if len != text.len() {
+        return None;
+    }
+    Some(Series {
+        service: p.service.into(),
+        resource: p.resource.into(),
+        resource_schema: p.resource_schema.into(),
+        scope: p.scope.into(),
+        scope_version: p.scope_version.into(),
+        scope_schema: p.scope_schema.into(),
+        scope_labels: p.scope_labels,
+        name: p.name.into(),
+        unit: p.unit.into(),
+        kind: p.kind,
+        labels: p
+            .labels
+            .into_iter()
+            .map(|(k, v)| (k.into(), v[1..v.len() - 1].into()))
+            .collect(),
+    })
+}
+
 struct Scanner<'a>(&'a str);
 impl<'a> Scanner<'a> {
     fn literal(&mut self, text: &str) -> Option<()> {
         self.0 = self.0.strip_prefix(text)?;
         Some(())
     }
-    fn temporality(&mut self) -> Option<()> {
-        let delta = self.literal("\"Delta\"");
-        delta.or_else(|| self.literal("\"Cumulative\""))
+    fn temporality(&mut self) -> Option<Temporality> {
+        if self.literal("\"Delta\"").is_some() {
+            Some(Temporality::Delta)
+        } else {
+            self.literal("\"Cumulative\"")?;
+            Some(Temporality::Cumulative)
+        }
+    }
+    fn attributes<const BUILD: bool>(&mut self) -> Option<Labels> {
+        let mut values = Labels::new();
+        self.map(|key, v| {
+            if BUILD {
+                values.insert(key.into(), v[1..v.len() - 1].into());
+            }
+        })?;
+        Some(values)
     }
     /// A string with its quotes.
     fn quoted(&mut self) -> Option<&'a str> {
@@ -137,21 +208,75 @@ mod tests {
     use vela_core::raw::{Kind, Series, Temporality};
 
     #[test]
+    fn borrowed_labels_agree_with_parsed_filters_and_posting_bytes() {
+        use super::super::{hash, put};
+        use crate::raw::selector::Filter;
+        let mut state = 9;
+        for i in 0..1000 {
+            state = crate::col::fuse::splitmix64(state);
+            let key = "k".repeat((state % 160) as usize);
+            let value = "ü".repeat(((state >> 8) % 80) as usize);
+            let mut expected = vec![2];
+            for bytes in [key.as_bytes(), value.as_bytes()] {
+                put(bytes.len() as u64, &mut expected);
+                expected.extend(bytes);
+            }
+            assert_eq!(label(2, key.as_bytes(), value.as_bytes()), hash(&expected));
+
+            let mut s = crate::raw::tests::point(5).series.as_ref().clone();
+            let text = match i % 5 {
+                0 => "7",
+                1 => "escaped\n",
+                _ => &value,
+            };
+            s.labels
+                .insert(key.clone(), if i % 5 == 0 { 7.into() } else { text.into() });
+            let bytes = serde_json::to_vec(&s).unwrap();
+            let parts = whole(&bytes);
+            if let Some(parsed) = super::series(&bytes) {
+                assert_eq!(parsed, s);
+            }
+            let postings: Vec<_> = super::super::labels(&s)
+                .unwrap()
+                .into_iter()
+                .map(|h| (h, 0, 1))
+                .collect();
+            let checked = super::super::Checker::new().facts(&bytes, |_| ()).unwrap();
+            assert_eq!(checked.string_labels, i % 5 != 0);
+            for term in [text, "different"] {
+                let hints = Filter::new(
+                    vec![vec![("__name__", "other")], vec![(&key, term)]],
+                    None,
+                    false,
+                );
+                let possible = hints.possible_with(&s.name, &s.service, |k, v| {
+                    parts.as_ref().is_none_or(|p| p.matches(k, v))
+                });
+                assert_eq!(possible, parts.is_none() || hints.matches(&s));
+                let ids = hints.posting_candidates(&postings, &[0], checked.string_labels);
+                if checked.string_labels {
+                    assert_eq!(ids.unwrap().contains(&0), hints.matches(&s));
+                } else {
+                    assert!(ids.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parts_are_those_of_a_parsed_canonical_text() {
         let mut read = 0;
         let mut check = |text: &[u8]| {
             let Some(parts) = whole(text) else { return };
             let series: Series = serde_json::from_slice(text).unwrap();
+            assert_eq!(super::series(text).unwrap(), series);
             assert_eq!(serde_json::to_vec(&series).unwrap(), text);
             assert_eq!(parts.keys(), super::super::labels(&series).unwrap());
             assert_eq!(
                 (parts.name, parts.service),
                 (&*series.name, &*series.service)
             );
-            assert_eq!(
-                parts.exponential,
-                matches!(series.kind, Kind::Exponential(_))
-            );
+            assert_eq!(parts.kind, series.kind);
             read += 1;
         };
         let mut kinds = vec![Kind::Gauge];

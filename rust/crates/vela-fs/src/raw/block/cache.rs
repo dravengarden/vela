@@ -105,6 +105,9 @@ pub(super) struct ParsedFooter {
     pub spans: Vec<(u64, u64)>,
     pub dict_bytes: Vec<u8>,
     pub dict: Vec<DictMeta>,
+    /// All point labels have string values, so no coerced match can
+    /// be absent from the corresponding string posting.
+    pub string_labels: bool,
     /// Precomputed across the ENTIRE dictionary so excluded exponential histogram
     /// series inside selected groups are always skipped with `exponential = true`.
     pub exponential: Places,
@@ -173,7 +176,8 @@ impl ParsedFooter {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
 
-        let candidates = hints.posting_candidates(&self.postings, &self.posting_ids);
+        let candidates =
+            hints.posting_candidates(&self.postings, &self.posting_ids, self.string_labels);
         let mut kept: Vec<(u64, Found)> = Vec::new();
 
         let mut visit_id = |id: usize| -> io::Result<()> {

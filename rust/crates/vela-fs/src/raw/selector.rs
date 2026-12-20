@@ -70,6 +70,14 @@ impl<'a> Filter<'a> {
     /// False only for a name and service whose series are all skipped, so that
     /// most of them need not be parsed.
     pub fn possible(&self, name: &str, service: &str) -> bool {
+        self.possible_with(name, service, |_, _| true)
+    }
+    pub fn possible_with(
+        &self,
+        name: &str,
+        service: &str,
+        mut label: impl FnMut(&str, &str) -> bool,
+    ) -> bool {
         self.branches.is_empty()
             || self.evidence
                 && service == "prometheus"
@@ -79,7 +87,7 @@ impl<'a> Filter<'a> {
                     b.terms.iter().all(|&(k, v)| match k {
                         "__name__" => name == v,
                         "__service__" => service == v,
-                        _ => true,
+                        _ => label(k, v),
                     })
                 })
     }
@@ -153,6 +161,7 @@ impl<'a> Filter<'a> {
         &self,
         postings: &[(Hash, u32, u32)],
         posting_ids: &[u32],
+        string_labels: bool,
     ) -> Option<Vec<u32>> {
         let lookup = |key: &Hash| -> Option<&[u32]> {
             let idx = postings.binary_search_by_key(key, |(h, _, _)| *h).ok()?;
@@ -175,24 +184,27 @@ impl<'a> Filter<'a> {
             out.dedup();
             return Some(out);
         }
-        for b in &self.branches {
+        'branches: for b in &self.branches {
             let mut slices: Vec<&[u32]> = Vec::new();
-            let mut empty_branch = false;
-            for &(k, v) in &b.terms {
-                let hash = match k {
-                    "__name__" => label(0, &[], v.as_bytes()),
-                    "__service__" => label(1, &[], v.as_bytes()),
-                    _ => continue,
-                };
-                if let Some(ids) = lookup(&hash) {
+            if string_labels {
+                for key in &b.keys {
+                    let Some(ids) = lookup(key) else {
+                        continue 'branches;
+                    };
                     slices.push(ids);
-                } else {
-                    empty_branch = true;
-                    break;
                 }
-            }
-            if empty_branch {
-                continue;
+            } else {
+                for &(k, v) in &b.terms {
+                    let hash = match k {
+                        "__name__" => label(0, &[], v.as_bytes()),
+                        "__service__" => label(1, &[], v.as_bytes()),
+                        _ => continue,
+                    };
+                    let Some(ids) = lookup(&hash) else {
+                        continue 'branches;
+                    };
+                    slices.push(ids);
+                }
             }
             if slices.is_empty() {
                 return None;

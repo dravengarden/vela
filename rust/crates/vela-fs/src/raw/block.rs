@@ -73,6 +73,17 @@ pub(super) fn label(domain: u8, key: &[u8], value: &[u8]) -> Hash {
     if COLLIDE.get() {
         return [0; 32];
     }
+    if key.len() + value.len() <= 125 {
+        let mut buf = [0; 128];
+        buf[0] = domain;
+        buf[1] = key.len() as u8;
+        let end = 2 + key.len();
+        buf[2..end].copy_from_slice(key);
+        buf[end] = value.len() as u8;
+        let len = end + 1 + value.len();
+        buf[end + 1..len].copy_from_slice(value);
+        return hash(&buf[..len]);
+    }
     let mut b = vec![domain];
     for s in [key, value] {
         put(s.len() as u64, &mut b);
@@ -531,6 +542,7 @@ fn index(
     let mut cache_ok = build_cache && postings && u32::try_from(n).is_ok();
     let mut cache_dict_bytes = Vec::new();
     let mut cache_dict = Vec::new();
+    let mut string_labels = true;
     if cache_ok {
         cache_dict.reserve(n as usize);
     }
@@ -541,12 +553,22 @@ fn index(
         }
         read_string(r, &mut bytes)?;
         let s = checker.facts(&bytes, |label| expected.add(label, id))?;
+        string_labels &= s.string_labels;
         let mut parsed_series: Option<Arc<Series>> = None;
         if let Some((hints, known)) = filter {
             if s.exponential {
                 exponential.insert(id);
             }
-            let (candidate, found) = if hints.possible(&s.name, &s.service) {
+            // For string labels the canonical slices suffice to rule out
+            // mismatches. Other label types require the full coercion rules.
+            let mut parts = None;
+            let possible = hints.possible_with(&s.name, &s.service, |k, v| {
+                parts
+                    .get_or_insert_with(|| canonical::whole(&bytes))
+                    .as_ref()
+                    .is_none_or(|p| p.matches(k, v))
+            });
+            let (candidate, found) = if possible {
                 let series = match known.get(&s.id) {
                     Some(series) => Arc::clone(series),
                     None => series(&bytes)?,
@@ -753,6 +775,7 @@ fn index(
                 spans: cache_spans,
                 dict_bytes: cache_dict_bytes,
                 dict: cache_dict,
+                string_labels,
                 exponential: cache_exponential,
                 postings: cache_postings,
                 posting_ids: cache_posting_ids,

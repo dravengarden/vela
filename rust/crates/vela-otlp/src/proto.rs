@@ -422,6 +422,30 @@ fn decode_kv(
     Ok((key, val_state.into_value(budget)?))
 }
 
+/// Numeric points and their attributes mostly use one-byte protobuf
+/// keys and short messages. Leave longer varints and errors to prost.
+#[inline]
+fn metric_key(buf: &mut &[u8]) -> Result<(u32, WireType), ProtoErr> {
+    if let [key @ 8..=127, rest @ ..] = *buf {
+        let tag = u32::from(*key >> 3);
+        *buf = rest;
+        let wire = WireType::try_from(u64::from(*key & 7))?;
+        return Ok((tag, wire));
+    }
+    Ok(encoding::decode_key(buf)?)
+}
+
+#[inline]
+fn metric_message<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], ProtoErr> {
+    if let [n @ 0..=127, rest @ ..] = *buf
+        && let Some((head, tail)) = rest.split_at_checked(usize::from(*n))
+    {
+        *buf = tail;
+        return Ok(head);
+    }
+    decode_len_delimited(buf)
+}
+
 /// Attributes of a metric point. Repeated field `tag` of the message starts at `first`
 /// and mostly continues without others in between, so take the whole run at once.
 /// The bytes include the tag, as points of different kinds differ in details.
@@ -449,8 +473,7 @@ impl PointAttributes {
     ) -> Result<(), ProtoErr> {
         let ends = |mut next: &[u8]| {
             Ok::<_, ProtoErr>(
-                next.is_empty()
-                    || encoding::decode_key(&mut next)? != (tag, WireType::LengthDelimited),
+                next.is_empty() || metric_key(&mut next)? != (tag, WireType::LengthDelimited),
             )
         };
         if self.shared.is_none()
@@ -463,10 +486,10 @@ impl PointAttributes {
             *buf = &first[len..];
             return Ok(());
         }
-        decode_len_delimited(buf)?;
+        metric_message(buf)?;
         while !ends(buf)? {
-            encoding::decode_key(buf)?;
-            decode_len_delimited(buf)?;
+            metric_key(buf)?;
+            metric_message(buf)?;
         }
         let run = &first[..first.len() - buf.len()];
         if self.shared.is_none() && self.pairs.is_empty() {
@@ -2518,11 +2541,11 @@ fn decode_number_container_pb(
     for_each_metric_arm_slice(metric_buf, arm_tag, arm_start, |buf| {
         let mut scan = buf;
         while !scan.is_empty() {
-            let (tag, wire) = encoding::decode_key(&mut scan)?;
+            let (tag, wire) = metric_key(&mut scan)?;
             match tag {
                 1 => {
                     require_ld(wire, "protobuf field")?;
-                    let _ = decode_len_delimited(&mut scan)?;
+                    let _ = metric_message(&mut scan)?;
                     points += 1;
                 }
                 2 if is_sum => {
@@ -2547,10 +2570,10 @@ fn decode_number_container_pb(
     for_each_metric_arm_slice(metric_buf, arm_tag, arm_start, |buf| {
         let mut scan = buf;
         while !scan.is_empty() {
-            let (tag, wire) = encoding::decode_key(&mut scan)?;
+            let (tag, wire) = metric_key(&mut scan)?;
             if tag == 1 {
                 require_ld(wire, "length-delimited field")?;
-                let dp = decode_len_delimited(&mut scan)?;
+                let dp = metric_message(&mut scan)?;
                 if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
                     let ts = validate_pb_metric_dp_and_time(arm_tag, dp, received_unix_nano)?;
                     out.record_reject(service, ts, decoded_bytes, budget_limit);
@@ -2625,7 +2648,7 @@ fn decode_number_dp_pb(
     let mut flags = 0_u32;
     while !dp.is_empty() {
         let field = dp;
-        let (dtag, dwire) = encoding::decode_key(&mut dp)?;
+        let (dtag, dwire) = metric_key(&mut dp)?;
         match dtag {
             2 => encoding::fixed64::merge(dwire, &mut start_ns, &mut dp, ctx.clone())?,
             3 => encoding::fixed64::merge(dwire, &mut raw_time_ns, &mut dp, ctx.clone())?,
@@ -2640,7 +2663,7 @@ fn decode_number_dp_pb(
                 if dwire != WireType::LengthDelimited {
                     return Err(ProtoErr::Wire("expected length-delimited exemplar".into()));
                 }
-                validate_pb_exemplar_wire(decode_len_delimited(&mut dp)?)?;
+                validate_pb_exemplar_wire(metric_message(&mut dp)?)?;
             }
             6 => {
                 let mut i = 0_i64;
@@ -3694,4 +3717,30 @@ pub fn decode_partial_success_protobuf(
         }
     }
     Ok(None)
+}
+
+#[test]
+fn metric_fields_match_prost_on_arbitrary_bytes() {
+    let mut state = 11u64;
+    let mut bytes = [0; 160];
+    for i in 0..5000 {
+        for byte in &mut bytes {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *byte = (state >> 56) as u8;
+        }
+        let data = &bytes[..i % bytes.len()];
+        let (mut a, mut b) = (data, data);
+        let key = metric_key(&mut a);
+        let expected = encoding::decode_key(&mut b);
+        assert_eq!(key.as_ref().ok(), expected.as_ref().ok());
+        assert_eq!(a, b);
+        let (mut a, mut b) = (data, data);
+        assert_eq!(
+            metric_message(&mut a).ok(),
+            decode_len_delimited(&mut b).ok()
+        );
+        assert_eq!(a, b);
+    }
 }

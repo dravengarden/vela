@@ -37,9 +37,13 @@ shares one lockstep version.
 - On sealed logs and traces, `vela agg` can read just the fields it needs.
   `vela query` can apply text and field filters before rebuilding matching records.
 - Faster grouping, template decoding and seal verification for logs and traces.
-- Raw metric blocks now use `CLB4`. Sealing and merging can encode a run of
-  samples from one request together. Queries reuse verified sequence runs
-  for blocks outside the selected time range.
+  Equality filters can count a single dictionary entry or rule out a missing
+  numeric part of an identifier without rebuilding the text of every row.
+- Raw metric blocks now use `CLB4`. Sealing and merging share timestamps
+  across series sampled together and encode runs within a request. Queries
+  reuse verified sequence runs for blocks outside the selected time range.
+- Faster metric ingest for short protobuf fields and faster exact label
+  lookups in both new and long-running processes.
 - Faster trace lookups and equality filters on text attributes in sealed segments.
 - Metric queries decode repeated batch keys faster and reuse window boundaries for counters sampled together.
 - **Breaking:** Vela reads and writes one storage format. Logs, traces and raw

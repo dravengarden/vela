@@ -51,6 +51,10 @@ explicit staleness separately from zero and numeric NaN. Keep existing
 explicit and exponential validation limits. Cut chunks on explicit
 schema, exponential scale or zero-threshold change. Preserve signed
 bucket regions, zero count, optional fields and exact counts.
+Read short protobuf field keys and lengths in numeric points and their
+attributes with the same bounds and wire checks as longer varints.
+
+- Verified-by: `test:rust/crates/vela-otlp/src/proto.rs::metric_fields_match_prost_on_arbitrary_bytes`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::native_values_ties_schema_and_staleness_survive_restart`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::fanout_labels_resident_and_overlap_bytes_are_independent`
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::expired_metric_points_are_rejected_without_creating_emitter_dir`
@@ -163,6 +167,15 @@ Merge authenticated run streams and WAL intervals across the entire snapshot inc
 
 A verified directory and sequence runs can be reused outside the time
 range. Such an entry alone cannot authorize a dictionary or posting lookup.
+For canonical series with unescaped strings, compare exact labels in
+place and build selected identities directly from the validated text.
+Use the full JSON parser for escaped strings or non-string labels and
+retain the same label coercion and posting keys. A cached footer can
+narrow candidates by exact point-label postings when all point labels
+in its verified dictionary are strings. Recheck the selected identities.
+
+- Verified-by: `test:rust/crates/vela-fs/src/raw/block/canonical.rs::parts_are_those_of_a_parsed_canonical_text`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/block/canonical.rs::borrowed_labels_agree_with_parsed_filters_and_posting_bytes`
 
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::cached_runs_match_random_sequences_and_do_not_replace_dictionary_checks`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::daily_time_admission_reads_only_intersecting_groups`

@@ -17,8 +17,11 @@ pub(in crate::raw) fn parsed_bytes(text: usize) -> usize {
 
 /// Accept only the canonical encoding.
 fn parse(bytes: &[u8]) -> io::Result<Series> {
+    if let Some(series) = canonical::series(bytes) {
+        return Ok(series);
+    }
     let series: Series = serde_json::from_slice(bytes)?;
-    check(canonical::whole(bytes).is_some() || serde_json::to_vec(&series)? == bytes)?;
+    check(serde_json::to_vec(&series)? == bytes)?;
     Ok(series)
 }
 
@@ -61,6 +64,7 @@ struct Facts {
     name: Arc<str>,
     service: Arc<str>,
     exponential: bool,
+    string_labels: bool,
     /// Places in `Memo::labels`.
     labels: Box<[u32]>,
 }
@@ -126,6 +130,7 @@ impl Memo {
             name,
             service,
             exponential: fresh.checked.exponential,
+            string_labels: fresh.checked.string_labels,
             labels,
         };
         self.facts.insert(fresh.checked.id, facts);
@@ -140,6 +145,7 @@ pub(super) struct Checked {
     pub id: u128,
     /// Whether the values are exponential histograms.
     pub exponential: bool,
+    pub string_labels: bool,
     pub name: Arc<str>,
     pub service: Arc<str>,
 }
@@ -150,18 +156,32 @@ struct Fresh {
 }
 impl Fresh {
     fn new(id: u128, bytes: &[u8]) -> io::Result<Self> {
-        let (name, service, exponential, labels) = if let Some(s) = canonical::whole(bytes) {
-            (s.name.into(), s.service.into(), s.exponential, s.keys())
-        } else {
-            let s = parse(bytes)?;
-            let exponential = matches!(s.kind, Kind::Exponential(_));
-            let labels = labels(&s)?;
-            (s.name, s.service, exponential, labels)
-        };
+        let (name, service, exponential, string_labels, labels) =
+            if let Some(s) = canonical::whole(bytes) {
+                (
+                    s.name.into(),
+                    s.service.into(),
+                    matches!(s.kind, Kind::Exponential(_)),
+                    true,
+                    s.keys(),
+                )
+            } else {
+                let s = parse(bytes)?;
+                let exponential = matches!(s.kind, Kind::Exponential(_));
+                let labels = labels(&s)?;
+                (
+                    s.name,
+                    s.service,
+                    exponential,
+                    s.labels.values().all(serde_json::Value::is_string),
+                    labels,
+                )
+            };
         Ok(Self {
             checked: Checked {
                 id,
                 exponential,
+                string_labels,
                 name,
                 service,
             },
@@ -203,6 +223,7 @@ impl Checker {
             return Ok(Checked {
                 id,
                 exponential: known.exponential,
+                string_labels: known.string_labels,
                 name: Arc::clone(&known.name),
                 service: Arc::clone(&known.service),
             });

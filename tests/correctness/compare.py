@@ -39,6 +39,9 @@ def nested(i):
     return otlp.s(1, "doc") + otlp.ld(2, otlp.ld(6, fields))
 
 
+EMPTY = otlp.s(1, "empty") + otlp.ld(2, b"")
+
+
 def ingest(old, root, rng, base, start, count, special):
     with server(root, sync="0s", binary=old, segment="8 MiB") as (_, port):
         with contextlib.closing(HTTPConnection(HOST, port, timeout=30)) as conn:
@@ -67,7 +70,8 @@ def ingest(old, root, rng, base, start, count, special):
                     logs.append(otlp.log_record(t, rng.choice(["debug", "info", "warn", "error"]),
                                                 rng.choice(["", f"event {i} {tag}", "same text"]),
                                                 attrs, trace, span)
-                                + (otlp.ld(6, doc) if doc else b""))
+                                + (otlp.ld(6, doc) if doc else b"")
+                                + (otlp.ld(6, EMPTY) if i % 9 < 5 else b""))
                     trace, span = (1+i//3).to_bytes(16), (1+i).to_bytes(8)
                     spans.append(otlp.span(trace, span, b"", "fetch " + tag, 2,
                                            t, t+1200000, attrs, i % 3)
@@ -163,7 +167,7 @@ def expression(rng):
 
 
 NAMES = ["zone", "optional", "attempt", "ratio", "flag", "mixed", "doc", "doc.http.route",
-         "doc.n", "sequence", "event_name", "span_id", "absent", "duration_ms", "service.name"]
+         "doc.n", "empty", "uuid", "sequence", "event_name", "span_id", "absent", "duration_ms", "service.name"]
 
 
 def condition(rng, size, depth=0):

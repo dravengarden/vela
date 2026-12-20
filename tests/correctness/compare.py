@@ -1,4 +1,8 @@
-"""Compare two cold CLI readers on the same bytes. Only OLD writes."""
+"""Compare two cold CLI readers on the same bytes. Only OLD writes.
+
+With OWN=1 each binary writes a store of its own from the same requests, for
+versions with different storage formats. What depends on the layout is left out.
+"""
 import contextlib
 from http.client import HTTPConnection
 import json
@@ -214,6 +218,21 @@ def questions(data, tmp, rng, base, size, old, external):
                    "--to", str(end), "--step", f"{step}ms", *threads]
 
 
+# What differs between two stores of the same requests.
+LAYOUT = set()
+STORE = re.compile(r"\S*/(old|new)/data")
+
+
+def content(value):
+    if isinstance(value, tuple):
+        return tuple(content(v) for v in value)
+    if isinstance(value, dict):
+        return {k: content(v) for k, v in value.items() if k not in LAYOUT}
+    if isinstance(value, list):
+        return [content(v) for v in value]
+    return STORE.sub("data", value) if isinstance(value, str) else value
+
+
 def cycle(old, new, seed):
     rng = random.Random(seed)
     base = (int(time.time())-3600)*1000
@@ -221,22 +240,39 @@ def cycle(old, new, seed):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         external = os.environ.get("STORE")
+        own = os.environ.get("OWN") == "1" and not external
+        writers = [(old, root)]
+        if own:
+            root = root / "old"
+            writers = [(old, root), (new, Path(folder) / "new")]
+            for _, place in writers:
+                place.mkdir()
         data = Path(external).resolve(strict=True) if external else root / "data"
         if external and not any((data/s).is_dir() for s in ("logs", "traces", "raw-metrics-v1")):
             raise ValueError("STORE must be a Vela data root")
-        for phase in (["existing"] if external else ["active", "sealed", "mixed", "damaged"]):
-            if phase == "active":
-                ingest(old, root, rng, base, 0, size)
-            elif phase == "sealed":
-                seal(old, root)
-            elif phase == "mixed":
-                ingest(old, root, rng, base, size, 200)
-            elif phase == "damaged":
+        phases = ["existing"] if external else ["active", "sealed", "mixed", "damaged"]
+        for phase in phases[:3 if own else 4]:
+            state = rng.getstate()
+            for binary, place in writers:
+                rng.setstate(state)
+                if phase == "active":
+                    ingest(binary, place, rng, base, 0, size)
+                elif phase == "sealed":
+                    seal(binary, place)
+                elif phase == "mixed":
+                    ingest(binary, place, rng, base, size, 200)
+            if phase == "damaged":
                 damage(data, rng)
             # Include the new samples and trace IDs after reopening the store.
             rows = size + 200 if phase in ("mixed", "damaged") else size
             for args in questions(data, root, rng, base, rows, old, external):
-                before, after = read(old, args), read(new, args)
+                before = read(old, args)
+                if own:
+                    moved = [writers[1][1] / a.relative_to(root) if isinstance(a, Path)
+                             and a.is_relative_to(data) else a for a in args]
+                    before, after = content(before), content(read(new, moved))
+                else:
+                    after = read(new, args)
                 # Random windows can be empty, start before all samples or have
                 # one sample, and plans meet missing values and numbers. The
                 # quality of both answers is compared below.

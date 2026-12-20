@@ -225,7 +225,7 @@ impl<'a> Open<'a> {
         &mut self,
         blocks: &'a Blocks,
         number: usize,
-        projection: Option<Projection<'_>>,
+        projection: Option<&Projection<'_, T>>,
         pick: &impl Fn(Row) -> Option<T>,
         found: &mut Found<'a, T>,
     ) -> io::Result<()> {
@@ -241,8 +241,8 @@ impl<'a> Open<'a> {
         {
             let mut picked = Vec::new();
             let mut passed = 0;
-            let keep = projection.read(blocks, &mut reader.columns, number, |row| {
-                if let Some(item) = pick(row) {
+            let keep = projection.read(blocks, &mut reader.columns, number, |item| {
+                if let Some(item) = item {
                     picked.push((0, item));
                 } else {
                     passed += 1;
@@ -462,7 +462,7 @@ pub(crate) fn scan<T: Send, V: Visit<T>>(
 pub(crate) fn projected<T: Send, V: Visit<T>>(
     files: &[StoreFile],
     prefilter: Option<&LinePrefilter<'_>>,
-    projection: Option<Projection<'_>>,
+    projection: Option<&Projection<'_, T>>,
     pace: &Pacer,
     pick: impl Fn(Row) -> Option<T> + Sync,
     visitor: &mut V,

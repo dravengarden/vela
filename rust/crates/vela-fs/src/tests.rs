@@ -2436,7 +2436,7 @@ fn ordinary_aggregation_bounds_groups_and_reports_omitted_records() {
     let mut accumulator = GroupAcc::default();
     let seen = spec.observed(&row).unwrap();
     for _ in 0..=MAX_SAMPLES_PER_GROUP {
-        accumulator.add(&seen, 1);
+        accumulator.add(seen.is_error, seen.number.as_ref(), 1);
     }
     assert_eq!(accumulator.reservoir.len(), MAX_SAMPLES_PER_GROUP);
     let top = aggregate_dir(&tmp.0, &AggregateSpec { top: 1, ..spec }).unwrap();

@@ -72,6 +72,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader};
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use vela_compute::Pacer;
@@ -704,12 +705,12 @@ struct GroupAcc {
 }
 
 impl GroupAcc {
-    fn add(&mut self, seen: &Observed, n: u64) {
+    fn add(&mut self, error: bool, number: Option<&serde_json::Number>, n: u64) {
         self.count += n;
-        if seen.is_error {
+        if error {
             self.error_count += n;
         }
-        if let Some(number) = &seen.number
+        if let Some(number) = number
             && let Some(val) = number.as_f64()
             && val.is_finite()
         {
@@ -802,10 +803,14 @@ pub(crate) fn group_key(rec: &Row, dims: &[String]) -> BTreeMap<String, String> 
     key
 }
 
+/// Rows from one dictionary entry can share a key while waiting for
+/// earlier blocks to arrive. Group admission still follows row order.
+type GroupKey = Arc<BTreeMap<String, String>>;
+
 /// What an aggregation needs of a matching record.
 struct Observed {
     bucket: Option<u64>,
-    key: BTreeMap<String, String>,
+    key: GroupKey,
     is_error: bool,
     number: Option<serde_json::Number>,
 }
@@ -817,7 +822,7 @@ impl AggregateSpec {
                 .bucket_ms
                 .filter(|&b| b > 0)
                 .map(|b| (rec.ts_ms / b) * b),
-            key: group_key(rec, &self.group_by),
+            key: Arc::new(group_key(rec, &self.group_by)),
             is_error: rec.level >= Severity::Error,
             number: self
                 .metric_field
@@ -833,7 +838,7 @@ impl AggregateSpec {
 /// Bounded streaming aggregation shared by live, frontier and imported reads.
 pub struct Aggregator<'a> {
     spec: &'a AggregateSpec,
-    groups: BTreeMap<(Option<u64>, BTreeMap<String, String>), GroupAcc>,
+    groups: BTreeMap<(Option<u64>, GroupKey), GroupAcc>,
     scanned_records: u64,
     matched_records: u64,
     dropped_group_records: u64,
@@ -883,14 +888,15 @@ impl<'a> Aggregator<'a> {
     fn add(&mut self, seen: Observed, n: u64) {
         self.matched_records += n;
         let at_capacity = self.groups.len() >= MAX_AGGREGATE_GROUPS;
-        let mut seen = seen;
-        let key = (seen.bucket, std::mem::take(&mut seen.key));
+        let key = (seen.bucket, seen.key);
         match self.groups.entry(key) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().add(&seen, n);
+                entry.get_mut().add(seen.is_error, seen.number.as_ref(), n);
             }
             std::collections::btree_map::Entry::Vacant(entry) if !at_capacity => {
-                entry.insert(GroupAcc::default()).add(&seen, n);
+                entry
+                    .insert(GroupAcc::default())
+                    .add(seen.is_error, seen.number.as_ref(), n);
             }
             std::collections::btree_map::Entry::Vacant(_) => self.dropped_group_records += n,
         }
@@ -901,7 +907,7 @@ impl<'a> Aggregator<'a> {
         let mut out: Vec<AggregateGroup> = self
             .groups
             .into_iter()
-            .map(|((bucket, key), acc)| acc.finish(bucket, key))
+            .map(|((bucket, key), acc)| acc.finish(bucket, Arc::unwrap_or_clone(key)))
             .collect();
         out.sort_by(|a, b| {
             b.count
@@ -1015,7 +1021,10 @@ pub fn aggregate_dir_paced(
         let mut gaps = scan::projected(
             &files,
             Some(&prefilter),
-            Some(compute::columns::rows::Projection::Aggregate(spec)),
+            Some(&compute::columns::rows::Projection::Aggregate(
+                spec,
+                std::convert::identity,
+            )),
             pace,
             pick,
             &mut visitor,

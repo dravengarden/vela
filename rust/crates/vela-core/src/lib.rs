@@ -15,7 +15,7 @@ mod record;
 mod webhook;
 
 pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};
-pub use filter::{Filter, FilterError, IndexHints};
+pub use filter::{FieldTest, Filter, FilterError, IndexHints};
 pub use metrics::{
     Buckets, DataPoint, ExpHistogram, ExplicitHistogram,
     MAX_BUCKETS as MAX_EXPONENTIAL_HISTOGRAM_BUCKETS, MAX_EXPLICIT_HISTOGRAM_BOUNDS, Number,

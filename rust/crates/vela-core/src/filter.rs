@@ -566,6 +566,30 @@ impl Filter {
         visit(&self.root, fields)
     }
 
+    /// A conjunction over individual attributes. A dotted name may also
+    /// address a nested value and needs the ordinary row evaluator.
+    #[must_use]
+    pub fn field_tests(&self) -> Option<Vec<(&str, FieldTest<'_>)>> {
+        fn collect<'a>(node: &'a Node, out: &mut Vec<(&'a str, FieldTest<'a>)>) -> Option<()> {
+            let path = match node {
+                Node::And(a, b) => {
+                    collect(a, out)?;
+                    return collect(b, out);
+                }
+                Node::Exists(p) | Node::Cmp(p, ..) | Node::In(p, ..) | Node::Re(p, ..) => p,
+                _ => return None,
+            };
+            match path {
+                Path::Field(name) if !name.contains('.') => out.push((name, FieldTest(node))),
+                _ => return None,
+            }
+            Some(())
+        }
+        let mut tests = Vec::new();
+        collect(&self.root, &mut tests)?;
+        Some(tests)
+    }
+
     /// Extract sound necessary index-pruning hints from this filter expression.
     #[must_use]
     pub fn index_hints(&self) -> IndexHints {
@@ -762,37 +786,60 @@ fn get<'a>(rec: &'a Row, path: &Path) -> Option<Val<'a>> {
                 return None;
             }
         }
-        Path::Field(k) => match rec.fields.get(k).or_else(|| {
-            let (head, tail) = k.split_once('.')?;
-            let mut value = rec.fields.get(head)?;
-            let mut remaining = tail;
-            loop {
-                if let Some(exact) = value.get(remaining) {
-                    return Some(exact);
+        Path::Field(k) => {
+            return json_value(rec.fields.get(k).or_else(|| {
+                let (head, tail) = k.split_once('.')?;
+                let mut value = rec.fields.get(head)?;
+                let mut remaining = tail;
+                loop {
+                    if let Some(exact) = value.get(remaining) {
+                        return Some(exact);
+                    }
+                    let (a, b) = remaining.split_once('.')?;
+                    value = value.get(a)?;
+                    remaining = b;
                 }
-                let (a, b) = remaining.split_once('.')?;
-                value = value.get(a)?;
-                remaining = b;
-            }
-        })? {
-            Value::Object(m)
-                if m.get("@t")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| matches!(t, "u64" | "i64")) =>
-            {
-                Val::Int(m.get("v")?.as_str()?.parse().ok()?)
-            }
-            Value::String(s) => Val::Str(s.as_str().into()),
-            Value::Number(n) if n.is_i64() => Val::Int(n.as_i64()?.into()),
-            Value::Number(n) if n.is_u64() => Val::Int(n.as_u64()?.into()),
-            Value::Number(n) => Val::Num(n.as_f64()?),
-            Value::Bool(b) => Val::Bool(*b),
-            Value::Null => Val::Null,
-            other => Val::Other(other),
-        },
+            })?);
+        }
     })
 }
 
+fn json_value(value: &Value) -> Option<Val<'_>> {
+    Some(match value {
+        Value::Object(m)
+            if m.get("@t")
+                .and_then(Value::as_str)
+                .is_some_and(|t| matches!(t, "u64" | "i64")) =>
+        {
+            Val::Int(m.get("v")?.as_str()?.parse().ok()?)
+        }
+        Value::String(s) => Val::Str(s.as_str().into()),
+        Value::Number(n) if n.is_i64() => Val::Int(n.as_i64()?.into()),
+        Value::Number(n) if n.is_u64() => Val::Int(n.as_u64()?.into()),
+        Value::Number(n) => Val::Num(n.as_f64()?),
+        Value::Bool(b) => Val::Bool(*b),
+        Value::Null => Val::Null,
+        other => Val::Other(other),
+    })
+}
+
+/// One predicate of [`Filter::field_tests`]. Each requires a present
+/// field. Use the same comparisons, regexes and conversions as on rows.
+pub struct FieldTest<'a>(&'a Node);
+impl FieldTest<'_> {
+    #[must_use]
+    pub fn text(&self, value: &str) -> bool {
+        test(self.0, Val::Str(value.into()))
+    }
+    #[must_use]
+    pub fn integer(&self, value: i64) -> bool {
+        test(self.0, Val::Int(value.into()))
+    }
+    #[must_use]
+    pub fn json(&self, value: &Value) -> bool {
+        json_value(value).is_some_and(|v| test(self.0, v))
+    }
+}
 fn severity_rank(s: &str) -> Option<Severity> {
     Severity::parse(s).or_else(|| match s.to_ascii_lowercase().as_str() {
         "warn" => Some(Severity::Warning),
@@ -856,13 +903,19 @@ fn eval(node: &Node, rec: &Row) -> bool {
         Node::And(a, b) => eval(a, rec) && eval(b, rec),
         Node::Or(a, b) => eval(a, rec) || eval(b, rec),
         Node::Not(a) => !eval(a, rec),
-        Node::Exists(p) => get(rec, p).is_some(),
-        Node::Re(p, negate, re) => {
-            let Some(v) = get(rec, p) else {
-                return false;
-            };
-            let text = match v {
-                Val::Str(s) => s.into_owned(),
+        Node::Exists(p) | Node::Re(p, ..) | Node::Cmp(p, ..) | Node::In(p, ..) => {
+            get(rec, p).is_some_and(|value| test(node, value))
+        }
+    }
+}
+
+fn test(node: &Node, value: Val<'_>) -> bool {
+    match node {
+        Node::And(..) | Node::Or(..) | Node::Not(..) => unreachable!(),
+        Node::Exists(_) => true,
+        Node::Re(_, negate, re) => {
+            let text = match value {
+                Val::Str(s) => return re.is_match(&s) != *negate,
                 Val::Int(n) => n.to_string(),
                 Val::Num(n) => n.to_string(),
                 Val::Bool(b) => b.to_string(),
@@ -873,29 +926,21 @@ fn eval(node: &Node, rec: &Row) -> bool {
             re.is_match(&text) != *negate
         }
         Node::In(path, negate, lits) => {
-            let Some(value) = get(rec, path) else {
-                return false;
-            };
             let matched = lits
                 .iter()
                 .any(|lit| cmp_value(path, &value, lit) == Some(std::cmp::Ordering::Equal));
             matched != *negate
         }
-        Node::Cmp(path, op, lit) => {
-            let Some(value) = get(rec, path) else {
-                return false;
-            };
-            match cmp_value(path, &value, lit) {
-                Some(ord) => cmp_ord(*op, ord),
-                None => {
-                    if matches!((&value, lit), (Val::Level(_), Lit::Str(_))) {
-                        false
-                    } else {
-                        matches!(op, Op::Ne)
-                    }
+        Node::Cmp(path, op, lit) => match cmp_value(path, &value, lit) {
+            Some(ord) => cmp_ord(*op, ord),
+            None => {
+                if matches!((&value, lit), (Val::Level(_), Lit::Str(_))) {
+                    false
+                } else {
+                    matches!(op, Op::Ne)
                 }
             }
-        }
+        },
     }
 }
 

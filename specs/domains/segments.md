@@ -154,7 +154,9 @@ rebuilding their lines preserves their original positions. Aggregating
 projected fields preserves scan counts, missing groups, bucket boundaries
 and the order of numeric samples. Counting equal dictionary codes or
 integers together preserves the order of first occurrence and accounts
-for absent values separately.
+for absent values separately. Evaluating a conjunction on individual
+attribute columns uses the same comparisons and regular expressions as on
+rows. Every condition still requires a present value.
 
 Answer counts by service and level, with an optional time range, directly
 from trusted joint `(service, level, count)` block entries for blocks

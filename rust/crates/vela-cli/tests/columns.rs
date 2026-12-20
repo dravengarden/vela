@@ -842,6 +842,34 @@ fn projected_filters_and_aggregates_equal_the_original_rows() {
                 filtered_scan(&dir.0, &plan, &pace, &QuerySpec::default()).unwrap()
             ));
         }
+        // Compare dictionary keys, missing cells and distinct keys
+        // beyond the admission limit, also with a time bucket.
+        for (dim, metric, bucket) in [
+            ("word", "small", None),
+            ("field:word", "offset", Some(1500)),
+            ("offset", "mixed", None),
+            ("missing", "offset", None),
+            ("mixed", "offset", Some(999)),
+        ] {
+            for filter in [
+                None,
+                Some("fields.word =~ '^v[03]$' and fields.small >= -4"),
+            ] {
+                let spec = vela_fs::AggregateSpec {
+                    filter: QuerySpec {
+                        filter: filter.map(|expr| vela_core::Filter::parse(expr).unwrap()),
+                        ..QuerySpec::default()
+                    },
+                    group_by: vec![dim.into()],
+                    metric_field: Some(metric.into()),
+                    bucket_ms: bucket,
+                    top: 9,
+                };
+                let result = vela_fs::aggregate_dir(&dir.0, &spec).unwrap();
+                assert_eq!(result.scanned_records, 4600);
+                results.push(json!(result));
+            }
+        }
         for expression in [
             "fields.object.x >= 8 and not exists fields.rare.one",
             "msg =~ 'cart' or fields.status in [404,503]",
@@ -849,6 +877,9 @@ fn projected_filters_and_aggregates_equal_the_original_rows() {
             "level >= warning or fields.span_id = 'app'",
             "exists fields.event_name or exists fields.mixed.a.b",
             "fields.offset > -1300 and fields.offset < 1100",
+            "fields.word in ['v1','v2'] and fields.small < 1",
+            "exists fields.mixed and fields.mixed != 'x'",
+            "fields.object =~ '1' and fields.word !~ 'v0'",
         ] {
             let filter = QuerySpec {
                 filter: Some(vela_core::Filter::parse(expression).unwrap()),

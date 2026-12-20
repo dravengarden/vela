@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,17 @@ def unique(i):
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
 
-def ingest(old, root, rng, base, start, count):
+def nested(i):
+    """An object with an object, an array and an integer in it."""
+    def entry(key, value):
+        return otlp.ld(1, otlp.s(1, key) + otlp.ld(2, value))
+    inner = otlp.ld(6, entry("route", otlp.any_value(f"/item/{i % 6}")))
+    items = otlp.ld(5, b"".join(otlp.ld(1, otlp.any_value(v)) for v in ("x", i % 3)))
+    fields = entry("http", inner) + entry("list", items) + entry("n", otlp.any_value(i % 11))
+    return otlp.s(1, "doc") + otlp.ld(2, otlp.ld(6, fields))
+
+
+def ingest(old, root, rng, base, start, count, special):
     with server(root, sync="0s", binary=old, segment="8 MiB") as (_, port):
         with contextlib.closing(HTTPConnection(HOST, port, timeout=30)) as conn:
             for first in range(start, start+count, 512):
@@ -47,10 +58,20 @@ def ingest(old, root, rng, base, start, count):
                              ("shared", unique(i//9))]
                     if i % 7:
                         attrs.append(("optional", str(i) if i % 2 else i))
-                    logs.append(otlp.log_record(t, rng.choice(["info", "error"]),
-                                                f"event {i} {tag}", attrs, trace, span))
+                    attrs += [("ratio", rng.choice([0.5, -1.25, 1e300, i / 7])),
+                              ("flag", i % 5 == 0), ("mixed", [i % 4, str(i % 4), 0.5][i % 3])]
+                    if special and i % 3:
+                        attrs.append((special, f"own-{i % 8}"))
+                    trace, span = (trace, span) if i % 13 else (b"", b"")
+                    doc = nested(i) if i % 4 else None
+                    logs.append(otlp.log_record(t, rng.choice(["debug", "info", "warn", "error"]),
+                                                rng.choice(["", f"event {i} {tag}", "same text"]),
+                                                attrs, trace, span)
+                                + (otlp.ld(6, doc) if doc else b""))
+                    trace, span = (1+i//3).to_bytes(16), (1+i).to_bytes(8)
                     spans.append(otlp.span(trace, span, b"", "fetch " + tag, 2,
-                                           t, t+1200000, attrs))
+                                           t, t+1200000, attrs, i % 3)
+                                 + (otlp.ld(9, doc) if doc else b""))
                     labels = [("lane", str(i % 4))]
                     value += rng.randrange(10)
                     gauges.append(otlp.number_point(t, 0, rng.uniform(-50, 50), labels))
@@ -141,6 +162,57 @@ def expression(rng):
     return f"{outer}({inner})" if outer else inner
 
 
+NAMES = ["zone", "optional", "attempt", "ratio", "flag", "mixed", "doc", "doc.http.route",
+         "doc.n", "sequence", "event_name", "span_id", "absent", "duration_ms", "service.name"]
+
+
+def condition(rng, size, depth=0):
+    """A filter over any field, with all operators and types of constants."""
+    kind = rng.random()
+    if depth < 2 and kind < .4:
+        a, b = condition(rng, size, depth+1), condition(rng, size, depth+1)
+        return rng.choice([f"({a} and {b})", f"({a} or {b})", f"not ({a})"])
+    n = rng.randrange(size)
+    path = rng.choice([f'attributes["{rng.choice(NAMES)}"]', "attributes.doc.http.route",
+                       "msg", "level", "service", "code", "trace_id", "ts",
+                       'resource["service.name"]', "scope.name", "origin.epoch", "redaction.level"])
+    value = rng.choice([str(n), str(n % 5), "0.5", "-1.25", "true", f'"{n % 4}"', '"west"',
+                        '"error"', '"/item/3"', '""', f'"{1+n//3:032x}"', f'"{1+n:016X}"',
+                        '"own-3"', f'"event {n} east"', '"probe"', "null"])
+    if path == "level":
+        value = '"warn"'
+    if rng.random() < .15:
+        return f"{path} in [{value}, {rng.choice(['3', chr(34) + '東京' + chr(34)])}]"
+    if rng.random() < .2:
+        return f'{path} {rng.choice(["=~", "!~"])} "{rng.choice(["^e", "1", "west$", ".*", "/item/[1-3]"])}"'
+    return f"{path} {rng.choice(['=', '!=', '<', '<=', '>', '>='])} {value}"
+
+
+def scans(rng, stream, base, size, threads):
+    """Scans that can read just the columns they need."""
+    bounds = []
+    if rng.random() < .4:
+        at = base + rng.randrange(size)*500
+        bounds = ["--from", str(at), "--to", str(at + rng.choice([0, 500, 700000]))]
+    for _ in range(6):
+        dims = rng.sample(["level", "service", "code", "field:level", "field:code",
+                           "field:service", *NAMES], rng.randint(1, 3))
+        args = ["agg", "--dir", stream, "--group-by", ",".join(dims), "--top", "7"]
+        args += ["--metric-field", rng.choice(NAMES)] if rng.random() < .7 else []
+        args += ["--filter", condition(rng, size)] if rng.random() < .5 else []
+        args += ["--bucket", "5m"] if rng.random() < .2 else []
+        yield [*args, *bounds, *threads]
+    for _ in range(8):
+        args = ["query", "--dir", stream, "--limit", str(rng.choice([1, 20, 500]))]
+        args += ["--filter", condition(rng, size)] if rng.random() < .7 else []
+        args += ["--contains", rng.choice(["EAST", "own-", "/item/4", "same", "otel", "probe", "京",
+                                           "9", "vela-bench"])] if rng.random() < .5 else []
+        args += ["--where", f"{rng.choice(NAMES)}={rng.choice(['west', '3', 'true', '0.5'])}"
+                 ] if rng.random() < .3 else []
+        args += ["--level", rng.choice(["debug", "warn", "error"])] if rng.random() < .3 else []
+        yield [*args, *bounds, *threads]
+
+
 def questions(data, tmp, rng, base, size, old, external):
     threads = ["--profile", "performance", "--max-threads", str(rng.randint(1, 4))]
     i = rng.randrange(size)
@@ -162,6 +234,7 @@ def questions(data, tmp, rng, base, size, old, external):
                    f'attributes.request_id in ["{request_id(i)}", "absent"]', *threads]
             yield ["agg", "--dir", stream, "--group-by", rng.choice(["zone", "level,zone"]),
                    "--metric-field", "duration_ms", *threads]
+            yield from scans(rng, stream, base, size, threads)
         if not (data / signal).is_dir():
             continue
         # Values of many texts are compared in their stored form, but only by
@@ -237,6 +310,9 @@ def cycle(old, new, seed):
     rng = random.Random(seed)
     base = (int(time.time())-3600)*1000
     size = rng.randint(4200, 5200)
+    # Names that also exist outside of the attributes. Every second store has one.
+    special = random.Random(seed).choice([""]*5 + ["event_name", "span_id", "service",
+                                                   "legacy.code", "legacy.id"])
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         external = os.environ.get("STORE")
@@ -256,12 +332,13 @@ def cycle(old, new, seed):
             for binary, place in writers:
                 rng.setstate(state)
                 if phase == "active":
-                    ingest(binary, place, rng, base, 0, size)
+                    ingest(binary, place, rng, base, 0, size, special)
                 elif phase == "sealed":
                     seal(binary, place)
                 elif phase == "mixed":
-                    ingest(binary, place, rng, base, size, 200)
+                    ingest(binary, place, rng, base, size, 200, special)
             if phase == "damaged":
+                shutil.copytree(data, root / "clean")
                 damage(data, rng)
             # Include the new samples and trace IDs after reopening the store.
             rows = size + 200 if phase in ("mixed", "damaged") else size
@@ -274,12 +351,19 @@ def cycle(old, new, seed):
                 else:
                     after = read(new, args)
                 # Random windows can be empty, start before all samples or have
-                # one sample, and plans meet missing values and numbers. The
-                # quality of both answers is compared below.
-                silent = args[0] in ("metrics", "plan") and before[0] == 3
+                # one sample, plans meet missing values and numbers, and scans reach
+                # a limit. The quality of both answers is compared below.
+                silent = args[0] != "trace" and before[0] == 3
                 if not external and phase != "damaged" and before[0] != 0 and not silent:
                     raise AssertionError((seed, phase, args, before[1].get("reasons")))
                 diff = different(list(before), list(after))
+                if diff and phase == "damaged" and before[0] == 3:
+                    # NEW did not need the damaged column. Then its answer has
+                    # to be the one from before the damage.
+                    moved = [root / "clean" / a.relative_to(data) if isinstance(a, Path)
+                             and a.is_relative_to(data) else a for a in args]
+                    clean = json.dumps(read(old, moved)).replace(f"{root}/clean", str(data))
+                    diff = different(json.loads(clean), list(after))
                 if diff:
                     plan = (root / "plan.json").read_text() if args[0] == "plan" else ""
                     raise AssertionError((seed, phase, args, plan, diff))

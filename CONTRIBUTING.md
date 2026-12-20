@@ -83,6 +83,8 @@ Only OLD writes the temporary log, trace and metric stores. Both binaries
 read each store while active, after sealing, after further writes and with
 damaged columns. The comparison includes exit codes, coverage, reasons,
 array order and scan statistics. Only top-level `throttled_ms` is excluded.
+With damaged columns the new binary may also give the complete answer of the
+undamaged store, if it did not need the damaged column.
 Set `OWN=1` when the storage format differs: each binary then writes its own
 store from the same requests, and the damaged phase is left out.
 Set `STORE` to an existing data root to skip generation and damage entirely.

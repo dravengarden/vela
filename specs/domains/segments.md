@@ -89,6 +89,10 @@ any row. A reader finds a body only by this column, whatever the level of the
 record is, and reads a column of bodies only if a row that it needs is in it.
 Give the dictionary codes of both one common meaning before grouping by them.
 
+Reading selected rows still checks the full lengths of numeric byte planes,
+the row bounds of sparse attributes, and every dictionary code, including
+those after the last selected row.
+
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::every_block_decodes_alone_with_its_own_definitions`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::a_search_text_can_start_and_end_within_words`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::no_damage_to_the_index_changes_an_answer_or_panics`
@@ -99,6 +103,8 @@ Give the dictionary codes of both one common meaning before grouping by them.
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_are_dropped_before_the_index_is_omitted`
 - Verified-by: `test:rust/crates/vela-fs/src/col/shred.rs::any_lines_come_back_as_they_were`
 - Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::packed_comparisons_require_a_complete_valid_column`
+- Verified-by: `test:rust/crates/vela-fs/src/col/shred.rs::sparse_attributes_check_even_the_unselected_gaps_and_codes`
+- Verified-by: `test:rust/crates/vela-fs/src/col/pack.rs::a_numeric_prefix_still_checks_the_full_planes`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::no_footer_makes_a_reader_panic`
 - Verified-by: `test:rust/crates/vela-fs/src/col/fuse.rs::golden_vectors`
 - Verified-by: `test:rust/crates/vela-fs/src/col/token.rs::no_part_of_a_text_is_missed`

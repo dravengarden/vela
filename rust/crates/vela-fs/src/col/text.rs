@@ -461,6 +461,49 @@ fn read_codes(input: &mut Source<'_>, count: usize, size: usize) -> io::Result<V
     Ok(codes.into_iter().map(|code| code as u32).collect())
 }
 
+/// Check the whole dictionary, including codes of discarded rows, but
+/// keep only the codes that will actually be used.
+pub(super) fn selected_dictionary(
+    input: &mut Source<'_>,
+    count: usize,
+    selected: &[usize],
+) -> io::Result<Option<Texts>> {
+    if input.byte()? != DICTIONARY {
+        return Ok(None);
+    }
+    let size = usize::try_from(input.number()?).map_err(|_| damaged())?;
+    if size > count {
+        return Err(damaged());
+    }
+    let distinct = flat(read_nested(input, size, 1)?)?;
+    let Some((low, high)) = super::pack::small_planes(input, count)? else {
+        return Ok(None);
+    };
+    let codes = if high.is_empty() {
+        if low.iter().max().is_some_and(|&n| usize::from(n) >= size) {
+            return Err(damaged());
+        }
+        selected.iter().map(|&i| u32::from(low[i])).collect()
+    } else {
+        let most = low
+            .iter()
+            .zip(high)
+            .map(|(&lo, &hi)| u16::from_le_bytes([lo, hi]))
+            .max();
+        if most.is_some_and(|n| usize::from(n) >= size) {
+            return Err(damaged());
+        }
+        selected
+            .iter()
+            .map(|&i| u32::from(u16::from_le_bytes([low[i], high[i]])))
+            .collect()
+    };
+    Ok(Some(Texts {
+        distinct,
+        codes: Some(codes),
+    }))
+}
+
 /// Fixed-width lowercase hexadecimal strings, possibly dictionary coded.
 struct Packed<'a> {
     width: usize,

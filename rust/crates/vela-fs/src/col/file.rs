@@ -981,7 +981,8 @@ impl Reader {
                 let base = base.and_then(|id| shred::find(&out, id).or(shred::find(known, id)));
                 let names = footer.names.len();
                 let column = if let Some(rows) = selected
-                    && let Some(column) = shred::selected_hex(id, &streams, parts.rows, rows)?
+                    && let Some(column) =
+                        shred::selected(id, &streams, parts.rows, rows, base, names)?
                 {
                     column
                 } else {

@@ -249,11 +249,44 @@ fn pack_bits(numbers: impl Iterator<Item = u64>, count: usize, width: u32) -> Ve
     out
 }
 
+/// Borrow one or two byte planes with no transform or offset. A caller
+/// that gets None must restart with the ordinary decoder.
+pub(super) fn small_planes<'a>(
+    input: &mut Source<'a>,
+    count: usize,
+) -> io::Result<Option<(&'a [u8], &'a [u8])>> {
+    if input.byte()? != PLANES || input.number()? != 0 {
+        return Ok(None);
+    }
+    let width = input.byte()?;
+    if !(1..=16).contains(&width) {
+        return Ok(None);
+    }
+    input.charge(count.checked_mul(8).ok_or_else(damaged)?)?;
+    let low = input.blob()?;
+    let high = if width > 8 { input.blob()? } else { &[] };
+    if low.len() != count || (width > 8 && high.len() != count) {
+        return Err(damaged());
+    }
+    Ok(Some((low, high)))
+}
+
 /// `count` numbers that [`numbers`] stored.
 pub(crate) fn read_numbers(
     input: &mut Source<'_>,
     count: usize,
     base: Option<&[u64]>,
+) -> io::Result<Vec<u64>> {
+    read_prefix(input, count, base, count)
+}
+
+/// Delta coding needs every earlier value. Read and check every plane but
+/// only combine the bytes up to the last row that can be observed.
+pub(super) fn read_prefix(
+    input: &mut Source<'_>,
+    count: usize,
+    base: Option<&[u64]>,
+    end: usize,
 ) -> io::Result<Vec<u64>> {
     let flags = input.byte()?;
     let transform = flags & !PLANES;
@@ -282,7 +315,8 @@ pub(crate) fn read_numbers(
         if low.len() != count {
             return Err(damaged());
         }
-        let mut all = vec![0_u64; count];
+        let mut all = Vec::with_capacity(count);
+        all.resize(end, 0_u64);
         if width <= 8 {
             for (slot, &n) in all.iter_mut().zip(low) {
                 *slot = least.wrapping_add(u64::from(n));
@@ -298,7 +332,8 @@ pub(crate) fn read_numbers(
         }
         all
     } else {
-        let mut all = vec![0_u64; count];
+        let mut all = Vec::with_capacity(count);
+        all.resize(end, 0_u64);
         for plane in 0..width.div_ceil(8) {
             let bytes = input.blob()?;
             if bytes.len() != count {
@@ -316,7 +351,7 @@ pub(crate) fn read_numbers(
     match transform {
         DELTA => {
             all[0] = first;
-            for at in 1..count {
+            for at in 1..all.len() {
                 all[at] = all[at - 1].wrapping_add(unzigzag(all[at]) as u64);
             }
         }
@@ -328,6 +363,7 @@ pub(crate) fn read_numbers(
         }
         _ => {}
     }
+    all.resize(count, 0);
     Ok(all)
 }
 
@@ -447,6 +483,38 @@ mod tests {
         // Planes pay off only once they are compressed.
         let stored = |stream: &Vec<u8>| zstd::bulk::compress(stream, 3).unwrap().len();
         streams.iter().map(stored).sum()
+    }
+
+    #[test]
+    fn a_numeric_prefix_still_checks_the_full_planes() {
+        for transform in [0, DELTA, BASED] {
+            for width in [8_u8, 16, 32, 64] {
+                let mut out = Sink::default();
+                out.byte(PLANES | transform);
+                if transform == DELTA {
+                    out.number(u64::MAX);
+                }
+                out.number(13);
+                out.byte(width);
+                for plane in 0..width / 8 {
+                    out.blob((0..1024).map(|i| (i as u8).wrapping_add(plane)).collect());
+                }
+                let mut streams = out.into_streams();
+                let base = [123_u64; 1024];
+                let read = |streams: &[Vec<u8>], end| {
+                    let mut input = Source::new(streams)?;
+                    let values = read_prefix(&mut input, 1024, Some(&base), end)?;
+                    input.finish()?;
+                    io::Result::Ok(values)
+                };
+                let all = read(&streams, 1024).unwrap();
+                for end in [1, 17, 999] {
+                    assert_eq!(read(&streams, end).unwrap()[..end], all[..end]);
+                }
+                streams.last_mut().unwrap().pop();
+                assert!(read(&streams, 1).is_err());
+            }
+        }
     }
 
     #[test]

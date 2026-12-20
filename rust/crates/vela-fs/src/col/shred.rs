@@ -1174,29 +1174,220 @@ pub(crate) enum Column {
     Rest(Rest),
 }
 
-/// For a sparse line selection, expand only the requested span ids.
-pub(super) fn selected_hex(
+type Ranges = Vec<(u32, std::ops::Range<usize>)>;
+
+fn rest_ranges(
+    input_ref: &mut Source<'_>,
+    rows: usize,
+    names: usize,
+) -> io::Result<(Ranges, usize)> {
+    let count = input_ref.number()?;
+    let mut ranges = Vec::new();
+    let mut total = 0_usize;
+    for _ in 0..count {
+        let (name, uses) = (input_ref.number()?, input_ref.number()?);
+        if name >= names as u64 || uses > rows as u64 {
+            return Err(damaged());
+        }
+        let start = total;
+        total += uses as usize;
+        ranges.push((name as u32, start..total));
+    }
+    Ok((ranges, total))
+}
+
+/// Rare attributes are stored name by name. With byte gaps, the sum of
+/// gaps plus the number of entries is one past the last row. This checks
+/// the entire increasing sequence even when the search stops early.
+fn selected_rest(
+    input: &mut Source<'_>,
+    rows: usize,
+    selected: &[u32],
+    names: usize,
+) -> io::Result<Option<Rest>> {
+    let (mut ranges, total) = rest_ranges(input, rows, names)?;
+    let Some((gaps, [])) = super::pack::small_planes(input, total)? else {
+        return Ok(None);
+    };
+    let mut kept = Vec::new();
+    let mut indices = Vec::new();
+    for (_, range) in &mut ranges {
+        let group = &gaps[range.clone()];
+        let sum: u32 = group.iter().map(|&g| u32::from(g)).sum();
+        if sum as usize + group.len() > rows {
+            return Err(damaged());
+        }
+        let start = kept.len();
+        let mut wanted = selected.iter().copied().peekable();
+        let mut next = 0;
+        for (at, &gap) in group.iter().enumerate() {
+            let row = next + u32::from(gap);
+            while wanted.next_if(|&r| r < row).is_some() {}
+            if wanted.peek().is_none() {
+                break;
+            }
+            if wanted.next_if_eq(&row).is_some() {
+                indices.push(range.start + at);
+                kept.push(row);
+            }
+            next = row + 1;
+        }
+        *range = start..kept.len();
+    }
+    // Texts and booleans need only one dictionary. Count the texts up to
+    // each selected value instead of building a position for every value.
+    let mut text_indices = Vec::new();
+    let mut places = Vec::with_capacity(indices.len());
+    let count = match input.byte()? {
+        0 => {
+            for (at, &index) in indices.iter().enumerate() {
+                places.push((0, at as u32));
+                text_indices.push(index);
+            }
+            total
+        }
+        u8::MAX => {
+            let kinds = input.blob()?;
+            if kinds.len() != total {
+                return Err(damaged());
+            }
+            input.charge(total * 8)?;
+            let invalid = kinds
+                .iter()
+                .fold(0_u8, |bad, &k| bad | u8::from(!matches!(k, 0 | 2 | 3)));
+            if invalid != 0 {
+                return Ok(None);
+            }
+            let texts =
+                |slice: &[u8]| slice.iter().map(|&k| u32::from(k == 0)).sum::<u32>() as usize;
+            let mut count = 0;
+            let mut start = 0;
+            for index in indices {
+                count += texts(&kinds[start..index]);
+                start = index;
+                let kind = kinds[index];
+                places.push((kind, text_indices.len() as u32));
+                if kind == 0 {
+                    text_indices.push(count);
+                }
+            }
+            count + texts(&kinds[start..])
+        }
+        _ => return Ok(None),
+    };
+    if count == 0 || input.byte()? != 0 {
+        return Ok(None);
+    }
+    let Some(plain) = super::text::selected_dictionary(input, count, &text_indices)? else {
+        return Ok(None);
+    };
+    Ok(Some(Rest {
+        names: ranges,
+        rows: kept,
+        values: Values {
+            kinds: Err(places),
+            plain: Some(plain),
+            near: None,
+            ints: Vec::new(),
+            other: None,
+        },
+    }))
+}
+
+/// Used only by the line writer, which never observes unselected records.
+pub(super) fn selected(
     id: ColumnId,
     streams: &[Vec<u8>],
     rows: usize,
     selected: &[u32],
+    base: Option<&Column>,
+    names: usize,
 ) -> io::Result<Option<Column>> {
-    if id.0 != Part::Span {
-        return Ok(None);
-    }
-    let mut input = Source::new(streams)?;
-    let (places, count) = Places::read(&mut input, rows)?;
-    let positions = selected.iter().filter_map(|&row| places.get(row as usize));
-    let Some(texts) = super::text::selected_hex(&mut input, count, positions)? else {
+    let Some(&last) = selected.last() else {
         return Ok(None);
     };
+    let end = last as usize + 1;
+    let mut input = Source::new(streams)?;
+    let times = match base {
+        Some(Column::Numbers(times)) => Some(&times[..]),
+        _ => None,
+    };
+    let column = match id.0 {
+        Part::Rest => {
+            let Some(rest) = selected_rest(&mut input, rows, selected, names)? else {
+                return Ok(None);
+            };
+            Column::Rest(rest)
+        }
+        Part::Time | Part::Received => {
+            Column::Numbers(super::pack::read_prefix(&mut input, rows, times, end)?)
+        }
+        Part::Definition | Part::Severity | Part::Attribute => {
+            input.charge(rows)?;
+            if input.byte()? != 1 {
+                return Ok(None);
+            }
+            if id.0 == Part::Attribute {
+                if input.byte()? != 0 {
+                    return Ok(None);
+                }
+                let (plain, near) = match input.byte()? {
+                    1 if times.is_some() => (
+                        None,
+                        Some(super::pack::read_prefix(&mut input, rows, times, end)?),
+                    ),
+                    0 => {
+                        let Some(texts) = super::text::selected_hex(
+                            &mut input,
+                            rows,
+                            selected.iter().map(|&r| r as usize),
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        (Some(texts), None)
+                    }
+                    _ => return Ok(None),
+                };
+                let places = if near.is_some() {
+                    Places::All
+                } else {
+                    Places::of(rows, selected, 0)
+                };
+                Column::Values(
+                    places,
+                    Values {
+                        kinds: Ok(0),
+                        plain,
+                        near,
+                        ints: Vec::new(),
+                        other: None,
+                    },
+                )
+            } else {
+                Column::Optional(
+                    Places::All,
+                    super::pack::read_prefix(&mut input, rows, None, end)?,
+                )
+            }
+        }
+        Part::Span => {
+            let (places, count) = Places::read(&mut input, rows)?;
+            let positions = selected.iter().filter_map(|&row| places.get(row as usize));
+            let Some(texts) = super::text::selected_hex(&mut input, count, positions)? else {
+                return Ok(None);
+            };
+            let present: Vec<_> = selected
+                .iter()
+                .copied()
+                .filter(|&row| places.get(row as usize).is_some())
+                .collect();
+            Column::Texts(Places::of(rows, &present, 0), texts)
+        }
+        _ => return Ok(None),
+    };
     input.finish()?;
-    let present: Vec<_> = selected
-        .iter()
-        .copied()
-        .filter(|&row| places.get(row as usize).is_some())
-        .collect();
-    Ok(Some(Column::Texts(Places::of(rows, &present, 0), texts)))
+    Ok(Some(column))
 }
 
 /// Only a present string in every row can bypass missing and invalid policies.
@@ -1308,18 +1499,7 @@ pub(crate) fn decode(
         }
         Part::HasSpan => Column::Bits(read_bits(input_ref, rows)?),
         Part::Rest => {
-            let count = input_ref.number()?;
-            let mut ranges = Vec::new();
-            let mut total = 0_usize;
-            for _ in 0..count {
-                let (name, uses) = (input_ref.number()?, input_ref.number()?);
-                if name >= names as u64 || uses > rows as u64 {
-                    return Err(damaged());
-                }
-                let start = total;
-                total += uses as usize;
-                ranges.push((name as u32, start..total));
-            }
+            let (ranges, total) = rest_ranges(input_ref, rows, names)?;
             let gaps = read_numbers(input_ref, total, None)?;
             let mut all = vec![0_u32; total];
             for (_, range) in &ranges {
@@ -1732,6 +1912,70 @@ pub(crate) fn round_trip(text: &[u8]) -> (Vec<Encoded>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_attributes_check_even_the_unselected_gaps_and_codes() {
+        // Two names, each present in every other row. The last gap
+        // and code are both outside the selection.
+        let mut out = Sink::default();
+        out.number(2);
+        for name in 0..2 {
+            out.number(name);
+            out.number(512);
+        }
+        out.main.extend([4, 0, 1]); // One byte plane of gaps.
+        out.blob(vec![1; 1024]);
+        out.byte(u8::MAX);
+        let kinds: Vec<_> = (0..1024)
+            .map(|i| match i % 17 {
+                1 => 2,
+                4 => 3,
+                _ => 0,
+            })
+            .collect();
+        let count = memchr::memchr_iter(0, &kinds).count();
+        out.blob(kinds);
+        out.main.extend([0, 1]); // Text dictionary.
+        let dictionary: Vec<_> = (0..300).map(|i| format!("value-{i}")).collect();
+        out.number(dictionary.len() as u64);
+        texts(
+            &mut out,
+            &dictionary.iter().map(String::as_bytes).collect::<Vec<_>>(),
+        );
+        out.main.extend([4, 0, 9]); // Two byte planes of codes.
+        let codes = (0..count).map(|i| (i * 97 % 300) as u16);
+        out.blob(codes.clone().map(|code| code as u8).collect());
+        out.blob(codes.map(|code| (code >> 8) as u8).collect());
+        let streams = out.into_streams();
+        let id = (Part::Rest, 0);
+        let rows = [0, 1, 3, 9, 16, 17, 97, 513];
+        let full = |data: &[Vec<u8>]| decode(id, data, 1024, 1024, None, 2);
+        let sparse = |data: &[Vec<u8>]| selected(id, data, 1024, &rows, None, 2);
+        let Column::Rest(all) = full(&streams).unwrap() else {
+            panic!()
+        };
+        let Some(Column::Rest(some)) = sparse(&streams).unwrap() else {
+            panic!()
+        };
+        for ((_, range), (_, kept)) in all.names.iter().zip(&some.names) {
+            let expected: Vec<_> = range
+                .clone()
+                .filter(|&i| rows.contains(&all.rows[i]))
+                .map(|i| (all.rows[i], all.values.get(i)))
+                .collect();
+            let got: Vec<_> = kept
+                .clone()
+                .map(|i| (some.rows[i], some.values.get(i)))
+                .collect();
+            assert_eq!(got, expected);
+        }
+        for stream in [1, streams.len() - 1] {
+            let mut bad = streams.clone();
+            *bad[stream].last_mut().unwrap() = 255;
+            assert!(full(&bad).is_err());
+            assert!(sparse(&bad).is_err());
+        }
+    }
 
     #[test]
     fn any_lines_come_back_as_they_were() {

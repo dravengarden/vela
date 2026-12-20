@@ -391,7 +391,7 @@ mod tests {
     fn numbers_round_trip() {
         let mut state = 7_u64;
         let mut random = || {
-            state = crate::bloom::splitmix64(state);
+            state = crate::col::fuse::splitmix64(state);
             state
         };
         for count in [0, 1, 2, 3, 7, 8, 9, 17, 100, 5_000] {

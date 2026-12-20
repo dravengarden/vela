@@ -1,5 +1,5 @@
 use super::*;
-use crate::layout::{active_name, col_name, idx_name, seg_name};
+use crate::layout::{active_name, col_name, idx_name};
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::Write;
@@ -173,18 +173,20 @@ fn recovery_handles_every_interrupted_compression_step() {
         }
         let active = dir.join(active_name(1));
         let raw = fs::read(&active).expect("active");
-        let seg = dir.join(seg_name(1));
-        let compressed = zstd::encode_all(&raw[..], 3).expect("compress");
+        let seg = dir.join(col_name(1));
+        let copy = TempDir::new(&format!("recover.copy.{step}"));
+        let lines: Vec<_> = raw.lines().map(Result::unwrap).collect();
+        sealed(&copy.0, 1, &lines);
+        let publish = |name: String| fs::copy(copy.0.join(&name), dir.join(&name)).expect("copy");
         match step {
             // Crash while writing the temporary segment.
-            0 => fs::write(dir.join(format!("{}.tmp", seg_name(1))), b"partial").expect("tmp"),
+            0 => fs::write(dir.join(format!("{}.tmp", col_name(1))), b"partial").expect("tmp"),
             // Crash after the segment rename, before the index.
-            1 => fs::write(&seg, &compressed).expect("seg"),
+            1 => drop(publish(col_name(1))),
             // Crash after the index, before the active file was removed.
             2 => {
-                fs::write(&seg, &compressed).expect("seg");
-                let meta = store::tests_summarize(&raw, &seg);
-                atomic_write_json(&dir.join(idx_name(1)), &meta).expect("idx");
+                publish(col_name(1));
+                publish(idx_name(1));
             }
             // Crash mid-write: a torn last line in the active file.
             _ => {
@@ -203,10 +205,9 @@ fn recovery_handles_every_interrupted_compression_step() {
         // rotation that a size or age trigger would cause.
         store.maintain_report(T0, true).expect("maintain");
         assert_eq!(all_ids(dir).len(), 20, "step {step} after recovery");
-        assert!(!dir.join(format!("{}.tmp", seg_name(1))).exists());
+        assert!(!dir.join(format!("{}.tmp", col_name(1))).exists());
         assert!(!active.exists(), "step {step}: finished file compressed");
-        let sealed = seg.exists() || dir.join(col_name(1)).exists();
-        assert!(sealed && dir.join(idx_name(1)).exists());
+        assert!(seg.exists() && dir.join(idx_name(1)).exists());
     }
 }
 
@@ -237,7 +238,7 @@ fn interrupted_retention_does_not_resurrect_expired_data() {
 fn retention_reclaims_a_raw_backlog_but_keeps_the_newest_file() {
     let tmp = TempDir::new("backlog");
     let dir = &tmp.0;
-    fs::create_dir_all(dir).expect("dir");
+    crate::format::make_stream(dir);
     let mut line = Vec::new();
     serde_json::to_writer(&mut line, &rec(1, T0)).expect("ser");
     line.push(b'\n');
@@ -265,18 +266,22 @@ fn retention_reads_an_unchanged_segment_only_once() {
         store.rotate_now(T0).expect("rotate");
     }
     drop(store);
-    let reads = |policy: &Policy, now: u64| {
-        let before = crate::TAGS_COMPUTED.get();
-        let removed = store::retain(dir, policy, now).expect("retain");
-        (removed, crate::TAGS_COMPUTED.get() - before)
+    // Trust reads no column, so it does not matter that these are damaged.
+    let damage_columns = |n: u64| {
+        let seg = dir.join(col_name(n));
+        let mut bytes = fs::read(&seg).unwrap();
+        let (at, len) = crate::col::file::places_of_columns(&seg)[0][0];
+        bytes[at + len / 2] ^= 1;
+        fs::write(&seg, &bytes).unwrap();
     };
+    (1..=6).for_each(damage_columns);
+    let retain = |policy: &Policy, now: u64| store::retain(dir, policy, now).expect("retain");
     let keep = Policy::default();
-    // A version 7 index is trusted from the seal trailer of its payload.
-    assert_eq!(reads(&keep, T0), ((0, 0), 0));
-    assert_eq!(reads(&keep, T0), ((0, 0), 0), "nothing changed");
+    assert_eq!(retain(&keep, T0), (0, 0));
+    assert_eq!(retain(&keep, T0), (0, 0), "nothing changed");
 
     let now = T0 + 2500 + keep.retain_seconds * 1000;
-    assert_eq!(reads(&keep, now), ((3, 0), 0));
+    assert_eq!(retain(&keep, now), (3, 0));
 
     // Damage is noticed, and a damaged segment is never removed.
     let damaged = dir.join(col_name(4));
@@ -284,72 +289,140 @@ fn retention_reads_an_unchanged_segment_only_once() {
     let file = File::options().write(true).open(&damaged).expect("open");
     file.set_len(len / 2).expect("truncate");
     let later = now + 60_000;
-    assert_eq!(reads(&keep, later).0, (2, 0));
+    assert_eq!(retain(&keep, later), (2, 0));
     assert!(damaged.exists());
 }
 
+/// Files of a stream with their contents, and when they were changed.
+fn contents(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {
+    let entries = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let mut all: Vec<_> = entries
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let changed = path.metadata().unwrap().modified().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            (path, changed, bytes)
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// Every way to read or own `dir` refuses it, and leaves it as it is.
+fn assert_refused(dir: &Path) {
+    let before = contents(dir);
+    let refused = |error: FsError| {
+        assert!(
+            matches!(&error, FsError::UnsupportedFormat(of) if of == dir),
+            "{error}"
+        );
+        assert!(error.to_string().contains(dir.to_str().unwrap()));
+    };
+    let spec = QuerySpec::default();
+    refused(check_stream(dir).unwrap_err());
+    refused(LogFsStore::open(dir, None).err().unwrap());
+    refused(LogFsStore::open(dir, Some(small_policy())).err().unwrap());
+    let options = WriterOptions::default();
+    refused(AsyncLogWriter::open(dir, None, &options).err().unwrap());
+    refused(maintain_dir(dir, Some(small_policy()), T0, true).unwrap_err());
+    refused(query_dir_report(dir, &spec).unwrap_err());
+    refused(tail_dir(dir, 5, &interactive()).unwrap_err());
+    refused(aggregate_dir(dir, &AggregateSpec::default()).unwrap_err());
+    refused(stats_dir(dir).unwrap_err());
+    refused(verify_dir(dir, &compute::fast()).unwrap_err());
+    let pace = compute::fast();
+    refused(compute::filtered_history(dir, 0, &pace, &spec, |_, _, _| ()).unwrap_err());
+    assert_eq!(contents(dir), before);
+}
+
+/// The layouts of the versions before this one, and a newer one.
 #[test]
 fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
-    let tmp = TempDir::new("legacy");
-    let dir = &tmp.0;
-    fs::create_dir_all(dir).expect("dir");
-    let mut lines = Vec::new();
-    for i in 0..5 {
-        serde_json::to_writer(&mut lines, &rec(i, T0)).expect("ser");
-        lines.push(b'\n');
-    }
-    let base = "seg-0000000000000001-0000000000000002-0000";
-    fs::write(
-        dir.join(format!("{base}.jsonl.zst")),
-        zstd::encode_all(&lines[..], 3).expect("z"),
-    )
-    .expect("seg");
-    let meta = SegmentMeta {
-        version: 1,
-        // A hostile or stale `file` field must be ignored.
-        file: "../../etc/passwd".into(),
-        min_ts_ms: T0,
-        max_ts_ms: T0 + 4000,
-        record_count: 5,
-        raw_bytes: lines.len() as u64,
-        compressed_bytes: 10,
-        level_counts: BTreeMap::new(),
-        services: vec!["alpha".into()],
-        has_traces: false,
-        has_spans: false,
-        has_codes: false,
-        trace_bloom: None,
-        span_bloom: None,
-        code_bloom: None,
-        search: None,
-        payload_tag: None,
-        seal: None,
-        frames: None,
-        format: None,
-        counts: Vec::new(),
-        raw_prefix_sha256: None,
-        raw_prefix_len: None,
-        footer_sha256: None,
-        blocks: None,
-        meta_checksum: None,
-        catalog: None,
+    let policy = serde_json::to_string(&small_policy()).unwrap();
+    let line = serde_json::to_string(&rec(1, T0)).unwrap() + "\n";
+    let old = "seg-0000000000000001-0000000000000002-0000";
+    let with_format = |format: serde_json::Value| {
+        let mut policy = serde_json::to_value(small_policy()).unwrap();
+        policy["format"] = format;
+        policy.to_string()
     };
-    atomic_write_json(&dir.join(format!("{base}.meta.json")), &meta).expect("meta");
-    let mut active = Vec::new();
-    serde_json::to_writer(&mut active, &rec(5, T0)).expect("ser");
-    active.extend_from_slice(b"\n{\"partial");
-    fs::write(dir.join("active.jsonl"), active).expect("active");
-    // Legacy (0.1) directories are read-only: readable, never owned or maintained.
-    assert_eq!(all_ids(dir).len(), 6);
-    assert!(matches!(
-        LogFsStore::open(dir, None),
-        Err(FsError::LegacyLayout)
-    ));
-    assert!(matches!(
-        maintain_dir(dir, None, T0, true),
-        Err(FsError::LegacyLayout)
-    ));
-    assert!(dir.join(format!("{base}.jsonl.zst")).exists());
+    for (n, files) in [
+        vec![("active.jsonl".to_owned(), None)],
+        vec![
+            (format!("{old}.jsonl.zst"), None),
+            (format!("{old}.meta.json"), None),
+            (active_name(1), None),
+        ],
+        vec![(active_name(1), Some(policy.clone()))],
+        vec![("seg-00000000000000000001.jsonl.zst".into(), Some(policy))],
+        vec![(col_name(1), Some(with_format(json!(1))))],
+        vec![(idx_name(1), Some(with_format(json!(3))))],
+        vec![(active_name(1), Some(with_format(json!("2"))))],
+        vec![("seg-00000000000000000001.blocks".into(), None)],
+        // A damaged policy cannot say which format it is.
+        vec![(active_name(1), Some("{\"format\": 2".into()))],
+        vec![(active_name(1), Some(String::new()))],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tmp = TempDir::new(&format!("legacy-{n}"));
+        fs::create_dir_all(&tmp.0).unwrap();
+        for (name, policy) in files {
+            fs::write(tmp.0.join(name), &line).unwrap();
+            if let Some(policy) = policy {
+                fs::write(tmp.0.join(POLICY_FILE), policy).unwrap();
+            }
+        }
+        assert_refused(&tmp.0);
+    }
+
+    // The name of a segment is not taken from its index.
+    let tmp = TempDir::new("hostile");
+    let dir = &tmp.0;
+    let mut meta = sealed(dir, 1, &[line.trim().to_owned()]);
+    meta.file = "../../etc/passwd".into();
+    meta.meta_checksum = Some(meta.compute_meta_checksum());
+    atomic_write_json(&dir.join(idx_name(1)), &meta).expect("meta");
+    assert_eq!(
+        meta.trust_for(&dir.join(col_name(1))),
+        MetaTrust::IntegrityMismatch
+    );
+    let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
+    assert_eq!((report.records.len(), report.unreadable), (1, 1));
+}
+
+/// A crash while a stream is created leaves a directory with a lock or a policy
+/// at most. The next owner starts with it, whatever the policy says.
+#[test]
+fn a_stream_without_records_starts_with_this_format() {
+    let older = serde_json::to_string(&small_policy()).unwrap();
+    for (n, policy) in [None, Some(older), Some("{".into())]
+        .into_iter()
+        .enumerate()
+    {
+        let tmp = TempDir::new(&format!("new-{n}"));
+        let dir = &tmp.0;
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("owner.lock"), "").unwrap();
+        if let Some(policy) = policy {
+            fs::write(dir.join(POLICY_FILE), policy).unwrap();
+        }
+        assert!(all_ids(dir).is_empty());
+        let mut store = LogFsStore::open(dir, Some(small_policy())).expect("open");
+        store.write_legacy_row(&rec(1, T0)).expect("write");
+        drop(store);
+        assert_eq!(all_ids(dir).len(), 1);
+        let stored = fs::read_to_string(dir.join(POLICY_FILE)).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored["format"], json!(2));
+        // Another policy keeps the format.
+        drop(LogFsStore::open(dir, Some(Policy::default())).expect("reopen"));
+        check_stream(dir).unwrap();
+        assert_eq!(all_ids(dir).len(), 1);
+    }
 }
 
 #[test]
@@ -621,7 +694,7 @@ fn definitions_are_reemitted_per_file_after_rotation_and_reuse() {
 fn legacy_rows_and_records_mix_in_one_file() {
     let tmp = TempDir::new("mix");
     let dir = &tmp.0;
-    fs::create_dir_all(dir).expect("mkdir");
+    crate::format::make_stream(dir);
     let mut f = File::create(dir.join(active_name(1))).expect("create");
     writeln!(f, "{}", serde_json::to_string(&rec(0, T0)).expect("json")).expect("w");
     writeln!(
@@ -1107,11 +1180,11 @@ fn eviction_retires_duplicate_raw_generation_without_resurrection() {
         .to_str()
         .unwrap()
         .to_owned();
-    // Simulate a crash that left the exact uncompressed `active-1.jsonl` alongside `seg-1.jsonl.zst`+`seg-1.idx.json`.
+    // Simulate a crash that left the exact uncompressed `active-1.jsonl` alongside `seg-1.col`+`seg-1.idx.json`.
     let raw_dup = dir.join(active_name(1));
     let mut decompressed = Vec::new();
     std::io::Read::read_to_end(
-        &mut crate::unverified_text(&dir.join(&seg_name), |file| Box::new(file)).unwrap(),
+        &mut crate::col::file::unverified_text(&dir.join(&seg_name)).unwrap(),
         &mut decompressed,
     )
     .expect("decompress seg");
@@ -1233,8 +1306,8 @@ fn len_sidecar_bounds_committed_prefix_and_prevents_reopen() {
         writeln!(f, "{tail_line}").unwrap();
     }
     fs::write(
-        dir.0.join(format!("{}.len", active_name(1))),
-        committed_len.to_string(),
+        layout::committed_len_path(&active_path),
+        layout::encode_committed_len_slot(committed_len),
     )
     .unwrap();
 
@@ -1301,7 +1374,7 @@ fn sealed_raw_eviction_never_unlinks_live_active_file() {
 #[test]
 fn corrupt_vela_def_raw_line_blocks_compression_and_reports_unreadable() {
     let tmp = TempDir::new("corrupt_def");
-    fs::create_dir_all(&tmp.0).unwrap();
+    crate::format::make_stream(&tmp.0);
     let raw_path = tmp.0.join("active-00000000000000000001.jsonl");
     let good = serde_json::to_string(&rec(1, T0)).unwrap();
     // Malformed line containing `"vela_def"` must NOT be exempted as a valid definition (R7#8).
@@ -1716,11 +1789,11 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_vela_unit() {
         "legacy v1 interval with ambiguous vela.unit must downgrade to Partial"
     );
 
-    // v4 Bloom index & raw-byte prefilter: trace_id query prunes non-matching cold segments and
+    // Filters & raw-byte prefilter: trace_id query prunes non-matching cold segments and
     // returns exact matches via both `==` and `in (...)`.
-    let bdir = dir.join("bloom-trace");
+    let bdir = dir.join("by-trace");
     let bw = AsyncLogWriter::open(&bdir, Some(Policy::default()), &WriterOptions::default())
-        .expect("open bloom");
+        .expect("open trace");
     let target_tid = "abcdef0123456789abcdef0123456789";
     let _ = bw.write_batch_sync(&[(
         Arc::clone(&def),
@@ -1744,7 +1817,7 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_vela_unit() {
     assert!(bw.force_rotate_and_compress());
     drop(bw);
 
-    let agg_bloom = aggregate_dir(
+    let agg_trace = aggregate_dir(
         &bdir,
         &AggregateSpec {
             filter: QuerySpec {
@@ -1759,14 +1832,14 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_vela_unit() {
             ..AggregateSpec::default()
         },
     )
-    .expect("agg bloom");
-    assert_eq!(agg_bloom.matched_records, 1);
+    .expect("agg trace");
+    assert_eq!(agg_trace.matched_records, 1);
     assert_eq!(
-        agg_bloom.segments_pruned, 1,
-        "non-matching cold segment must be pruned by v4 trace_bloom"
+        agg_trace.segments_pruned, 1,
+        "a segment without the trace must be pruned"
     );
 
-    // R11#4: `--contains` must still match attributes inherited from `def` lines on v4 cold segments.
+    // R11#4: `--contains` must still match attributes inherited from `def` lines on cold segments.
     let res_def = vela_core::Resource::service("svc-def-contains")
         .attr("deployment.region", "eu-west-unique-needle")
         .definition();
@@ -1803,7 +1876,7 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_vela_unit() {
         "def attribute needle must match after compression"
     );
 
-    // R11#13: empty `event_name == ""` must NOT be pruned by v4 presence/Bloom flags.
+    // R11#13: empty `event_name == ""` must NOT be pruned by presence flags.
     let empty_ev_hit = query_dir_report(
         &rdir,
         &QuerySpec {
@@ -1815,21 +1888,21 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_vela_unit() {
     assert_eq!(
         empty_ev_hit.records.len(),
         1,
-        "empty event_name must survive v4 index"
+        "empty event_name must survive the index"
     );
 
-    // R11#6: corrupting `trace_bloom` to wrong JSON type in sidecar must NOT hide the segment.
+    // R11#6: a member of the wrong JSON type in the sidecar must NOT hide the segment.
     let idx_path = rdir.join("seg-00000000000000000001.idx.json");
     let mut idx_val: serde_json::Value =
         serde_json::from_slice(&fs::read(&idx_path).unwrap()).unwrap();
-    idx_val["trace_bloom"] = serde_json::json!(12345);
+    idx_val["services"] = serde_json::json!(12345);
     fs::write(&idx_path, serde_json::to_vec(&idx_val).unwrap()).unwrap();
-    let corrupt_bloom_hit =
-        query_dir_report(&rdir, &QuerySpec::default()).expect("read corrupt bloom");
+    let corrupt_index_hit =
+        query_dir_report(&rdir, &QuerySpec::default()).expect("read corrupt index");
     assert_eq!(
-        corrupt_bloom_hit.records.len(),
+        corrupt_index_hit.records.len(),
         1,
-        "wrong-typed bloom must fail open, not hide segment"
+        "a wrong type must fail open, not hide the segment"
     );
 
     // R11#23: corrupt metric interval file must report Partial with error reason, not unqualified Missing.
@@ -1977,7 +2050,7 @@ fn round14_len_discriminator_meta_seal_corrupt_watermark_and_loss_ledger() {
     let _ = maintain_dir(&stream_dir, None, 1_700_000_001_000, true)
         .expect("maintain compresses active-1");
 
-    // R14#10: tampered SegmentMeta (future version or mismatched payload_tag) must not be trusted.
+    // R14#10: tampered SegmentMeta (of another version) must not be trusted.
     let seg_path = fs::read_dir(&stream_dir)
         .unwrap()
         .flatten()
@@ -2183,7 +2256,7 @@ fn round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys() {
     store.rotate_now(T0).expect("rotate");
     drop(store);
 
-    // R16#21: tampering a sealed v5 sidecar reports unreadable >= 1 even when zstd parses cleanly.
+    // R16#21: tampering a sidecar reports unreadable >= 1 even when the payload is intact.
     let seg_path = dir.join(col_name(1));
     let idx_path = dir.join(idx_name(1));
     let orig_idx = fs::read(&idx_path).expect("read idx");
@@ -2305,8 +2378,8 @@ fn round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit() {
 #[test]
 fn ordinary_aggregation_bounds_groups_and_reports_omitted_records() {
     let tmp = TempDir::new("agg-cap");
-    fs::create_dir_all(&tmp.0).unwrap();
-    let mut file = File::create(tmp.0.join("active.jsonl")).unwrap();
+    drop(LogFsStore::open(&tmp.0, None).unwrap());
+    let mut file = File::create(tmp.0.join(active_name(1))).unwrap();
     for i in 0..MAX_AGGREGATE_GROUPS + 3 {
         let mut row = rec(i as u64, T0);
         row.service = format!("group-{i:04}");
@@ -2369,15 +2442,6 @@ fn ordinary_aggregation_bounds_groups_and_reports_omitted_records() {
     assert_eq!(complete.dropped_group_records, 0);
 }
 
-fn search_segment(dir: &Path, n: u64, raw: &[u8]) -> SegmentMeta {
-    fs::create_dir_all(dir).unwrap();
-    let path = dir.join(seg_name(n));
-    fs::write(&path, zstd::encode_all(raw, 1).unwrap()).unwrap();
-    let meta = store::tests_summarize(raw, &path);
-    atomic_write_json(&dir.join(idx_name(n)), &meta).unwrap();
-    meta
-}
-
 fn contains(needle: &str) -> QuerySpec {
     QuerySpec {
         contains: Some(needle.into()),
@@ -2418,30 +2482,18 @@ fn search_history(dir: &Path, spec: &QuerySpec, force: bool) -> (Vec<Row>, Vec<S
 
 #[test]
 fn v6_search_matches_full_scan_with_v5_missing_filters_and_raw() {
-    let tmp = TempDir::new("v6-mixed");
+    let tmp = TempDir::new("search-mixed");
     let dir = &tmp.0;
     for n in [1, 2, 3, 4, 5] {
         let mut row = rec(n, T0);
         row.msg = "shared prefix".into();
         row.fields
             .insert("systemd.unit".into(), json!("worker.service"));
-        let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
-        if n == 5 {
-            fs::write(dir.join(active_name(n)), raw).unwrap();
-            continue;
-        }
-        if n == 3 {
-            continue;
-        }
-        let mut meta = search_segment(dir, n, raw.as_bytes());
-        if n <= 2 {
-            if n == 1 {
-                meta.version = 5;
-            }
-            meta.search = None;
-            meta.seal_for_segment(&dir.join(seg_name(n))).unwrap();
-            atomic_write_json(&dir.join(idx_name(n)), &meta).unwrap();
-            assert!(meta.is_trusted_for(&dir.join(seg_name(n))));
+        let line = serde_json::to_string(&row).unwrap();
+        match n {
+            3 => {}
+            5 => fs::write(dir.join(active_name(n)), line + "\n").unwrap(),
+            _ => drop(sealed(dir, n, &[line])),
         }
     }
     let raw = format!(
@@ -2452,22 +2504,28 @@ fn v6_search_matches_full_scan_with_v5_missing_filters_and_raw() {
         (T0 + 3000) * 1_000_000,
         (T0 + 3000) * 1_000_000
     );
-    let meta = search_segment(dir, 3, raw.as_bytes());
-    assert_eq!(meta.version, 6);
-    let search = meta.search.as_ref().unwrap();
-    assert!(search.tokens.as_ref().unwrap().might_contain(b"prefix"));
-    assert!(search.fragments.as_ref().unwrap().might_contain(b"efi"));
+    let lines: Vec<_> = raw.lines().map(str::to_owned).collect();
+    sealed(dir, 3, &lines);
+    let blocks = crate::blocks::Blocks::open(dir, 3, None).unwrap().blocks;
+    let blocks = blocks.unwrap();
+    let possible = |spec: &QuerySpec| blocks.select(spec, None, &mut false).contains(&true);
     for spec in [contains("missing"), unit("other.service")] {
-        assert!(!meta.matches_query(&spec));
-        assert_eq!(search_history(dir, &spec, false).2, 3);
+        assert!(!possible(&spec));
+        // Only the raw file is read.
+        assert_eq!(search_history(dir, &spec, false).2, 1);
     }
-    for needle in ["", "xx", "--", "Åmissing", "xy-zz"] {
-        assert_eq!(search_history(dir, &contains(needle), false).2, 6);
+    for needle in ["", "xx", "--", "xy-zz"] {
+        let found = search_history(dir, &contains(needle), false);
+        assert_eq!(found.0, search_history(dir, &contains(needle), true).0);
     }
-    // Find a real positive collision on a trigram absent from all decoded values.
-    let collision = (0..1000)
-        .map(|i| format!("{i:03}"))
-        .find(|s| meta.matches_query(&contains(s)))
+    // A text that the filter may have, although no value has it.
+    let all = raw.to_lowercase();
+    let collision = (0..36 * 36 * 36_u32)
+        .map(|i| {
+            let letter = |i| char::from_digit(i % 36, 36).unwrap();
+            String::from_iter([letter(i), letter(i / 36), letter(i / 36 / 36)])
+        })
+        .find(|s| !all.contains(s) && possible(&contains(s)))
         .unwrap();
     assert!(
         search_history(dir, &contains(&collision), true)
@@ -2524,27 +2582,25 @@ fn v6_search_matches_full_scan_with_v5_missing_filters_and_raw() {
 #[test]
 fn v6_overflow_never_publishes_partial_search_sets() {
     use std::fmt::Write as _;
-    let tmp = TempDir::new("v6-overflow");
+    let tmp = TempDir::new("search-overflow");
     let mut row = rec(1, T0);
     row.msg.clear();
-    for n in 0..13_000 {
-        write!(
-            row.msg,
-            "{}{}{} ",
-            char::from(b'a' + (n / 676) as u8),
-            char::from(b'a' + (n / 26 % 26) as u8),
-            char::from(b'a' + (n % 26) as u8)
-        )
-        .unwrap();
+    for n in 0..120_000_u32 {
+        write!(row.msg, "w{n:x}q ").unwrap();
     }
     row.msg.push_str("postoverflow");
     row.fields.insert("systemd.unit".into(), json!("worker"));
-    let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
-    let meta = search_segment(&tmp.0, 1, raw.as_bytes());
-    let search = meta.search.as_ref().unwrap();
-    assert!(search.fragments.is_none() && search.tokens.is_none() && search.units.is_some());
-    let spec = contains("overflow");
-    assert!(meta.matches_query(&spec));
+    sealed(&tmp.0, 1, &[serde_json::to_string(&row).unwrap()]);
+    let blocks = crate::blocks::Blocks::open(&tmp.0, 1, None).unwrap().blocks;
+    let blocks = blocks.unwrap();
+    let parts = &blocks.columns.blocks[0].1;
+    assert!(!parts.holds(crate::col::index::Kind::Text));
+    let possible = |spec: &QuerySpec| blocks.select(spec, None, &mut false)[0];
+    assert!(possible(&contains("absent")) && !possible(&unit("absent")));
+    let spec = QuerySpec {
+        max_bytes: 8 << 20,
+        ..contains("overflow")
+    };
     assert_eq!(query_dir_report(&tmp.0, &spec).unwrap().records, [row]);
     assert_eq!(
         search_history(&tmp.0, &spec, false),
@@ -2554,17 +2610,16 @@ fn v6_overflow_never_publishes_partial_search_sets() {
 
 #[test]
 fn v6_corruption_is_reported_even_on_negative_probes() {
-    let tmp = TempDir::new("v6-damage");
+    let tmp = TempDir::new("search-damage");
     let dir = &tmp.0;
-    let mut row = rec(1, T0);
-    row.msg = "recoverable".into();
-    row.fields.insert("systemd.unit".into(), json!("alpha"));
-    let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
-    let meta = search_segment(dir, 1, raw.as_bytes());
+    let lines_with = |msg: &str| {
+        let mut row = rec(1, T0);
+        row.msg = msg.into();
+        [serde_json::to_string(&row).unwrap()]
+    };
+    let meta = sealed(dir, 1, &lines_with("recoverable"));
     let path = dir.join(idx_name(1));
-    let seg = dir.join(seg_name(1));
     let miss = contains("absent");
-    assert!(!meta.matches_query(&miss));
     let check = |needle: &str| {
         let hit = contains(needle);
         for spec in [&hit, &miss] {
@@ -2580,60 +2635,27 @@ fn v6_corruption_is_reported_even_on_negative_probes() {
             assert_eq!(issues, ["1 unreadable or damaged files"]);
         }
     };
-    for (pointer, value) in [
-        ("/search/tokenizer", json!(2)),
-        ("/search/width", json!(4)),
-        ("/search/tokens/k", json!(8)),
-        ("/search/units/bits", json!(0)),
-        ("/search/fragments/data", json!("A".repeat(100_000))),
-        (
-            "/search/fragments",
-            serde_json::to_value(BloomIndex::from_keys(["xxx"], 1)).unwrap(),
-        ),
-        ("/search", json!(null)),
+    for (member, value) in [
+        ("version", json!(8)),
+        ("format", json!("other")),
+        ("seal", json!(null)),
+        ("footer_sha256", json!("00".repeat(32))),
+        ("compressed_bytes", json!(0)),
+        ("min_ts_ms", json!(T0 + 10_000)),
+        ("meta_checksum", json!(null)),
     ] {
         let mut bad = serde_json::to_value(&meta).unwrap();
-        *bad.pointer_mut(pointer).unwrap() = value;
+        bad[member] = value;
         atomic_write_json(&path, &bad).unwrap();
         check("recoverable");
     }
-    // Replace only the payload with a different valid frame. Its recovered
-    // row must remain visible even though the original filter excludes it.
+    // Replace only the payload with a different intact one. Its row must remain
+    // visible even though the original filter excludes it.
     atomic_write_json(&path, &meta).unwrap();
-    assert!(!meta.matches_query(&contains("replacement")));
-    fs::write(
-        &seg,
-        zstd::encode_all(raw.replace("recoverable", "replacement").as_bytes(), 1).unwrap(),
-    )
-    .unwrap();
+    let other = TempDir::new("search-other");
+    sealed(&other.0, 1, &lines_with("replacement"));
+    fs::copy(other.0.join(col_name(1)), dir.join(col_name(1))).unwrap();
     check("replacement");
-}
-
-#[test]
-fn sealed_v5_still_requires_both_integrity_fields() {
-    let tmp = TempDir::new("v5-damage");
-    let dir = &tmp.0;
-    let seg = dir.join(seg_name(1));
-    let idx = dir.join(idx_name(1));
-    let raw = format!("{}\n", serde_json::to_string(&rec(1, T0)).unwrap());
-    let mut meta = search_segment(dir, 1, raw.as_bytes());
-    meta.version = 5;
-    meta.search = None;
-    meta.seal_for_segment(&seg).unwrap();
-    assert!(meta.is_trusted_for(&seg));
-    let mut damaged = meta.clone();
-    damaged.meta_checksum = None;
-    damaged.payload_tag = None;
-    assert_eq!(damaged.trust_for(&seg), MetaTrust::IntegrityMismatch);
-    damaged = meta.clone();
-    damaged.min_ts_ms += 1;
-    assert_eq!(damaged.trust_for(&seg), MetaTrust::IntegrityMismatch);
-    atomic_write_json(&idx, &meta).unwrap();
-    let new_raw = format!("{}\n", serde_json::to_string(&rec(2, T0)).unwrap());
-    fs::write(&seg, zstd::encode_all(new_raw.as_bytes(), 1).unwrap()).unwrap();
-    let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
-    assert_eq!(report.unreadable, 1);
-    assert_eq!(report.records, [rec(2, T0)]);
 }
 
 #[test]
@@ -2642,9 +2664,8 @@ fn v6_suffix_retains_conservative_truncation_and_equal_time_order() {
     for n in 1..=3 {
         let mut row = rec(n, T0);
         row.ts_ms = T0;
-        row.msg = if n == 1 { "unrelated" } else { "shared" }.into();
-        let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
-        search_segment(&tmp.0, n, raw.as_bytes());
+        row.msg = if n == 2 { "shared twice" } else { "shared" }.into();
+        sealed(&tmp.0, n, &[serde_json::to_string(&row).unwrap()]);
     }
     let spec = QuerySpec {
         limit: 2,
@@ -2661,6 +2682,9 @@ fn v6_suffix_retains_conservative_truncation_and_equal_time_order() {
             .collect::<Vec<_>>(),
         ["rec-2", "rec-3"]
     );
+    // Segments without a match leave nothing out.
+    let report = query_dir_report(&tmp.0, &contains("twice")).unwrap();
+    assert_eq!((report.records.len(), report.truncated), (1, false));
 }
 
 fn sample_log_record(body: &str, ts_ms: u64) -> vela_core::LogRecord {
@@ -3424,7 +3448,8 @@ fn committed_epoch_positions_survive_sealing_and_unknown_kinds() {
     let extra = tmp.0.join(active_name(2));
     let data = "{\"vela_def\":\"future\"}\n{\"received_unix_nano\":2}\n";
     fs::write(&extra, format!("{data}{{\"received_unix_nano\":3}}\n")).unwrap();
-    fs::write(layout::committed_len_path(&extra), data.len().to_string()).unwrap();
+    let len = layout::encode_committed_len_slot(data.len() as u64);
+    fs::write(layout::committed_len_path(&extra), len).unwrap();
     let seen = scan();
     assert_eq!(seen.len(), 2);
     assert!(seen[1].epoch.is_none());
@@ -3781,7 +3806,7 @@ fn block_and_reverse_reads_restore_compact_lines() {
     }
     store.rotate_now(T0).expect("rotate");
     let blocks = crate::blocks::Blocks::open(dir, 1, None).unwrap();
-    assert!(blocks.blocks.unwrap().columns.is_some());
+    assert!(blocks.blocks.is_some());
     let want = expected_rows(&records, &def);
     assert_eq!(rows_of(dir, &everything()), want);
     // The newest matches, read from the end of the segment.
@@ -3907,24 +3932,13 @@ fn idle_generations_are_sealed() {
 }
 
 /// Generation `n` of `dir`, sealed from these lines by the store.
-fn sealed_v7(dir: &Path, n: u64, lines: &[String]) -> SegmentMeta {
-    drop(LogFsStore::open(dir, None).unwrap());
-    let raw = lines.join("\n") + "\n";
-    fs::write(dir.join(active_name(n)), raw).unwrap();
-    assert!(store::compress_old(dir, n, 3).unwrap());
-    let meta = layout::read_meta(&dir.join(idx_name(n))).unwrap();
-    assert_eq!(meta.version, 7);
-    meta
-}
-
-/// The same in columns.
-fn sealed_v8(dir: &Path, n: u64, lines: &[String]) -> SegmentMeta {
+fn sealed(dir: &Path, n: u64, lines: &[String]) -> SegmentMeta {
     drop(LogFsStore::open(dir, None).unwrap());
     let raw = lines.join("\n") + "\n";
     fs::write(dir.join(active_name(n)), raw).unwrap();
     assert!(store::compress(dir, n, 3).unwrap());
     let meta = layout::read_meta(&dir.join(idx_name(n))).unwrap();
-    assert_eq!(meta.version, 8);
+    assert_eq!(meta.version, INDEX_VERSION);
     meta
 }
 
@@ -3938,20 +3952,16 @@ fn rows_lines(rows: impl IntoIterator<Item = Row>) -> Vec<String> {
 fn trust_reads_only_the_seal_trailer() {
     let tmp = TempDir::new("seal-trust");
     let dir = &tmp.0;
-    let meta = sealed_v7(dir, 1, &rows_lines((0..2000).map(|i| rec(i, T0))));
-    let seg = dir.join(seg_name(1));
-    let before = crate::TAGS_COMPUTED.get();
+    let meta = sealed(dir, 1, &rows_lines((0..2000).map(|i| rec(i, T0))));
+    let seg = dir.join(col_name(1));
     assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
     // Damage in the middle of the payload, which trust does not read.
     let mut bytes = fs::read(&seg).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 0x10;
+    let (at, len) = crate::col::file::places_of_columns(&seg)[0][0];
+    bytes[at + len / 2] ^= 0x10;
     fs::write(&seg, &bytes).unwrap();
     assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
-    let pace = compute::fast();
-    assert!(compute::verified(&seg, &meta, &pace));
-    assert_eq!(crate::TAGS_COMPUTED.get(), before);
-    // The frame that a scan reads is checked.
+    // The chunk that a scan reads is checked.
     let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
     assert_eq!(report.unreadable, 1);
 }
@@ -3960,42 +3970,38 @@ fn trust_reads_only_the_seal_trailer() {
 fn a_same_length_payload_of_another_seal_is_not_trusted() {
     let lines = rows_lines((0..500).map(|i| rec(i, T0)));
     let (a, b) = (TempDir::new("seal-a"), TempDir::new("seal-b"));
-    let meta = sealed_v7(&a.0, 1, &lines);
-    sealed_v7(&b.0, 1, &lines);
-    let seg = a.0.join(seg_name(1));
-    let other = b.0.join(seg_name(1));
+    let meta = sealed(&a.0, 1, &lines);
+    sealed(&b.0, 1, &lines);
+    let seg = a.0.join(col_name(1));
+    let other = b.0.join(col_name(1));
     let intact = fs::read(&seg).unwrap();
     let copied = fs::read(&other).unwrap();
     assert_eq!(intact.len(), copied.len());
-    assert_ne!(intact, copied);
+    // They differ in the id alone, which is in the trailer.
+    let trailer = intact.len() - crate::col::file::TRAILER;
+    let differ = |at: &usize| intact[*at] != copied[*at];
+    let places: Vec<_> = (0..intact.len()).filter(differ).collect();
+    assert!(!places.is_empty());
+    assert!(
+        places
+            .iter()
+            .all(|at| (trailer + 8..trailer + 24).contains(at))
+    );
     let expect_untrusted = |payload: &[u8]| {
         fs::write(&seg, payload).unwrap();
         assert_eq!(meta.trust_for(&seg), MetaTrust::IntegrityMismatch);
         assert!(crate::blocks::Blocks::open(&a.0, 1, None).is_none());
         let report = query_dir_report(&a.0, &QuerySpec::default()).unwrap();
         assert_eq!(report.unreadable, 1);
+        report.records.len()
     };
     // A copied file of another seal, which reads the same records.
-    expect_untrusted(&copied);
-    assert_eq!(
-        query_dir_report(&a.0, &QuerySpec::default())
-            .unwrap()
-            .records
-            .len(),
-        200
-    );
-    // The same records compressed again, with or without a trailer.
-    let raw = zstd::decode_all(&intact[..]).unwrap();
-    let mut again = zstd::encode_all(&raw[..], 3).unwrap();
-    expect_untrusted(&again);
-    again.extend(&intact[intact.len() - seal::LEN as usize..]);
-    expect_untrusted(&again);
+    assert_eq!(expect_untrusted(&copied), 200);
     // A trailer that is cut, or that says something else.
     expect_untrusted(&intact[..intact.len() - 1]);
-    expect_untrusted(&intact[..intact.len() - seal::LEN as usize]);
+    expect_untrusted(&intact[..trailer]);
     let mut wrong = intact.clone();
-    let at = wrong.len() - 20;
-    wrong[at] ^= 1;
+    wrong[trailer + 30] ^= 1;
     expect_untrusted(&wrong);
     fs::write(&seg, &intact).unwrap();
     assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
@@ -4006,74 +4012,76 @@ fn a_same_length_payload_of_another_seal_is_not_trusted() {
     assert_eq!(moved.trust_for(&seg), MetaTrust::IntegrityMismatch);
 }
 
+/// Each column has a checksum of its content, without which nothing of it is
+/// read, even if the footer and the index fit.
 #[test]
 fn frames_without_a_content_checksum_are_unreadable() {
-    let tmp = TempDir::new("seal-nochecksum");
+    let tmp = TempDir::new("seal-checksum");
     let dir = &tmp.0;
-    let mut meta = sealed_v7(dir, 1, &rows_lines((0..50).map(|i| rec(i, T0))));
-    let seg = dir.join(seg_name(1));
-    let raw = zstd::decode_all(&fs::read(&seg).unwrap()[..]).unwrap();
-    let mut encoder = zstd::bulk::Compressor::new(3).unwrap();
-    encoder.include_checksum(false).unwrap();
-    let mut payload = encoder.compress(&raw).unwrap();
-    let trailer = seal::Trailer {
-        data_len: payload.len() as u64,
-        frames: 1,
-        ..meta.expected_trailer().unwrap()
-    };
-    payload.extend(trailer.encode());
-    fs::write(&seg, &payload).unwrap();
-    fs::remove_file(dir.join(layout::blocks_name(1))).unwrap();
-    meta.compressed_bytes = payload.len() as u64;
-    meta.frames = Some(1);
-    meta.meta_checksum = Some(meta.compute_meta_checksum());
-    atomic_write_json(&dir.join(idx_name(1)), &meta).unwrap();
-    // The binding holds, but the frame cannot be checked.
-    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
-    let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
-    assert_eq!((report.records.len(), report.unreadable), (0, 1));
-    let pace = compute::fast();
-    assert_eq!(verify_dir(dir, &pace).unwrap().damaged, [1]);
+    let meta = sealed(dir, 1, &rows_lines((0..50).map(|i| rec(i, T0))));
+    let seg = dir.join(col_name(1));
+    let intact = fs::read(&seg).unwrap();
+    let places = crate::col::file::places_of_columns(&seg).concat();
+    assert!(!places.is_empty());
+    for (at, len) in places {
+        let mut bytes = intact.clone();
+        bytes[at + len - 1] ^= 1;
+        fs::write(&seg, &bytes).unwrap();
+        // The binding holds, but the content does not.
+        assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
+        let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
+        assert_eq!((report.records.len(), report.unreadable), (0, 1));
+        let pace = compute::fast();
+        assert_eq!(verify_dir(dir, &pace).unwrap().damaged, [1]);
+    }
 }
 
+/// A segment or an index of another version is unreadable, and its number stays
+/// taken.
 #[test]
 fn v6_segments_keep_their_payload_tag_check() {
-    let tmp = TempDir::new("v6-tag");
+    let tmp = TempDir::new("other-version");
     let dir = &tmp.0;
-    let raw = rows_lines((0..20).map(|i| rec(i, T0))).join("\n") + "\n";
-    let meta = search_segment(dir, 1, raw.as_bytes());
-    assert_eq!((meta.version, meta.seal.as_ref()), (6, None));
-    let seg = dir.join(seg_name(1));
-    let before = crate::TAGS_COMPUTED.get();
-    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
-    assert_eq!(crate::TAGS_COMPUTED.get(), before + 1);
-    // A block index of an earlier format is unknown.
-    fs::write(dir.join(layout::blocks_name(1)), b"VELABLK\x01junk").unwrap();
-    assert!(crate::blocks::Blocks::open(dir, 1, None).is_none());
-    let all = query_dir_report(dir, &QuerySpec::default()).unwrap();
-    assert_eq!((all.records.len(), all.unreadable), (20, 0));
-    // Another payload of the same length.
-    let other = raw.replace("rec-1", "rec-X");
-    let mut bytes = zstd::encode_all(other.as_bytes(), 1).unwrap();
-    bytes.resize(fs::metadata(&seg).unwrap().len() as usize, 0);
-    fs::write(&seg, &bytes).unwrap();
-    assert_eq!(meta.trust_for(&seg), MetaTrust::IntegrityMismatch);
-    assert_eq!(
-        query_dir_report(dir, &QuerySpec::default())
-            .unwrap()
-            .unreadable,
-        1
-    );
-    let pace = compute::fast();
-    assert_eq!(verify_dir(dir, &pace).unwrap().damaged, [1]);
+    let meta = sealed(dir, 1, &rows_lines((0..20).map(|i| rec(i, T0))));
+    let seg = dir.join(col_name(1));
+    let intact = fs::read(&seg).unwrap();
+    for version in [0_u8, 1, 3] {
+        let mut bytes = intact.clone();
+        assert_eq!(bytes[4..6], [2, 0]);
+        bytes[4] = version;
+        fs::write(&seg, &bytes).unwrap();
+        assert_eq!(meta.trust_for(&seg), MetaTrust::IntegrityMismatch);
+        let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
+        assert_eq!((report.records.len(), report.unreadable), (0, 1));
+        let pace = compute::fast();
+        assert_eq!(verify_dir(dir, &pace).unwrap().damaged, [1]);
+        let mut store = LogFsStore::open(dir, None).unwrap();
+        store.write_legacy_row(&rec(50, T0)).unwrap();
+        drop(store);
+        assert_eq!(fs::read(&seg).unwrap(), bytes);
+        assert!(!dir.join(active_name(1)).exists());
+        let next = dir.join(active_name(2));
+        fs::remove_file(layout::committed_len_path(&next)).unwrap();
+        fs::remove_file(next).unwrap();
+    }
+    fs::write(&seg, &intact).unwrap();
+    for version in [1, 7, 8, 10] {
+        let mut meta = meta.clone();
+        meta.version = version;
+        meta.meta_checksum = Some(meta.compute_meta_checksum());
+        atomic_write_json(&dir.join(idx_name(1)), &meta).unwrap();
+        assert_eq!(meta.trust_for(&seg), MetaTrust::IntegrityMismatch);
+        let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
+        assert_eq!((report.records.len(), report.unreadable), (20, 1));
+    }
 }
 
 #[test]
 fn a_leftover_checks_file_is_ignored() {
     let tmp = TempDir::new("checks-leftover");
     let dir = &tmp.0;
-    sealed_v7(dir, 1, &rows_lines((0..100).map(|i| rec(i, T0))));
-    let checks = dir.join(crate::checks::CHECKS_FILE);
+    sealed(dir, 1, &rows_lines((0..100).map(|i| rec(i, T0))));
+    let checks = dir.join("checks.json");
     let only = QuerySpec {
         field_equals: BTreeMap::from([("latency_ms".into(), "12.0".into())]),
         limit: 1000,
@@ -4098,7 +4106,7 @@ fn a_leftover_checks_file_is_ignored() {
     assert_eq!(verify_dir(dir, &pace).unwrap().damaged, [0; 0]);
     assert!(checks.exists(), "verification changes nothing");
     drop(LogFsStore::open(dir, None).unwrap());
-    assert!(!checks.exists(), "the owner deletes it");
+    assert!(checks.exists(), "nobody reads or deletes it");
 }
 
 #[test]
@@ -4120,20 +4128,15 @@ fn attribute_equality_matches_full_scan_with_and_without_value_filters() {
         }
         row
     };
-    // Version 6, version 7 with and without its block index, and raw.
     let raw = |range: std::ops::Range<u64>| rows_lines(range.map(row)).join("\n") + "\n";
-    let v6 = search_segment(dir, 1, raw(0..1000).as_bytes());
-    assert_eq!(v6.version, 6);
-    sealed_v7(dir, 2, &rows_lines((1000..3500).map(row)));
-    sealed_v7(dir, 3, &rows_lines((3500..4500).map(row)));
-    fs::remove_file(dir.join(layout::blocks_name(3))).unwrap();
-    sealed_v8(dir, 4, &rows_lines((4500..14_500).map(row)));
+    sealed(dir, 2, &rows_lines((0..4500).map(row)));
+    sealed(dir, 4, &rows_lines((4500..14_500).map(row)));
     fs::write(dir.join(active_name(5)), raw(14_500..14_800)).unwrap();
     let blocks = crate::blocks::Blocks::open(dir, 2, None)
         .unwrap()
         .blocks
         .unwrap();
-    assert!(blocks.parts.len() > 2);
+    assert!(blocks.parts.len() > 1);
 
     let mut specs = Vec::new();
     for (key, value) in [
@@ -4196,7 +4199,7 @@ fn a_damaged_sealed_copy_never_hides_its_raw_generation() {
     let tmp = TempDir::new("sealed-and-raw");
     let dir = &tmp.0;
     let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
-    sealed_v7(dir, 1, &lines);
+    sealed(dir, 1, &lines);
     let raw = lines.join("\n") + "\n";
     let all = QuerySpec {
         limit: 10_000,
@@ -4222,10 +4225,10 @@ fn a_damaged_sealed_copy_never_hides_its_raw_generation() {
     assert_eq!(counts(), (2000, 2000, 2000, false));
     // The sealed copy is damaged where trust does not look, after frames
     // that decode.
-    let seg = dir.join(seg_name(1));
+    let seg = dir.join(col_name(1));
     let mut bytes = fs::read(&seg).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 0x10;
+    let (at, len) = crate::col::file::places_of_columns(&seg)[0][0];
+    bytes[at + len / 2] ^= 0x10;
     fs::write(&seg, &bytes).unwrap();
     assert_eq!(counts(), (2000, 2000, 2000, true));
 }
@@ -4235,7 +4238,7 @@ fn a_verified_sealed_copy_is_read_instead_of_a_damaged_raw_one() {
     let tmp = TempDir::new("raw-damaged");
     let dir = &tmp.0;
     let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
-    sealed_v7(dir, 1, &lines);
+    sealed(dir, 1, &lines);
     // A raw copy of the same length, with one record that no longer parses.
     let mut raw = (lines.join("\n") + "\n").into_bytes();
     let at = raw.len() / 2;
@@ -4260,42 +4263,6 @@ fn a_verified_sealed_copy_is_read_instead_of_a_damaged_raw_one() {
 }
 
 #[test]
-fn a_sealed_copy_without_frame_checksums_never_hides_its_raw_generation() {
-    let tmp = TempDir::new("sealed-unchecked");
-    let dir = &tmp.0;
-    let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
-    let mut meta = sealed_v7(dir, 1, &lines);
-    let raw = lines.join("\n") + "\n";
-    // The same text in a frame that zstd decodes but cannot check.
-    let seg = dir.join(seg_name(1));
-    let mut encoder = zstd::bulk::Compressor::new(3).unwrap();
-    encoder.include_checksum(false).unwrap();
-    let mut payload = encoder.compress(raw.as_bytes()).unwrap();
-    let trailer = seal::Trailer {
-        data_len: payload.len() as u64,
-        frames: 1,
-        ..meta.expected_trailer().unwrap()
-    };
-    payload.extend(trailer.encode());
-    fs::write(&seg, &payload).unwrap();
-    meta.compressed_bytes = payload.len() as u64;
-    meta.frames = Some(1);
-    meta.meta_checksum = Some(meta.compute_meta_checksum());
-    atomic_write_json(&dir.join(idx_name(1)), &meta).unwrap();
-    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
-    fs::write(dir.join(active_name(1)), &raw).unwrap();
-
-    let all = QuerySpec {
-        limit: 10_000,
-        max_bytes: 1 << 30,
-        ..QuerySpec::default()
-    };
-    let report = query_dir_report(dir, &all).unwrap();
-    assert_eq!(report.records.len(), 2000);
-    assert!(report.unreadable > 0);
-}
-
-#[test]
 fn span_probes_count_ids_only_from_verified_frames() {
     let tmp = TempDir::new("span-probe");
     let dir = &tmp.0;
@@ -4307,7 +4274,7 @@ fn span_probes_count_ids_only_from_verified_frames() {
             .insert("span_id".into(), json!(format!("{i:016x}")));
         row
     }));
-    let mut meta = sealed_v7(dir, 1, &lines);
+    sealed(dir, 1, &lines);
     let wanted: BTreeSet<String> = [format!("{:016x}", 5)].into();
     let probe = || {
         let (mut lines, mut bytes) = (1_000_000, 1 << 30);
@@ -4316,33 +4283,13 @@ fn span_probes_count_ids_only_from_verified_frames() {
     let found = probe();
     assert_eq!((found.found, found.incomplete), (wanted.clone(), false));
 
-    // Damage at the end of the payload, long after the id.
-    let seg = dir.join(seg_name(1));
-    let intact = fs::read(&seg).unwrap();
-    let mut bytes = intact.clone();
-    let at = bytes.len() - seal::LEN as usize - 100;
-    bytes[at] ^= 0x10;
+    // Damage at the end of the columns, long after the id.
+    let seg = dir.join(col_name(1));
+    let mut bytes = fs::read(&seg).unwrap();
+    let places = crate::col::file::places_of_columns(&seg).concat();
+    let (at, len) = *places.last().unwrap();
+    bytes[at + len / 2] ^= 0x10;
     fs::write(&seg, &bytes).unwrap();
-    let found = probe();
-    assert!(found.found.is_empty() && found.incomplete);
-
-    // Frames without checksums.
-    let raw = zstd::decode_all(&intact[..]).unwrap();
-    let mut encoder = zstd::bulk::Compressor::new(3).unwrap();
-    encoder.include_checksum(false).unwrap();
-    let mut payload = encoder.compress(&raw).unwrap();
-    let trailer = seal::Trailer {
-        data_len: payload.len() as u64,
-        frames: 1,
-        ..meta.expected_trailer().unwrap()
-    };
-    payload.extend(trailer.encode());
-    fs::write(&seg, &payload).unwrap();
-    meta.compressed_bytes = payload.len() as u64;
-    meta.frames = Some(1);
-    meta.meta_checksum = Some(meta.compute_meta_checksum());
-    atomic_write_json(&dir.join(idx_name(1)), &meta).unwrap();
-    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
     let found = probe();
     assert!(found.found.is_empty() && found.incomplete);
 }
@@ -4359,7 +4306,7 @@ fn span_probes_never_count_ids_of_a_sealed_payload_without_a_trusted_index() {
             .insert("span_id".into(), json!(format!("{i:016x}")));
         row
     }));
-    let meta = sealed_v7(dir, 1, &lines);
+    let meta = sealed(dir, 1, &lines);
     let wanted: BTreeSet<String> = [format!("{:016x}", 5)].into();
     let probe = || {
         let (mut lines, mut bytes) = (1_000_000, 1 << 30);
@@ -4367,7 +4314,7 @@ fn span_probes_never_count_ids_of_a_sealed_payload_without_a_trusted_index() {
     };
     assert_eq!(probe().found, wanted);
     let index = dir.join(idx_name(1));
-    let seg = dir.join(seg_name(1));
+    let seg = dir.join(col_name(1));
 
     // An index that does not match its checksum, one of another seal, and
     // one that cannot be read.
@@ -4411,7 +4358,7 @@ fn span_probes_verify_the_rest_of_a_payload_within_their_byte_budget() {
             .insert("span_id".into(), json!(format!("{i:016x}")));
         row
     }));
-    let meta = sealed_v7(dir, 1, &lines);
+    let meta = sealed(dir, 1, &lines);
     // In the first line.
     let wanted: BTreeSet<String> = [format!("{:016x}", 0)].into();
     let probe = |budget: usize| {
@@ -4464,7 +4411,7 @@ fn span_probes_charge_comparing_a_sealed_copy_with_its_raw_one() {
             .insert("span_id".into(), json!(format!("{i:016x}")));
         row
     }));
-    let meta = sealed_v7(dir, 1, &lines);
+    let meta = sealed(dir, 1, &lines);
     // A crash left the raw copy next to the published segment.
     fs::write(dir.join(active_name(1)), lines.join("\n") + "\n").unwrap();
     let wanted: BTreeSet<String> = [format!("{:016x}", 0)].into();
@@ -4476,10 +4423,10 @@ fn span_probes_charge_comparing_a_sealed_copy_with_its_raw_one() {
         (found, budget - bytes)
     };
     let whole = (meta.compressed_bytes + meta.raw_bytes) as usize;
-    // The comparison, then the probe, each read all of the sealed copy.
+    // The sealed copy is checked as a whole, compared, and then probed.
     let (found, charged) = probe(1 << 30);
     assert_eq!((found.found, found.incomplete), (wanted.clone(), false));
-    assert_eq!(charged, 2 * whole);
+    assert_eq!(charged, 3 * whole);
     // Without room to compare, neither copy is read.
     let (found, charged) = probe(whole - 1);
     assert!(found.found.is_empty() && found.incomplete);
@@ -4625,7 +4572,7 @@ mod columnar;
 /// A columnar segment next to the raw generation that it was made from.
 fn sealed_and_raw(dir: &Path) -> (Vec<u8>, SegmentMeta) {
     let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
-    let meta = sealed_v8(dir, 1, &lines);
+    let meta = sealed(dir, 1, &lines);
     let raw = (lines.join("\n") + "\n").into_bytes();
     fs::write(dir.join(active_name(1)), &raw).unwrap();
     (raw, meta)
@@ -4725,7 +4672,7 @@ fn a_raw_file_older_than_a_conflicting_copy_is_not_continued() {
     let tmp = TempDir::new("conflict-is-newer");
     let dir = &tmp.0;
     let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
-    sealed_v8(dir, 2, &lines);
+    sealed(dir, 2, &lines);
     let raw = lines[..10].join("\n") + "\n";
     fs::write(dir.join(active_name(2)), &raw).unwrap();
     fs::write(dir.join(active_name(1)), &raw).unwrap();
@@ -4844,7 +4791,7 @@ fn damage_in_a_filter_that_was_used_is_reported() {
     let tmp = TempDir::new("damaged-filter");
     let dir = &tmp.0;
     let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
-    sealed_v8(dir, 1, &lines);
+    sealed(dir, 1, &lines);
     let seg = dir.join(layout::col_name(1));
     let found = |needle: &str| {
         let spec = QuerySpec {
@@ -4927,7 +4874,7 @@ fn sealing_never_trusts_the_index_of_another_segment() {
     let (raw, _) = sealed_and_raw(dir);
     let index = fs::read(dir.join(idx_name(1))).unwrap();
     let other = TempDir::new("seal-stale-index-other");
-    sealed_v8(&other.0, 1, &rows_lines((0..2100).map(|i| rec(i, T0))));
+    sealed(&other.0, 1, &rows_lines((0..2100).map(|i| rec(i, T0))));
     let segment = fs::read(other.0.join(layout::col_name(1))).unwrap();
     fs::write(dir.join(layout::col_name(1)), &segment).unwrap();
     fs::write(dir.join(idx_name(1)), index).unwrap();

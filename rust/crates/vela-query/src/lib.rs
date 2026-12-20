@@ -652,7 +652,7 @@ fn execute_local(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>>
     let now_ms = vela_fs::now_epoch_ms();
 
     let resolution = Resolution::L0;
-    let (data, coverage, reasons, truncated, authority) = match &bounded.operation {
+    let (data, mut coverage, reasons, truncated, authority) = match &bounded.operation {
         OperationV1::Plan {
             plan: v,
             signal,
@@ -795,6 +795,9 @@ fn execute_local(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>>
             exec_local_episodes(ctx, service.as_deref(), *open_only, inc_from, inc_to)
         }
     };
+    if reasons.iter().any(|r| r.contains(vela_fs::UNSUPPORTED)) {
+        coverage = coverage.max(Coverage::Partial);
+    }
 
     let attempt = TargetAttempt {
         target: ctx.node_id.clone(),
@@ -963,7 +966,26 @@ fn federated_population_label(op: &OperationV1) -> &'static str {
     }
 }
 
+/// Leave out streams of another format, and say so.
+fn supported((mut dirs, mut reasons): (Vec<PathBuf>, Vec<String>)) -> (Vec<PathBuf>, Vec<String>) {
+    dirs.retain(|dir| match vela_fs::check_stream(dir) {
+        Err(vela_fs::FsError::UnsupportedFormat(dir)) => {
+            reasons.push(format!("{}:{}", vela_fs::UNSUPPORTED, dir.display()));
+            false
+        }
+        // Reading it tells what else is wrong.
+        _ => true,
+    });
+    (dirs, reasons)
+}
 fn resolve_log_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
+    supported(log_dirs(ctx))
+}
+fn resolve_trace_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
+    supported(trace_dirs(ctx))
+}
+
+fn log_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
     let mut dirs = Vec::new();
     let mut reasons = Vec::new();
     if let Some(path) = &ctx.sources {
@@ -1016,7 +1038,7 @@ fn resolve_log_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
     (dirs, reasons)
 }
 
-fn resolve_trace_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
+fn trace_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
     let mut dirs = Vec::new();
     let mut reasons = Vec::new();
     if !ctx.dirs.is_empty() {
@@ -1416,7 +1438,7 @@ fn exec_local_promql(
                     "sources_tried": [vela_fs::raw::ROOT],
                 }),
                 Coverage::Unavailable,
-                vec!["raw_unavailable".into()],
+                [vec!["raw_unavailable".into()], snap.reasons].concat(),
                 false,
                 Some(DataAuthority::Metered),
             ));

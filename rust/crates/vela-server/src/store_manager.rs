@@ -25,12 +25,12 @@ use vela_core::{Definition, LogEntry, LogRecord};
 use vela_fs::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, EvidenceAccess, FsError, IntervalFile,
     JobRecord, LogPosition, OTLP_INGEST_JOB_HASH, Policy, SegmentMeta, StoredLine, WriteOutcome,
-    WriterOptions, evict_oldest_raw_with_delta_and_lock_access,
+    WriterOptions, check_stream, evict_oldest_raw_with_delta_and_lock_access,
     evict_oldest_segment_with_delta_and_lock_access, has_committed_stream_data,
-    is_legacy_stream_dir, list_evictable_segments_dir, now_epoch_ms, oldest_evictable_raw_dir,
-    reclaimable_stream_bytes, reconcile_dormant_indexless_segments,
-    retain_unopened_age_only_with_access, stream_has_watermark, stream_watermark_covers,
-    try_lock_stream_dir, valid_interval, validate_otlp_job_record,
+    list_evictable_segments_dir, now_epoch_ms, oldest_evictable_raw_dir, reclaimable_stream_bytes,
+    reconcile_dormant_indexless_segments, retain_unopened_age_only_with_access,
+    stream_has_watermark, stream_watermark_covers, try_lock_stream_dir, valid_interval,
+    validate_otlp_job_record,
 };
 use vela_fs::{fs_security, raw};
 use vela_otlp::{OtlpMetricPoint, OtlpSpan, SpanProjection};
@@ -1025,6 +1025,21 @@ impl StreamManager {
         let limits = Limits::new(cfg)?;
         let evidence_access = cfg.resolve_evidence_access()?;
         let data_dir = cfg.storage.data_dir.clone();
+        // Before anything there is opened or changed.
+        let refused = vela_fs::unsupported_stores(&data_dir)
+            .map_err(|e| format!("inspect `{}`: {e}", data_dir.display()))?;
+        if !refused.is_empty() {
+            let refused: Vec<_> = refused
+                .iter()
+                .map(|dir| format!("`{}`", dir.display()))
+                .collect();
+            return Err(format!(
+                "unsupported format: {} {} written by another version; move {} away",
+                refused.join(", "),
+                if refused.len() == 1 { "was" } else { "were" },
+                if refused.len() == 1 { "it" } else { "them" },
+            ));
+        }
         if matches!(evidence_access, EvidenceAccess::ReaderGroup(_))
             && std::fs::symlink_metadata(&data_dir).is_ok()
         {
@@ -3478,7 +3493,7 @@ impl StreamManager {
                 if open_slugs.contains(name) {
                     continue;
                 }
-                if is_legacy_stream_dir(&dir).unwrap_or(true) {
+                if check_stream(&dir).is_err() {
                     continue;
                 }
                 let retain_secs = if name == "_other" {
@@ -4150,7 +4165,7 @@ impl StreamManager {
         }
         for sdir in Self::list_stream_dirs(&self.data_dir.join("logs")) {
             if !open_log_dirs.contains(&sdir)
-                && !is_legacy_stream_dir(&sdir).unwrap_or(true)
+                && check_stream(&sdir).is_ok()
                 && reclaimable_stream_bytes(&sdir, false) > 0
                 && let Ok(lock) = try_lock_stream_dir(&sdir)
                 && account_stream(&sdir)
@@ -4169,7 +4184,7 @@ impl StreamManager {
         }
         for sdir in Self::list_stream_dirs(&self.data_dir.join("traces")) {
             if !open_trace_dirs.contains(&sdir)
-                && !is_legacy_stream_dir(&sdir).unwrap_or(true)
+                && check_stream(&sdir).is_ok()
                 && reclaimable_stream_bytes(&sdir, false) > 0
                 && let Ok(lock) = try_lock_stream_dir(&sdir)
                 && account_stream(&sdir)
@@ -4285,7 +4300,7 @@ impl StreamManager {
             }
             for (sub, open_slugs) in [("logs", open_log_slugs), ("traces", open_trace_slugs)] {
                 for dir in list_subdir_paths(&self.data_dir.join(sub)) {
-                    if excluded.contains(&dir) || is_legacy_stream_dir(&dir).unwrap_or(true) {
+                    if excluded.contains(&dir) || check_stream(&dir).is_err() {
                         continue;
                     }
                     if let Some(name) = dir.file_name().and_then(|n| n.to_str())
@@ -4857,13 +4872,8 @@ impl StreamManager {
                             "{kind} stream `{dest_key}` is not a regular directory"
                         ));
                     }
-                    if is_legacy_stream_dir(&dir)
-                        .map_err(|err| format!("inspect {kind} stream `{dest_key}`: {err}"))?
-                    {
-                        return Err(format!(
-                            "{kind} stream `{dest_key}` uses read-only legacy 0.1 layout"
-                        ));
-                    }
+                    check_stream(&dir)
+                        .map_err(|err| format!("inspect {kind} stream `{dest_key}`: {err}"))?;
                     if dir.join("stream.halted").exists() {
                         return Err(format!("{kind} stream `{dest_key}` is halted"));
                     }
@@ -4958,7 +4968,7 @@ impl StreamManager {
                             fs::symlink_metadata(&dir),
                             Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
                         );
-                        if !created_dir_here && is_legacy_stream_dir(&dir).unwrap_or(true) {
+                        if !created_dir_here && check_stream(&dir).is_err() {
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
                             return Err(());
                         }
@@ -5436,7 +5446,7 @@ fn reap_crash_debris(
     }
     for root in [logs_root, traces_root] {
         for sdir in list_subdir_paths(root) {
-            if is_legacy_stream_dir(&sdir).unwrap_or(true) {
+            if check_stream(&sdir).is_err() {
                 continue;
             }
             let Ok(lock) = try_lock_stream_dir(&sdir) else {
@@ -6959,7 +6969,14 @@ max_bytes = "256KiB"
         // NOT consume a max_streams slot at startup.
         let stale_log = dir.join("logs").join("stale-empty");
         fs::create_dir_all(&stale_log).expect("empty stream dir");
-        fs::write(stale_log.join("policy.json"), b"{}").expect("policy-only stream dir");
+        let policy = serde_json::to_value(Policy::default()).unwrap();
+        let mut policy = policy.as_object().unwrap().clone();
+        policy.insert("format".into(), 2.into());
+        fs::write(
+            stale_log.join("policy.json"),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .expect("policy-only stream dir");
         // R12#13: torn first append (non-empty active file whose `.len` boundary is still 0) must
         // NOT claim a dedicated stream slot at startup.
         fs::write(
@@ -7076,13 +7093,6 @@ max_bytes = "256KiB"
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // R14#4: pre-existing legacy 0.1 stream dir (`active.jsonl` + legacy `seg-*-*.meta.json`)
-        // must never have `owner.lock` created or segments evicted by global eviction.
-        let legacy_dir = dir.join("logs").join("legacy-svc");
-        fs::create_dir_all(&legacy_dir).unwrap();
-        let legacy_file = legacy_dir.join("active.jsonl");
-        fs::write(&legacy_file, vec![b'x'; 2048]).unwrap();
-
         let cfg = VelaConfig {
             limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
@@ -7106,8 +7116,22 @@ max_bytes = "256KiB"
             remote: crate::config::RemoteConfig::default(),
         };
         let mgr = StreamManager::open(&cfg, None).expect("manager");
+        // R14#4: a stream of another format that appears while the owner runs
+        // must never get an `owner.lock`, a record, or lose a file to eviction.
+        let legacy_dir = dir.join("logs").join("legacy-svc");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_file = legacy_dir.join("active.jsonl");
+        fs::write(&legacy_file, vec![b'x'; 2048]).unwrap();
 
         let now_ns = now_epoch_ms().saturating_mul(1_000_000);
+        let refused = mgr.ingest_logs(vec![(
+            Arc::new(Definition::service("legacy-svc")),
+            LogRecord {
+                received_unix_nano: now_ns,
+                ..LogRecord::default()
+            },
+        )]);
+        assert_eq!((refused.accepted, refused.storage_failed), (0, 1));
         // R14#2: locked destination stream on slow path must NOT evict another stream's history.
         let def_hist = Arc::new(Definition::service("hist-svc"));
         for i in 0..8 {
@@ -7155,16 +7179,78 @@ max_bytes = "256KiB"
             hist_after, hist_before,
             "locked destination must not evict sibling history"
         );
-        assert!(
-            legacy_file.exists(),
-            "legacy 0.1 file must remain untouched"
-        );
-        assert!(
-            !legacy_dir.join("owner.lock").exists(),
-            "legacy 0.1 dir must never get owner.lock"
-        );
+        assert_eq!(fs::read(&legacy_file).unwrap(), vec![b'x'; 2048]);
+        assert_eq!(fs::read_dir(&legacy_dir).unwrap().count(), 1);
 
         drop(mgr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A server starts only if every store below its directory has its format.
+    #[test]
+    fn a_store_of_another_format_keeps_the_server_from_starting() {
+        fn tree(dir: &Path, out: &mut Vec<(PathBuf, std::time::SystemTime)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                out.push((path.clone(), path.metadata().unwrap().modified().unwrap()));
+                if path.is_dir() {
+                    tree(&path, out);
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("vela-sm-format-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = test_cfg(&dir);
+        let ingest = |mgr: &StreamManager| {
+            let record = LogRecord {
+                received_unix_nano: now_epoch_ms() * 1_000_000,
+                ..LogRecord::default()
+            };
+            let def = Arc::new(Definition::service("good-svc"));
+            assert_eq!(mgr.ingest_logs(vec![(def, record)]).accepted, 1);
+        };
+        let mgr = StreamManager::open(&cfg, None).expect("a new directory");
+        ingest(&mgr);
+        drop(mgr);
+        let mgr = StreamManager::open(&cfg, None).expect("one of this format");
+        drop(mgr);
+
+        // Not even the identity of the store is made up for it.
+        fs::remove_file(dir.join(vela_fs::node_id::NODE_ID_FILE)).unwrap();
+        let logs = dir.join("logs").join("old-svc");
+        let traces = dir.join("traces").join("old-svc");
+        for (stream, file) in [(&logs, "active.jsonl"), (&traces, "active-1.jsonl")] {
+            fs::create_dir_all(stream).unwrap();
+            fs::write(stream.join(file), "{}\n").unwrap();
+        }
+        let metrics = dir.join(raw::ROOT);
+        fs::create_dir_all(&metrics).unwrap();
+        for file in fs::read_dir(&metrics).unwrap() {
+            fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        let manifest = br#"{"version":1}"#;
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(manifest).into();
+        fs::write(metrics.join("manifest-1"), manifest).unwrap();
+        let pointer = serde_json::to_vec(&(1, digest)).unwrap();
+        fs::write(metrics.join("CURRENT"), pointer).unwrap();
+        let mut before = Vec::new();
+        tree(&dir, &mut before);
+        let error = StreamManager::open(&cfg, None).err().unwrap();
+        for store in [&logs, &traces, &metrics] {
+            let store = store.to_str().unwrap();
+            assert!(error.contains(store), "{error}");
+        }
+        assert!(error.starts_with("unsupported format: "), "{error}");
+        assert!(!error.contains("good-svc"), "{error}");
+        let mut after = Vec::new();
+        tree(&dir, &mut after);
+        assert_eq!(after, before);
+
+        for store in [&logs, &traces, &metrics] {
+            assert!(StreamManager::open(&cfg, None).is_err());
+            fs::remove_dir_all(store).unwrap();
+        }
+        ingest(&StreamManager::open(&cfg, None).expect("the others are gone"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7179,7 +7265,7 @@ max_bytes = "256KiB"
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("metrics/otlp-svc")).unwrap();
-        fs::create_dir_all(dir.join("logs/svc")).unwrap();
+        drop(vela_fs::LogFsStore::open(dir.join("logs/svc"), None).unwrap());
 
         // R15#15 + R16#26: leftover Vela crash-debris temp files and orphan sidecars are reaped
         // at startup while unrelated third-party `.tmp` files are preserved.

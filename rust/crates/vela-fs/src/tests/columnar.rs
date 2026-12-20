@@ -1,4 +1,4 @@
-//! Version 8 segments: trust, damage, crashes and conflicts.
+//! Sealed segments: trust, damage, crashes and conflicts.
 
 use super::*;
 use crate::col::file::{Footer, HEADER, Reader, TRAILER, Trailer, read_footer};
@@ -42,7 +42,7 @@ fn footer_at(dir: &Path) -> usize {
 fn trust_reads_no_chunk_and_verification_reads_all() {
     let tmp = TempDir::new("col-trust");
     let dir = &tmp.0;
-    let meta = sealed_v8(dir, 1, &lines());
+    let meta = sealed(dir, 1, &lines());
     let seg = dir.join(col_name(1));
     let intact = fs::read(&seg).unwrap();
     assert_eq!(verify_dir(dir, &compute::fast()).unwrap().damaged, [0; 0]);
@@ -60,7 +60,7 @@ fn trust_reads_no_chunk_and_verification_reads_all() {
 fn damage_anywhere_is_found_by_verification_and_never_changes_an_answer_silently() {
     let tmp = TempDir::new("col-damage");
     let dir = &tmp.0;
-    let meta = sealed_v8(dir, 1, &lines());
+    let meta = sealed(dir, 1, &lines());
     let seg = dir.join(col_name(1));
     let intact = fs::read(&seg).unwrap();
     let all = query_dir_report(dir, &everything_spec()).unwrap().records;
@@ -107,7 +107,7 @@ fn damage_anywhere_is_found_by_verification_and_never_changes_an_answer_silently
 fn no_footer_makes_a_reader_panic() {
     let tmp = TempDir::new("col-footer");
     let dir = &tmp.0;
-    sealed_v8(dir, 1, &lines()[..4500]);
+    sealed(dir, 1, &lines()[..4500]);
     let path = dir.join(col_name(1));
     let (trailer, stored, sha256) = read_footer(&mut File::open(&path).unwrap()).unwrap();
     let plain = zstd::decode_all(&stored[..]).unwrap();
@@ -155,8 +155,8 @@ fn no_footer_makes_a_reader_panic() {
 fn a_payload_of_another_seal_is_not_trusted() {
     let (a, b) = (TempDir::new("col-a"), TempDir::new("col-b"));
     let lines = &lines()[..300];
-    let meta = sealed_v8(&a.0, 1, lines);
-    sealed_v8(&b.0, 1, lines);
+    let meta = sealed(&a.0, 1, lines);
+    sealed(&b.0, 1, lines);
     let (seg, other) = (a.0.join(col_name(1)), b.0.join(col_name(1)));
     let intact = fs::read(&seg).unwrap();
     assert_eq!(intact.len() as u64, fs::metadata(&other).unwrap().len());
@@ -181,7 +181,7 @@ fn recovery_completes_every_interrupted_seal() {
     for step in 0..4 {
         let tmp = TempDir::new(&format!("col-crash{step}"));
         let dir = &tmp.0;
-        sealed_v8(dir, 1, lines);
+        sealed(dir, 1, lines);
         let (seg, index) = (dir.join(col_name(1)), dir.join(idx_name(1)));
         fs::write(dir.join(active_name(1)), &raw).unwrap();
         let sealed = fs::read(&seg).unwrap();
@@ -237,7 +237,7 @@ fn raw_is_only_retired_for_an_equal_and_intact_payload() {
     // Damage in a chunk, which trusting the footer would not find.
     let tmp = TempDir::new("col-retire");
     let dir = &tmp.0;
-    sealed_v8(dir, 1, lines);
+    sealed(dir, 1, lines);
     let seg = dir.join(col_name(1));
     let active = dir.join(active_name(1));
     let mut bytes = fs::read(&seg).unwrap();
@@ -252,7 +252,7 @@ fn raw_is_only_retired_for_an_equal_and_intact_payload() {
     // Another text of the same length.
     let tmp = TempDir::new("col-conflict");
     let dir = &tmp.0;
-    sealed_v8(dir, 1, lines);
+    sealed(dir, 1, lines);
     let active = dir.join(active_name(1));
     fs::write(&active, raw.replace("rec-1", "rec-X")).unwrap();
     drop(LogFsStore::open(dir, None).unwrap());
@@ -269,7 +269,7 @@ fn raw_is_only_retired_for_an_equal_and_intact_payload() {
 fn a_payload_without_an_index_is_kept_and_its_number_reserved() {
     let tmp = TempDir::new("col-indexless");
     let dir = &tmp.0;
-    sealed_v8(dir, 7, &lines()[..50]);
+    sealed(dir, 7, &lines()[..50]);
     fs::remove_file(dir.join(idx_name(7))).unwrap();
     let mut store = LogFsStore::open(dir, None).unwrap();
     store.write_legacy_row(&rec(1, T0)).unwrap();
@@ -326,7 +326,7 @@ fn what_segments_hold() {
 fn an_index_is_kept_until_one_of_its_files_changes() {
     let tmp = TempDir::new("cache-hit");
     let dir = &tmp.0;
-    sealed_v8(dir, 1, &lines());
+    sealed(dir, 1, &lines());
     let settle = || std::thread::sleep(std::time::Duration::from_millis(250));
     let open = || {
         let listing = layout::list_for_query(dir, None).unwrap();
@@ -363,7 +363,7 @@ fn an_active_file_that_is_sealed_after_it_was_listed_is_read_as_a_segment() {
     let dir = &tmp.0;
     let active = dir.join(active_name(1));
     assert!(layout::sealed_since(&active, None).is_none());
-    sealed_v8(dir, 1, &lines());
+    sealed(dir, 1, &lines());
     assert!(!active.exists());
     let (path, meta) = layout::sealed_since(&active, None).unwrap();
     assert_eq!(path, dir.join(col_name(1)));
@@ -395,7 +395,7 @@ fn matching_records_keep_the_positions_they_have_in_the_whole_file() {
         let epoch = vela_core::classify(line);
         assert!(matches!(epoch, Some(vela_core::Line::Epoch(..))), "{line}");
     }
-    sealed_v8(dir, 1, &all);
+    sealed(dir, 1, &all);
     let visit = |spec: Option<&QuerySpec>| {
         let mut seen = Vec::new();
         let issues =

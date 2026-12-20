@@ -193,7 +193,7 @@ impl Visit<(Row, usize)> for FindNewest<'_> {
     }
 
     fn wants_segment(&mut self, meta: &SegmentMeta) -> bool {
-        if !meta.matches_base(self.spec) {
+        if !meta.matches_query(self.spec) {
             return false;
         }
         self.newest.compact();
@@ -201,9 +201,7 @@ impl Visit<(Row, usize)> for FindNewest<'_> {
             self.newest.truncated = true;
             return false;
         }
-        // Keep v5 suffix truncation accounting even when v6 could
-        // exclude an older generation without decoding it.
-        meta.matches_search(self.spec)
+        true
     }
 
     fn accept(

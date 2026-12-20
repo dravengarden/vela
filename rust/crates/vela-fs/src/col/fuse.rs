@@ -5,7 +5,6 @@
 //! another version, or a geometry that the formulas could leave, must treat
 //! the filter as left out: it then excludes nothing.
 
-use crate::bloom::splitmix64;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
@@ -62,6 +61,13 @@ pub(crate) fn trigram(part: usize) -> u64 {
             .map(|part| key(Domain::Trigram, &super::token::trigram_text(part)))
             .collect()
     })[part]
+}
+
+pub(crate) fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,7 +263,7 @@ mod tests {
             key(Domain::Trigram, b"a1z")
         );
         let mut set: Vec<u64> = GOLDEN_KEYS.to_vec();
-        assert_eq!(crate::seal::hex(&build(&mut set).unwrap()), GOLDEN_FILTER);
+        assert_eq!(crate::hex(&build(&mut set).unwrap()), GOLDEN_FILTER);
         let seeded = Shape {
             seed: 0x0123_4567_89ab_cdef,
             segment: 64,

@@ -53,5 +53,5 @@ mimalloc = { version = "0.1" }
 workspace = true
 
 [dev-dependencies]
-vela-observability-fs = { workspace = true, features = ["legacy-writer"] }
+vela-observability-fs.workspace = true
 zstd.workspace = true

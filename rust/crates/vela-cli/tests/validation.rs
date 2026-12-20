@@ -2,6 +2,12 @@ use serde_json::json;
 use std::process::Command;
 use vela_sources::SourcesConfig;
 
+/// The raw file of a new stream.
+fn active(stream: &std::path::Path) -> std::path::PathBuf {
+    drop(vela_fs::LogFsStore::open(stream, None).unwrap());
+    stream.join("active-00000000000000000001.jsonl")
+}
+
 #[test]
 fn source_validation_matches_runtime_and_cli() {
     let path = std::env::temp_dir().join(format!(
@@ -53,8 +59,7 @@ fn source_validation_matches_runtime_and_cli() {
 fn aggregate_group_limit_exits_partial() {
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("vela-agg-validation-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut file = std::fs::File::create(dir.join("active.jsonl")).unwrap();
+    let mut file = std::fs::File::create(active(&dir)).unwrap();
     for i in 0..1025 {
         writeln!(
             file,
@@ -84,9 +89,8 @@ fn aggregate_group_limit_exits_partial() {
 fn single_stream_commands_refuse_a_collection() {
     let data = std::env::temp_dir().join(format!("vela-collection-{}", std::process::id()));
     let stream = data.join("logs/api");
-    std::fs::create_dir_all(&stream).unwrap();
     std::fs::write(
-        stream.join("active.jsonl"),
+        active(&stream),
         "{\"ts_ms\":1,\"level\":\"info\",\"service\":\"api\",\"msg\":\"\"}\n",
     )
     .unwrap();

@@ -1,6 +1,6 @@
 //! Single-owner raw metrics. CURRENT authenticates one immutable manifest.
-//! Each WAL frame is addressed by offset, length and digest. A reader never
-//! follows EOF or directory listings to discover committed data.
+//! Blocks are addressed by name, length and digest. A reader never follows
+//! directory listings to discover committed data.
 mod block;
 mod codec;
 pub(crate) mod crc32c;
@@ -10,7 +10,6 @@ mod inflate;
 mod read_plan;
 mod segments;
 mod selector;
-mod wal;
 mod wal2;
 use segments::Segments;
 use selector::Filter;
@@ -61,7 +60,7 @@ pub struct Record {
 impl Record {
     fn fingerprint(&self) -> io::Result<Hash> {
         let mut h = Sha256::new().chain_update(serde_json::to_vec(self)?);
-        // Legacy serde maps nonfinite exponential statistics to null.
+        // JSON maps nonfinite exponential statistics to null.
         if let vela_core::raw::SampleValue::Exponential(x) = &self.sample.value {
             for value in [x.sum, x.min, x.max] {
                 h.update(value.to_le_bytes());
@@ -124,11 +123,9 @@ pub struct Loss {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Frame {
-    #[serde(default = "legacy")]
     format: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    level: Option<u8>,
-    // A block has its own file. WAL frames share the generation's file.
+    level: u8,
+    // Always true: what is not sealed is in the active WAL.
     block: bool,
     generation: u64,
     file: u64,
@@ -165,121 +162,18 @@ impl Drop for Pin {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
-fn legacy() -> u8 {
-    1
-}
 impl Frame {
-    #[inline]
-    fn is_columnar(&self) -> bool {
-        self.format == 2 || self.format == 3
-    }
     fn name(&self) -> String {
-        if self.block {
-            format!("block-{}-{}", self.generation, self.file)
-        } else {
-            format!("wal-{}", self.file)
-        }
+        format!("block-{}-{}", self.generation, self.file)
     }
-    fn rows(&self, root: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Record>> + Send>> {
-        if self.is_columnar() {
-            let pin = Pin::new(&root.join(self.name()));
-            let mut cur = block::Cursor::open(
-                secure::open_regular_file_read(&root.join(self.name()))?,
-                self,
-            )?;
-            Ok(Box::new(std::iter::from_fn(move || {
-                let _hold = &pin;
-                cur.next().transpose()
-            })))
-        } else {
-            Ok(Box::new(self.read(root)?.into_iter().map(Ok)))
-        }
-    }
-    fn read(&self, root: &Path) -> io::Result<Vec<Record>> {
-        if self.format != 1 {
-            return Err(invalid());
-        }
-        let _pin = Pin::new(&root.join(self.name()));
-        let file = secure::open_regular_file_read(&root.join(self.name()))?;
-        self.read_file(&file)
-    }
-    /// The authenticated content of the frame.
-    fn read_data(&self, file: &File) -> io::Result<inflate::Lease> {
-        if self.decoded > MAX_FRAME
-            || self.len > MAX_FRAME as u64
-            || self.block && file.metadata()?.len() != self.len
-        {
-            return Err(invalid());
-        }
-        let mut frame = inflate::lease()?;
-        frame.read(file, self.offset, self.len as usize)?;
-        if hash(&frame.compressed) != self.digest {
-            return Err(invalid());
-        }
-        frame.run(self.decoded)?;
-        Ok(frame)
-    }
-    /// The records of a WAL frame that a query selects, and their series.
-    /// Returns nothing if the frame has to be read in full.
-    fn select(
-        &self,
-        file: &File,
-        (from, to): (u64, u64),
-        filter: Option<&Filter>,
-        known: &block::Known,
-    ) -> Option<(Vec<Record>, Vec<Arc<Series>>)> {
-        let frame = self.read_data(file).ok()?;
-        let found = wal::select(&frame.data, (from, to), |text, parts| {
-            let Some(filter) = filter else {
-                return Some(Some(block::series(text.as_bytes()).ok()?));
-            };
-            let possible = match parts {
-                Some(parts) => filter.possible(parts.name, parts.service),
-                None => filter.possible_text(text)?,
-            };
-            if !possible {
-                return Some(None);
-            }
-            // What is known was selected before.
-            if let Some(series) = known.get(&fold::fingerprint(text.as_bytes())) {
-                return Some(Some(Arc::clone(series)));
-            }
-            let series = block::series(text.as_bytes()).ok()?;
-            Some(filter.matches(&series).then_some(series))
-        })?;
-        (found.count == self.count
-            && found.sequences == (self.first, self.last)
-            && found.times == (self.min_ns, self.max_ns))
-            .then_some((found.rows, found.series))
-    }
-    fn read_file(&self, file: &File) -> io::Result<Vec<Record>> {
-        let frame = self.read_data(file)?;
-        let rows: Vec<Record> = if self.block {
-            codec::unpack(&frame.data)?
-        } else {
-            wal::parse(&frame.data)?
-        };
-        if rows.len() as u64 != self.count
-            || rows.iter().any(|r| !r.sample.valid())
-            || self.block
-                && rows
-                    .iter()
-                    .map(|r| r.sequence)
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    != rows.len()
-            || rows.iter().map(|r| r.sequence).min() != Some(self.first)
-            || rows.iter().map(|r| r.sequence).max() != Some(self.last)
-            || rows.iter().map(|r| r.sample.event_ns).min() != Some(self.min_ns)
-            || rows.iter().map(|r| r.sample.event_ns).max() != Some(self.max_ns)
-            || (!self.block
-                && !rows
-                    .windows(2)
-                    .all(|p| p[0].sequence.checked_add(1) == Some(p[1].sequence)))
-        {
-            return Err(invalid());
-        }
-        Ok(rows)
+    fn rows(&self, root: &Path) -> io::Result<impl Iterator<Item = io::Result<Record>> + Send> {
+        let path = root.join(self.name());
+        let pin = Pin::new(&path);
+        let mut cur = block::Cursor::open(secure::open_regular_file_read(&path)?, self)?;
+        Ok(std::iter::from_fn(move || {
+            let _hold = &pin;
+            cur.next().transpose()
+        }))
     }
 }
 
@@ -301,6 +195,8 @@ impl ActiveWal {
     }
 }
 
+/// Of the manifest.
+const VERSION: u32 = 2;
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Manifest {
     version: u32,
@@ -325,6 +221,14 @@ struct Manifest {
     synced_high: Option<u64>,
 }
 impl Manifest {
+    /// Refuse a store of another version. Changes nothing. Anything else that is
+    /// wrong with it is for the one who opens it to report.
+    pub(crate) fn check(root: &Path) -> io::Result<()> {
+        match Self::load(root) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Err(e),
+            _ => Ok(()),
+        }
+    }
     fn retained(&self) -> Option<u64> {
         self.high
             .checked_sub(self.pruned)?
@@ -353,10 +257,20 @@ impl Manifest {
         Ok((generation, data))
     }
     fn load(root: &Path) -> io::Result<Self> {
+        #[derive(Deserialize)]
+        struct Form {
+            version: u32,
+        }
         let (generation, data) = Self::current(root)?;
+        // Another version can have any other members.
+        if serde_json::from_slice::<Form>(&data)?.version != VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                crate::FsError::UnsupportedFormat(root.to_path_buf()),
+            ));
+        }
         let m: Self = serde_json::from_slice(&data)?;
-        if m.version != 1
-            || m.generation != generation
+        if m.generation != generation
             || m.retained().is_none()
             || !(3_600_000_000_000..=7_200_000_000_000).contains(&m.width_ns)
             || m.epoch.len() != 32
@@ -376,21 +290,14 @@ impl Manifest {
             || m.pruned > 0 && m.pruned_through.is_none()
             || m.frames.iter().any(|f| {
                 f.first == 0
-                    || match f.format {
-                        1 => {
-                            f.level.is_some()
-                                || f.len > MAX_FRAME as u64
-                                || f.decoded > MAX_FRAME
-                                || f.offset.checked_add(f.len).is_none()
-                        }
-                        2 | 3 => !f.block || f.offset != 0 || !matches!(f.level, Some(0..=2)),
-                        _ => true,
-                    }
+                    || f.format != block::FORMAT
+                    || f.level > 2
+                    || !f.block
+                    || f.offset != 0
                     || f.last > m.high
                     || f.first > f.last
                     || f.count == 0
                     || f.count > f.last - f.first + 1
-                    || !f.block && f.count != f.last - f.first + 1
                     || f.min_ns > f.max_ns
             })
         {
@@ -398,6 +305,10 @@ impl Manifest {
         }
         Ok(m)
     }
+}
+/// Whether the raw metrics of `data_dir` are of this format, if it has any.
+pub(crate) fn has_format(data_dir: &Path) -> bool {
+    Manifest::check(&data_dir.join(ROOT)).is_ok()
 }
 fn small(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     let file = secure::open_regular_file_read(path)?;
@@ -637,7 +548,7 @@ pub fn visit_diagnostic(
     }
 }
 
-// CLB2 streams excluded rows without retaining them. The initial
+// Blocks stream excluded rows without retaining them. The initial
 // whole-frame admission checks scan, byte and execution limits. If only
 // intermediate memory fails, find the maximum materialized row count
 // before reading payloads. Keep the full compressed and decoded charges.
@@ -724,8 +635,13 @@ fn scan(
         losses: vec![],
     };
     for attempt in 0..3 {
-        let Ok(mut m) = Manifest::load(&root) else {
-            continue;
+        let mut m = match Manifest::load(&root) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                answer.reasons = vec![crate::format::UNSUPPORTED.into()];
+                return Ok((answer, None));
+            }
+            Err(_) => continue,
         };
         if let Some(s) = &mut segments {
             s.clear();
@@ -740,7 +656,7 @@ fn scan(
             losses: vec![],
         };
         m.frames.sort_unstable_by_key(|f| f.first);
-        let Some(mut read_plan) = read_plan::Plan::prepare(
+        let Some(read_plan) = read_plan::Plan::prepare(
             &root,
             &m.frames,
             from_ns,
@@ -752,18 +668,10 @@ fn scan(
             view.gap(EXHAUSTED);
             return Ok((view, None));
         };
-        if let Some((plan, _, pace, _)) = query {
-            // Narrow candidate WAL frames by time range (including lookbehind) and exact
-            // label selectors before checking scan bounds, including in visit_diagnostic.
-            read_plan.select_wal(
-                &m.frames,
-                (from_ns, through_ns),
-                filter,
-                pace.limits.max_threads,
-            );
-            if visit.is_none() {
-                plan.check_scan(read_plan.scan_bounds())?;
-            }
+        if let Some((plan, ..)) = query
+            && visit.is_none()
+        {
+            plan.check_scan(read_plan.scan_bounds())?;
         }
         let read_plan::Plan {
             mut reads,
@@ -934,7 +842,6 @@ fn scan(
         }
         let mut available = 0;
         let mut window = None;
-        let partial = |f: &Frame| f.is_columnar();
         if let Some((plan, grid, pace, _)) = query {
             if visit.is_none() && wal2_bounds.samples > 0 {
                 plan.check_scan(wal2_bounds)?;
@@ -953,16 +860,9 @@ fn scan(
                 // A diagnostic scan admits one frame at a time. Keep the
                 // shared directory and series budget across the entire fold.
                 let mut decoder = 0;
-                for (read, f) in reads.iter().zip(&m.frames) {
-                    let r = read.bounds;
-                    plan.check_scan(r)?;
-                    if f.is_columnar() {
-                        decoder = decoder.max(r.workspace_bytes);
-                    } else {
-                        b.samples = b.samples.max(r.samples);
-                        b.decoded_bytes = b.decoded_bytes.max(r.decoded_bytes);
-                        b.frame_bytes = b.frame_bytes.max(r.frame_bytes);
-                    }
+                for read in &reads {
+                    plan.check_scan(read.bounds)?;
+                    decoder = decoder.max(read.bounds.workspace_bytes);
                 }
                 if wal2_bounds.samples > 0 {
                     plan.check_scan(wal2_bounds)?;
@@ -991,14 +891,8 @@ fn scan(
                         b.samples = b.samples.saturating_add(read.bounds.samples);
                         b.decoded_bytes = b.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
                         b.frame_bytes = b.frame_bytes.max(read.bounds.frame_bytes);
-                        if partial(f) {
-                            live.workspace_bytes =
-                                live.workspace_bytes.max(read.bounds.workspace_bytes);
-                        } else {
-                            live.samples = live.samples.saturating_add(read.bounds.samples);
-                            live.decoded_bytes =
-                                live.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
-                        }
+                        live.workspace_bytes =
+                            live.workspace_bytes.max(read.bounds.workspace_bytes);
                     }
                     // Reject a large repeated range as soon as a pass exceeds the limits.
                     if hi != u64::MAX {
@@ -1159,9 +1053,7 @@ fn scan(
                         if (from_ns..=through_ns).contains(&row.sample.event_ns)
                             && filter.is_none_or(|h| h.matches(&row.sample.series))
                         {
-                            if let Some(budget) = &mut window
-                                && partial(f)
-                            {
+                            if let Some(budget) = &mut window {
                                 budget.live += segments::weight(&row);
                                 if budget.live > budget.limit {
                                     return Ok(());

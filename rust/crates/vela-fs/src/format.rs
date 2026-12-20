@@ -1,0 +1,107 @@
+//! Which format a store has. One of another format is neither read nor
+//! changed: whatever is in it stays as it is until somebody moves it away.
+
+use crate::{FsError, POLICY_FILE, Policy, fs_security};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+
+/// `format` in the policy of a stream.
+pub(crate) const FORMAT: u32 = 2;
+/// Why a source has none of the records of a stream.
+pub const UNSUPPORTED: &str = "unsupported format";
+
+/// `policy.json` of a stream.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredPolicy<P> {
+    format: u32,
+    #[serde(flatten)]
+    policy: P,
+}
+impl<P> StoredPolicy<P> {
+    pub(crate) fn new(policy: P) -> Self {
+        Self {
+            format: FORMAT,
+            policy,
+        }
+    }
+}
+
+/// Whether a stream with this file has records, or had them.
+fn is_content(name: &str) -> bool {
+    name.starts_with("active") && name.contains(".jsonl")
+        || name.starts_with("seg-")
+        || name.starts_with("torn-")
+}
+
+/// Refuse a stream of another format. A directory without any generation is a
+/// new stream, or none yet. Only reads.
+pub fn check_stream(dir: &Path) -> Result<(), FsError> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    let mut has_content = false;
+    for entry in entries {
+        if entry?.file_name().to_str().is_some_and(is_content) {
+            has_content = true;
+            break;
+        }
+    }
+    if !has_content || has_format(dir)? {
+        Ok(())
+    } else {
+        Err(FsError::UnsupportedFormat(dir.to_path_buf()))
+    }
+}
+
+/// Make `dir` a stream of this format, for tests that write its files.
+#[cfg(test)]
+pub(crate) fn make_stream(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let policy = serde_json::to_vec(&StoredPolicy::new(Policy::default())).unwrap();
+    std::fs::write(dir.join(POLICY_FILE), policy).unwrap();
+}
+
+/// A policy that cannot be parsed has no format.
+fn has_format(dir: &Path) -> io::Result<bool> {
+    let bytes = match fs_security::read_regular_file_bounded(&dir.join(POLICY_FILE), 64 << 10) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(false);
+        }
+        bytes => bytes?,
+    };
+    Ok(serde_json::from_slice::<StoredPolicy<Policy>>(&bytes)
+        .is_ok_and(|stored| stored.format == FORMAT && stored.policy.validate().is_ok()))
+}
+
+/// Every store under the data directory of a server that has another format.
+pub fn unsupported_stores(data_dir: &Path) -> Result<Vec<std::path::PathBuf>, FsError> {
+    let mut found = Vec::new();
+    for signal in ["logs", "traces"] {
+        let entries = match std::fs::read_dir(data_dir.join(signal)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            // Opening it tells what else is wrong.
+            if let Err(FsError::UnsupportedFormat(dir)) = check_stream(&entry.path()) {
+                found.push(dir);
+            }
+        }
+    }
+    if !crate::raw::has_format(data_dir) {
+        found.push(data_dir.join(crate::raw::ROOT));
+    }
+    found.sort_unstable();
+    Ok(found)
+}

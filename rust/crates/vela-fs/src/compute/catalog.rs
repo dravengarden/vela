@@ -146,7 +146,6 @@ pub struct Catalog {
     pub fields: BTreeMap<String, Field>,
     pub total: u64,
     pub capped: bool,
-    seal: u64,
 }
 /// Builds a [`Catalog`]. Records of one stream mostly have the same fields in
 /// the same order, so each field is first looked for where the last one was.
@@ -272,7 +271,6 @@ impl CatalogBuilder {
                 .collect(),
             total: self.total,
             capped: self.capped,
-            seal: 0,
         }
     }
 }
@@ -312,47 +310,16 @@ impl Catalog {
             }
         }
     }
-    // Bind the extension to the original v5 seal. Legacy readers can ignore
-    // it and continue validating the original canonical metadata checksum.
-    pub(crate) fn seal(&mut self, base: u64) {
-        self.seal = 0;
-        self.seal = serde_json::to_vec(&(base, &self))
-            .unwrap()
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325, |h, b| {
-                (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-            });
-    }
     pub(super) fn load(path: &Path, meta: &SegmentMeta, pace: &super::Pacer) -> Option<Self> {
-        #[derive(Deserialize)]
-        struct Extra {
-            catalog: Catalog,
-        }
-        if meta.version >= 8 {
-            let (file, footer) = meta.columns_of(path)?;
-            let footer = crate::col::file::Footer::decode(footer).ok()?;
-            let raw = crate::col::file::Reader::new(file)
-                .ok()?
-                .catalog(&footer)
-                .ok()?;
-            pace.batch(raw.len());
-            let c: Self = serde_json::from_slice(&raw).ok()?;
-            return (c.total == meta.record_count && c.fields.len() <= 518).then_some(c);
-        }
-        let name = meta.file.strip_suffix(".jsonl.zst")?;
-        if path.file_name()?.to_str()? != meta.file {
-            return None;
-        }
-        let raw = super::bounded(
-            &path.with_file_name(format!("{name}.idx.json")),
-            4 << 20,
-            Some(pace),
-        )
-        .ok()?;
-        let mut c = serde_json::from_slice::<Extra>(&raw).ok()?.catalog;
-        let seal = c.seal;
-        c.seal(meta.meta_checksum?);
-        (c.seal == seal && c.total == meta.record_count && c.fields.len() <= 518).then_some(c)
+        let (file, footer) = meta.columns_of(path)?;
+        let footer = crate::col::file::Footer::decode(footer).ok()?;
+        let raw = crate::col::file::Reader::new(file)
+            .ok()?
+            .catalog(&footer)
+            .ok()?;
+        pace.batch(raw.len());
+        let c: Self = serde_json::from_slice(&raw).ok()?;
+        (c.total == meta.record_count && c.fields.len() <= 518).then_some(c)
     }
     pub(super) fn excludes(&self, p: &PhysicalPlan) -> bool {
         // Only skip if all projected fields are present and well typed.

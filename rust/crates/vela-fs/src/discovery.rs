@@ -27,7 +27,10 @@ fn stream_marker(dir: &Path, pace: Option<&Pacer>) -> io::Result<bool> {
         let name = name.to_string_lossy();
         if (name == "policy.json"
             || name.starts_with("active") && name.ends_with(".jsonl")
-            || name.starts_with("seg-") && (name.ends_with(".col") || name.ends_with(".jsonl.zst")))
+            || name.starts_with("seg-")
+                && [".col", ".jsonl.zst", ".blocks", ".json"]
+                    .iter()
+                    .any(|end| name.ends_with(end)))
             && !entry.file_type()?.is_dir()
         {
             return Ok(true);
@@ -206,11 +209,12 @@ pub(crate) fn open_data_streams<T>(
         ));
     }
     if !any_collection && paths.is_empty() && issues.is_empty() {
-        // Preserve legacy layouts and diagnostics for orphaned files.
+        // An empty stream, or one with nothing but orphaned files.
         return Ok(Opened::of(open(root)?));
     }
     paths.sort_unstable();
     let mut streams = Vec::with_capacity(paths.len());
+    let mut refused = None;
     for path in paths {
         if pace.is_some_and(|p| !p.batch(0)) {
             break;
@@ -220,8 +224,20 @@ pub(crate) fn open_data_streams<T>(
             streams.push((path, Err(issue)));
             continue;
         }
-        let stream = open(&path).map_err(|e| format!("{}: {e}", path.display()));
+        let stream = open(&path).map_err(|err| match err {
+            FsError::UnsupportedFormat(dir) => {
+                let issue = format!("{}: {}", dir.display(), crate::UNSUPPORTED);
+                refused.get_or_insert(dir);
+                issue
+            }
+            err => format!("{}: {err}", path.display()),
+        });
         streams.push((path, stream));
+    }
+    if let Some(dir) = refused
+        && streams.iter().all(|(_, stream)| stream.is_err())
+    {
+        return Err(FsError::UnsupportedFormat(dir));
     }
     Ok(Opened {
         streams,

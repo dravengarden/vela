@@ -525,7 +525,7 @@ mod tests {
     }
     fn many(text: impl Fn(u64) -> String) -> Vec<Vec<u8>> {
         (0..3_000)
-            .map(|n| text(crate::bloom::splitmix64(n)).into_bytes())
+            .map(|n| text(crate::col::fuse::splitmix64(n)).into_bytes())
             .collect()
     }
 
@@ -597,7 +597,7 @@ mod tests {
         assert!(round_trip(&many(|n| format!("{:06}", n % 1_000))) < 3_000 * 2);
         assert!(round_trip(&many(|n| ["red", "green"][n as usize % 2].into())) < 3_100);
         let uuid = |n: u64| {
-            let hash = crate::bloom::splitmix64(n);
+            let hash = crate::col::fuse::splitmix64(n);
             let (high, mid, low) = (n >> 32, n >> 16 & 0xffff, n & 0xffff);
             let (node, rest) = (hash >> 48, hash & 0xffff_ffff_ffff);
             format!("{high:08x}-{mid:04x}-{low:04x}-{node:04x}-{rest:012x}")

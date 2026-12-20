@@ -1,4 +1,4 @@
-//! Bounded concurrent LRU cache of verified immutable `CLB2`/`CLB3` footers
+//! Bounded concurrent LRU cache of verified immutable `CLB3` footers
 //! keyed by `(path, len, manifest_digest, dev, ino, mtime, ctime)`.
 use super::{Found, Group, Hash, Places, Selected, parsed_bytes, series};
 use crate::raw::{
@@ -72,8 +72,7 @@ pub(super) struct DictMeta {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct FrameMeta {
-    pub format: u8,
-    pub level: Option<u8>,
+    pub level: u8,
     pub decoded: usize,
     pub first: u64,
     pub last: u64,
@@ -85,7 +84,6 @@ pub(super) struct FrameMeta {
 impl From<&Frame> for FrameMeta {
     fn from(f: &Frame) -> Self {
         Self {
-            format: f.format,
             level: f.level,
             decoded: f.decoded,
             first: f.first,

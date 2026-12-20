@@ -375,7 +375,7 @@ impl<'a> Columnar<'a> {
         plan: &'a PhysicalPlan,
         spec: &'a QuerySpec,
     ) -> Option<Self> {
-        let footer = blocks.columns.as_deref()?;
+        let footer = &*blocks.columns;
         if spec.filter.is_some()
             || !blocks.is_stable()
             || footer.defined.len() > vela_core::MAX_FILE_DEFS

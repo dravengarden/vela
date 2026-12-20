@@ -1,15 +1,13 @@
 //! The single-owner stream: append, rotate, compress, recover, retain.
 //!
-//! Why a single owner: the legacy (0.1) store let `vela maintain` rename `active.jsonl` while a
-//! writer still held a buffered handle, so later writes went into a file that was
-//! then compressed and deleted. Now only the process holding `owner.lock`
+//! Why a single owner: the first store let `vela maintain` rename the active file
+//! while a writer still held a buffered handle, so later writes went into a file
+//! that was then compressed and deleted. Now only the process holding `owner.lock`
 //! creates, renames, or deletes files, and the active file is never renamed.
 
-use crate::blocks::BlocksBuilder;
 use crate::col::file::{Target, Writer};
+use crate::format::{StoredPolicy, check_stream};
 use crate::fs_security;
-#[cfg(any(test, feature = "legacy-writer"))]
-use crate::layout::seg_name;
 use crate::layout::{self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name};
 use crate::summary::SummaryBuilder;
 use crate::summary::Written;
@@ -217,46 +215,21 @@ pub(crate) fn sync_dir(dir: &Path) {
     let _ = fs_security::sync_dir(dir);
 }
 
-/// A legacy (0.1) directory (shared `active.jsonl` or legacy segment sidecars).
-pub fn is_legacy_stream_dir(dir: &Path) -> Result<bool, FsError> {
-    is_legacy_dir(dir)
-}
-
-fn is_legacy_dir(dir: &Path) -> Result<bool, FsError> {
-    for entry in fs::read_dir(dir)? {
-        let Ok(name) = entry?.file_name().into_string() else {
-            continue;
-        };
-        if name == layout::LEGACY_ACTIVE || layout::legacy_payload_for_meta(&name).is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn load_or_store_policy(
     dir: &Path,
     policy: Option<Policy>,
     access: fs_security::EvidenceAccess,
 ) -> Result<Policy, FsError> {
     let path = dir.join(POLICY_FILE);
-    match policy {
-        Some(p) => {
-            p.validate()?;
-            crate::atomic_write_json_with_access(&path, &p, access)?;
-            Ok(p)
-        }
-        None if path.exists() => {
-            let p: Policy = serde_json::from_slice(&fs_security::read_private_file(&path)?)?;
-            p.validate()?;
-            Ok(p)
-        }
-        None => {
-            let p = Policy::default();
-            crate::atomic_write_json_with_access(&path, &p, access)?;
-            Ok(p)
-        }
-    }
+    let policy = match policy {
+        Some(policy) => policy,
+        None if path.exists() => serde_json::from_slice(&fs_security::read_private_file(&path)?)?,
+        None => Policy::default(),
+    };
+    policy.validate()?;
+    // Synced before there is any generation, which would have no format else.
+    crate::atomic_write_json_with_access(&path, &StoredPolicy::new(&policy), access)?;
+    Ok(policy)
 }
 
 impl StreamCore {
@@ -299,12 +272,10 @@ impl StreamCore {
         #[cfg(test)] sync_hook: Option<SyncHook>,
     ) -> Result<Self, FsError> {
         // Inspect existing directories read-only BEFORE lock creation or permission changes
-        // so read-only legacy 0.1 stream directories are never modified (R15#24) and live
+        // so that a stream of another format is never modified (R15#24) and live
         // streams owned by another process never have their permissions revoked (#7).
         let dir_exists = fs_security::validate_dir_read_only(dir)?;
-        if dir_exists && is_legacy_dir(dir)? {
-            return Err(FsError::LegacyLayout);
-        }
+        check_stream(dir)?;
         let lock = if dir_exists {
             // Verify ancestors read-only (non-mutating), acquire `owner.lock` FIRST, and only
             // verify/apply directory access AFTER holding the exclusive owner lock (#7).
@@ -328,9 +299,7 @@ impl StreamCore {
             }
             lock
         };
-        if is_legacy_dir(dir)? {
-            return Err(FsError::LegacyLayout);
-        }
+        check_stream(dir)?;
         let old_policy_len = fs::symlink_metadata(dir.join(POLICY_FILE)).map_or(0, |m| m.len());
         let policy = load_or_store_policy(dir, policy, access)?;
         let new_policy_len = fs::symlink_metadata(dir.join(POLICY_FILE)).map_or(0, |m| m.len());
@@ -361,14 +330,6 @@ impl StreamCore {
             open_freed_bytes: old_policy_len.saturating_sub(new_policy_len),
             open_sync_error: None,
         };
-        // Earlier versions remembered their daily checks here.
-        let checks = dir.join(crate::checks::CHECKS_FILE);
-        if let Ok(file) = fs::symlink_metadata(&checks)
-            && file.is_file()
-            && fs::remove_file(&checks).is_ok()
-        {
-            core.open_freed_bytes = core.open_freed_bytes.saturating_add(file.len());
-        }
         core.recover()?;
         Ok(core)
     }
@@ -504,7 +465,6 @@ impl StreamCore {
         let mut actives = BTreeSet::new();
         let mut segments = BTreeSet::new();
         let mut indexes = BTreeSet::new();
-        let mut blocks = Vec::new();
         let mut max_n = 0_u64;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -534,8 +494,6 @@ impl StreamCore {
                 None => {
                     if name == HALTED_FILE {
                         self.halted = true;
-                    } else if let Some(n) = layout::parse_blocks_name(&name) {
-                        blocks.push(n);
                     } else if let Some(n) = layout::parse_quarantine_name(&name) {
                         max_n = max_n.max(n);
                     } else if let Some(stem) = name.strip_suffix(".len")
@@ -568,11 +526,6 @@ impl StreamCore {
             } else {
                 ambiguous_gens.insert(n);
             }
-        }
-        for n in blocks {
-            self.open_freed_bytes = self
-                .open_freed_bytes
-                .saturating_add(remove_orphan_blocks(&self.dir, n));
         }
         let mut open_raw = Vec::new();
         for &n in &actives {
@@ -662,7 +615,7 @@ impl StreamCore {
             return None;
         }
         // Reuse an existing valid 2-slot `.len` sidecar in place without truncating it;
-        // if migrating a legacy or missing sidecar, publish the 2-slot pair atomically so a
+        // without a whole one, publish the 2-slot pair atomically so a
         // crash can never leave an unreadable zero-byte `.len` file (R7#3, R8#1).
         let len_path = layout::committed_len_path(&path);
         let old_sidecar_len = fs::symlink_metadata(&len_path).map_or(0, |m| m.len());
@@ -1297,7 +1250,7 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
 /// Whether a segment has the text of `raw`, which has `prefix_len` bytes, and
 /// is intact.
 pub(crate) fn same_text(seg_path: &Path, mut raw: impl Read, prefix_len: u64) -> bool {
-    let Ok(mut dec) = crate::unverified_text(seg_path, |file| Box::new(file)) else {
+    let Ok(mut dec) = crate::col::file::unverified_text(seg_path) else {
         return false;
     };
     let mut rbuf = [0u8; 8192];
@@ -1328,14 +1281,13 @@ pub(crate) fn same_text(seg_path: &Path, mut raw: impl Read, prefix_len: u64) ->
 }
 
 /// Stream-validate and summarize the committed prefix of `active-<n>.jsonl` in O(1) RAM (R16#18).
-fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, BlocksBuilder)> {
+fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta)> {
     let prefix_len = committed_active_prefix_len(path)?;
     let mut builder = SummaryBuilder::new(prefix_len);
     if prefix_len > 0 {
         summarize_prefix(path, prefix_len, &mut builder)?;
     }
-    let (meta, blocks) = builder.finish();
-    Ok((prefix_len, meta, blocks))
+    Ok((prefix_len, builder.finish()))
 }
 
 /// Show `builder` the first `prefix_len` bytes of a raw file, and return their
@@ -1502,7 +1454,7 @@ fn may_replace_segment(dir: &Path, n: u64, active: &Path, prefix_len: u64) -> bo
         let mut raw = fs_security::open_private_file_read(active)?.take(prefix_len);
         let mut hash = Sha256::new();
         io::copy(&mut raw, &mut hash)?;
-        Ok(crate::seal::hex(&hash.finalize()))
+        Ok(crate::hex(&hash.finalize()))
     };
     // The index has to be that of this segment, and not of one that it replaced.
     meta.is_trusted_for(&seg)
@@ -1530,9 +1482,9 @@ fn seal_prefix(
         let (mut meta, written) = builder.finish_columns()?;
         meta.file = layout::col_name(n);
         meta.compressed_bytes = written.len;
-        meta.seal = Some(crate::seal::hex(&id));
-        meta.footer_sha256 = Some(crate::seal::hex(&written.footer_sha256));
-        meta.raw_prefix_sha256 = Some(crate::seal::hex(&raw));
+        meta.seal = Some(crate::hex(&id));
+        meta.footer_sha256 = Some(crate::hex(&written.footer_sha256));
+        meta.raw_prefix_sha256 = Some(crate::hex(&raw));
         meta.raw_prefix_len = Some(prefix_len);
         meta.meta_checksum = Some(meta.compute_meta_checksum());
         Ok((meta, written))
@@ -1663,143 +1615,6 @@ pub(crate) fn compress_with_delta_budgeted(
     )
 }
 
-/// As the writer of version 7 did: compressed lines in `seg-<n>.jsonl.zst` with
-/// `seg-<n>.idx.json` and `seg-<n>.blocks`. Only tests of reading them need it.
-#[cfg(any(test, feature = "legacy-writer"))]
-pub(crate) fn compress_lines(
-    dir: &Path,
-    n: u64,
-    zstd_level: i32,
-    disk_budget: Option<&dyn crate::DiskBudgetHook>,
-    access: fs_security::EvidenceAccess,
-) -> Result<bool, FsError> {
-    let active = dir.join(active_name(n));
-    let (prefix_len, mut meta, mut blocks) = match summarize_active_file_checked(&active) {
-        Ok(summary) => summary,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
-    };
-    if prefix_len == 0 {
-        return remove_empty(dir, &active, disk_budget);
-    }
-    meta.file = seg_name(n);
-    meta.compressed_bytes = u64::MAX;
-    meta.seal = Some("0".repeat(32));
-    meta.frames = Some(u64::MAX);
-    meta.meta_checksum = Some(u64::MAX);
-    let idx_upper = serde_json::to_vec_pretty(&meta)
-        .map_or(64 * 1024, |v| v.len() as u64)
-        .saturating_add(256);
-    let raw_len = prefix_len;
-    let cuts = blocks.finish();
-    let zstd_upper = raw_len
-        .saturating_add(raw_len / 64)
-        .saturating_add(4096 + 64 * cuts.len() as u64 + crate::seal::LEN);
-    let workspace_upper = zstd_upper.saturating_add(idx_upper);
-    let mut blocks = Some(blocks);
-    let budget_guard = if let Some(hook) = disk_budget {
-        let with_blocks = blocks.as_ref().map_or(0, BlocksBuilder::upper_bound);
-        let guard = hook
-            .try_reserve(workspace_upper.saturating_add(with_blocks))
-            .or_else(|| {
-                // The block index is optional. The segment is not.
-                blocks = None;
-                hook.try_reserve(workspace_upper)
-            });
-        let Some(g) = guard else {
-            return Ok(false);
-        };
-        Some(g)
-    } else {
-        None
-    };
-
-    let res = (|| -> Result<(u64, u64), FsError> {
-        let seg = dir.join(seg_name(n));
-        let mut pinned = fs_security::create_pinned_evidence_temp_file(&seg, access)?;
-        let mut out = pinned
-            .file
-            .take()
-            .ok_or_else(|| FsError::Io(io::Error::other("missing pinned temp file handle")))?;
-        // An active file that became shorter fails as an unexpected end. The
-        // comparison below catches any other change.
-        let src = fs_security::open_private_file_read(&active)?;
-        let frames = crate::blocks::compress(src.take(prefix_len), &cuts, zstd_level, &mut out)?;
-        let data_len = frames.iter().map(|f| f.len).sum();
-        let trailer = crate::seal::Trailer::new(n, frames.len() as u64, data_len)?;
-        out.write_all(&trailer.encode())?;
-        out.sync_all()?;
-        drop(out);
-        // Stream-verify the compressed copy byte-for-byte against the committed raw prefix (R16#18).
-        if !compressed_matches_committed_raw(&pinned.path, &active) {
-            return Err(FsError::Io(io::Error::other("compressed segment mismatch")));
-        }
-        match pinned.sync_and_publish(&seg)? {
-            fs_security::AtomicWriteOutcome::Synced => {}
-            fs_security::AtomicWriteOutcome::PublishedUnsynced(err) => return Err(err.into()),
-        }
-        let sealed_ms = now_epoch_ms();
-        meta.seal_for_segment(&seg)?;
-        let idx = dir.join(idx_name(n));
-        // Before the index, which completes the segment. A crash in between
-        // leaves a file that no later segment matches.
-        let blocks_path = dir.join(layout::blocks_name(n));
-        let blocks_len = blocks
-            .and_then(|blocks| blocks.encode(&meta, &frames, &trailer, sealed_ms))
-            .filter(|bytes| fs_security::atomic_write_evidence(&blocks_path, bytes, access).is_ok())
-            .map_or(0, |bytes| bytes.len() as u64);
-        if let Err(err) = crate::atomic_write_json_with_access(&idx, &meta, access) {
-            let _ = fs::remove_file(&blocks_path);
-            let _ = fs::remove_file(&seg);
-            return Err(err);
-        }
-        let idx_len = idx.metadata().map_or(0, |m| m.len());
-        let removed_raw = remove_active_and_sidecar(&active)?;
-        sync_dir(dir);
-        Ok((
-            meta.compressed_bytes
-                .saturating_add(idx_len)
-                .saturating_add(blocks_len),
-            removed_raw,
-        ))
-    })();
-
-    settle(res, budget_guard)
-}
-
-/// Seal all segments of `dir` again as the writer of version 7 did. It has no
-/// owner meanwhile.
-#[cfg(feature = "legacy-writer")]
-pub fn seal_as_version_7(dir: &Path) -> Result<(), FsError> {
-    for (path, _) in layout::list(dir)?.segments {
-        let name = path.file_name().and_then(|name| name.to_str());
-        let Some(StoreName::Segment(n)) = name.and_then(parse_store_name) else {
-            continue;
-        };
-        let mut raw = Vec::new();
-        crate::unverified_text(&path, |file| Box::new(file))?.read_to_end(&mut raw)?;
-        fs_security::atomic_write_private(&dir.join(active_name(n)), &raw)?;
-        fs::remove_file(dir.join(idx_name(n)))?;
-        fs::remove_file(&path)?;
-        let access = fs_security::EvidenceAccess::Private;
-        if !compress_lines(dir, n, 3, None, access)? {
-            return Err(FsError::Io(io::Error::other("nothing to seal")));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn compress_old(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
-    compress_lines(
-        dir,
-        n,
-        zstd_level,
-        None,
-        fs_security::EvidenceAccess::Private,
-    )
-}
-
 #[cfg(test)]
 pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
     compress_with_delta_budgeted(dir, n, zstd_level, None)
@@ -1812,21 +1627,6 @@ pub(crate) fn compress_with_access(
     access: fs_security::EvidenceAccess,
 ) -> Result<bool, FsError> {
     compress_with_delta_budgeted_with_access(dir, n, zstd_level, None, access)
-}
-
-/// Summarize complete lines of a raw file using the unified typed `DecodedLine` classifier,
-/// populating v4 Bloom indexes for O(1) cold-segment pruning on `trace_id`, `span_id`, and `code`.
-#[cfg(test)]
-fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
-    let mut builder = SummaryBuilder::new(bytes.len() as u64);
-    for raw_line in bytes.split(|&b| b == b'\n') {
-        if raw_line.is_empty() {
-            continue;
-        }
-        let line = std::str::from_utf8(raw_line).map_err(|_| ())?;
-        builder.line(line, &[raw_line, b"\n"].concat())?;
-    }
-    Ok(builder.finish().0)
 }
 
 /// Retire any duplicate raw `active-<n>.jsonl` for generation `n`, unlink the finalized
@@ -1857,16 +1657,8 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
         Err(err) => return Err(err.into()),
     }
 
-    let sidecars = if let Some(StoreName::Segment(n)) = parse_store_name(name) {
-        vec![idx_name(n), layout::blocks_name(n)]
-    } else {
-        name.strip_suffix(".jsonl.zst")
-            .map(|stem| format!("{stem}.meta.json"))
-            .into_iter()
-            .collect()
-    };
-    for sc in sidecars {
-        let sc = payload.with_file_name(sc);
+    if let Some(StoreName::Segment(n)) = parse_store_name(name) {
+        let sc = payload.with_file_name(idx_name(n));
         // Measure strictly with `symlink_metadata` so unlinking a symlink sidecar never credits
         // its referent's size toward the global cap (R15#12).
         let sc_len = match fs::symlink_metadata(&sc) {
@@ -1881,22 +1673,6 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
         }
     }
     Ok(freed)
-}
-
-/// Remove the block index of a segment that is gone or was never completed, such
-/// as one reclaimed by an older version. The caller owns the stream.
-pub(crate) fn remove_orphan_blocks(dir: &Path, n: u64) -> u64 {
-    let path = dir.join(layout::blocks_name(n));
-    let exists = |name: String| dir.join(name).symlink_metadata().is_ok();
-    let Ok(file) = fs::symlink_metadata(&path) else {
-        return 0;
-    };
-    if layout::payload(dir, n).symlink_metadata().is_ok() && exists(idx_name(n))
-        || fs::remove_file(&path).is_err()
-    {
-        return 0;
-    }
-    file.len()
 }
 
 /// Delete the oldest segments past `retain_seconds` or while over `max_bytes`.
@@ -2012,7 +1788,7 @@ pub(crate) fn retain_with_delta_with_access(
             break;
         }
         let len = active_generation_bytes(path);
-        let Ok((_, checked_meta, _)) = summarize_active_file_checked(path) else {
+        let Ok((_, checked_meta)) = summarize_active_file_checked(path) else {
             // Corrupt complete line in raw file: keep file so readers report unreadable (#23).
             continue;
         };
@@ -2063,16 +1839,11 @@ pub(crate) fn retain_with_delta_with_access(
 /// Observed total on-disk bytes for a finalized segment generation (payload + index/meta sidecar) (R14#30).
 pub(crate) fn segment_generation_bytes(dir: &Path, seg_path: &Path) -> u64 {
     let mut total = fs::symlink_metadata(seg_path).map_or(0, |m| m.len());
-    if let Some(name) = seg_path.file_name().and_then(|n| n.to_str()) {
-        if let Some(StoreName::Segment(n)) = parse_store_name(name) {
-            for sidecar in [idx_name(n), layout::blocks_name(n)] {
-                total = total
-                    .saturating_add(fs::symlink_metadata(dir.join(sidecar)).map_or(0, |m| m.len()));
-            }
-        } else if let Some(stem) = name.strip_suffix(".jsonl.zst") {
-            let meta_path = dir.join(format!("{stem}.meta.json"));
-            total = total.saturating_add(fs::symlink_metadata(meta_path).map_or(0, |m| m.len()));
-        }
+    if let Some(name) = seg_path.file_name().and_then(|n| n.to_str())
+        && let Some(StoreName::Segment(n)) = parse_store_name(name)
+    {
+        let index = dir.join(idx_name(n));
+        total = total.saturating_add(fs::symlink_metadata(index).map_or(0, |m| m.len()));
     }
     total
 }
@@ -2088,7 +1859,7 @@ pub(crate) fn active_generation_bytes(active_path: &Path) -> u64 {
 /// Baseline decompressed byte budget for small untrusted/pre-upgrade segments (blocks tiny zstd bombs).
 const MAX_VALIDATE_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 /// Upper decompressed byte bound for legitimately large pre-existing segments (R17#12).
-const MAX_LEGACY_VALIDATE_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_LARGE_VALIDATE_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Maximum single line length accepted during bounded streaming segment validation (R14#17).
 const MAX_VALIDATE_LINE_BYTES: usize = MAX_RECORD_LINE_BYTES;
 
@@ -2142,12 +1913,10 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
 
 fn sidecar_identity(dir: &Path, seg_path: &Path) -> Option<FileIdentity> {
     let name = seg_path.file_name()?.to_str()?;
-    let sc = if let Some(StoreName::Segment(n)) = parse_store_name(name) {
-        dir.join(idx_name(n))
-    } else {
-        let stem = name.strip_suffix(".jsonl.zst")?;
-        dir.join(format!("{stem}.meta.json"))
+    let StoreName::Segment(n) = parse_store_name(name)? else {
+        return None;
     };
+    let sc = dir.join(idx_name(n));
     file_identity(&sc)
 }
 
@@ -2173,10 +1942,10 @@ fn validated_segment_max_ts(path: &Path, meta: &SegmentMeta) -> Option<u64> {
     let max_decompressed = MAX_VALIDATE_DECOMPRESSED_BYTES.max(
         compressed_len
             .saturating_mul(256)
-            .min(MAX_LEGACY_VALIDATE_DECOMPRESSED_BYTES),
+            .min(MAX_LARGE_VALIDATE_DECOMPRESSED_BYTES),
     );
     drop(f);
-    let dec = crate::unverified_text(path, |file| Box::new(file)).ok()?;
+    let dec = crate::col::file::unverified_text(path).ok()?;
     let mut reader = BufReader::new(dec);
     let mut decoder = LineDecoder::default();
     let mut buf = Vec::with_capacity(4096);
@@ -2246,9 +2015,6 @@ fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
 /// Return all valid finalized segments in `dir` ranked ascending by `(validated_max_ts, filename)`
 /// using identity-verified caching to avoid quadratic re-hashing during bulk eviction (R17#25).
 pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>, FsError> {
-    if is_legacy_dir(dir)? {
-        return Ok(Vec::new());
-    }
     let listing = layout::list_files(dir)?;
     let mut out = Vec::with_capacity(listing.segments.len());
     for (path, meta) in listing.segments {
@@ -2272,9 +2038,6 @@ pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>
 fn pick_oldest_validated_segment(
     dir: &Path,
 ) -> Result<Option<(u64, u64, PathBuf, String)>, FsError> {
-    if is_legacy_dir(dir)? {
-        return Ok(None);
-    }
     let listing = layout::list_files(dir)?;
     let mut best: Option<(u64, u64, PathBuf, String)> = None;
     for (path, meta) in listing.segments {
@@ -2316,10 +2079,7 @@ fn segment_has_committed_record(dir: &Path, seg_path: &Path, n: u64) -> bool {
     {
         return meta.record_count > 0;
     }
-    let Ok(f) = fs_security::open_regular_file_read(seg_path) else {
-        return false;
-    };
-    let Ok(dec) = zstd::stream::read::Decoder::new(f) else {
+    let Ok(dec) = crate::col::file::unverified_text(seg_path) else {
         return false;
     };
     let mut reader = BufReader::new(dec);
@@ -2509,9 +2269,7 @@ pub(crate) fn evict_segment_if_oldest_with_delta_access(
     }
     let fresh_meta = match parse_store_name(&name) {
         Some(StoreName::Segment(n)) => layout::read_meta(&dir.join(idx_name(n))),
-        _ => name
-            .strip_suffix(".jsonl.zst")
-            .and_then(|stem| layout::read_meta(&dir.join(format!("{stem}.meta.json")))),
+        _ => None,
     }
     .unwrap_or_else(|| SegmentMeta::untrusted(name.clone()));
     let Some(max_ts) = validated_segment_max_ts(&path, &fresh_meta) else {
@@ -2528,14 +2286,11 @@ pub(crate) fn evict_segment_if_oldest(dir: &Path, expected_name: &str) -> Result
 }
 
 /// Return `(effective_max_ts_ms, raw_generation_bytes, filename)` for the oldest reclaimable
-/// raw `active-*.jsonl` file in `dir`, excluding legacy 0.1 stream dirs (#12, #13, R14#4, R14#30).
+/// raw `active-*.jsonl` file in `dir` (#12, #13, R14#4, R14#30).
 pub fn oldest_evictable_raw_dir(
     dir: &Path,
     include_newest: bool,
 ) -> Result<Option<(u64, u64, String)>, FsError> {
-    if is_legacy_dir(dir)? {
-        return Ok(None);
-    }
     let listing = layout::list(dir)?;
     let mut raws: Vec<&PathBuf> = listing
         .actives
@@ -2551,7 +2306,7 @@ pub fn oldest_evictable_raw_dir(
     }
     let mut best: Option<(u64, u64, String)> = None;
     for path in raws {
-        let Ok((_, checked_meta, _)) = summarize_active_file_checked(path) else {
+        let Ok((_, checked_meta)) = summarize_active_file_checked(path) else {
             continue;
         };
         let len = active_generation_bytes(path);
@@ -2616,7 +2371,7 @@ pub(crate) fn oldest_evictable_sealed_raw_in(
     for &n in allowed_sealed_gens {
         let name = active_name(n);
         let path = dir.join(&name);
-        let Ok((_, checked_meta, _)) = summarize_active_file_checked(&path) else {
+        let Ok((_, checked_meta)) = summarize_active_file_checked(&path) else {
             continue;
         };
         let eff_max = checked_meta.max_ts_ms;
@@ -2696,13 +2451,11 @@ pub(crate) fn evict_oldest_sealed_raw_in_with_delta_access(
     evict_sealed_raw_if_oldest_in_with_delta_access(dir, allowed_sealed_gens, None, access)
 }
 
-/// Non-blockingly validate and acquire the exclusive `owner.lock` for a writable v2 stream directory.
-/// Excludes read-only legacy 0.1 directories BEFORE creating or opening `owner.lock` (R14#4).
+/// Non-blockingly validate and acquire the exclusive `owner.lock` for a stream directory.
+/// Refuses a stream of another format BEFORE creating or opening `owner.lock` (R14#4).
 pub fn try_lock_stream_dir(dir: &Path) -> Result<File, FsError> {
     fs_security::validate_dir_read_only(dir)?;
-    if is_legacy_dir(dir)? {
-        return Err(FsError::LegacyLayout);
-    }
+    check_stream(dir)?;
     let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),
@@ -2749,11 +2502,11 @@ pub fn evict_oldest_raw_locked(dir: &Path, expected_name: &str) -> Result<u64, F
 
 /// Sum bytes in `dir` that are genuinely evictable (finalized segments + their index
 /// sidecars, plus valid non-corrupt `active-*.jsonl` files + `.len` sidecars). Excludes
-/// legacy 0.1 streams (without creating `owner.lock`), corrupt-watermark streams, policy files,
+/// streams of another format (without creating `owner.lock`), corrupt-watermark streams, policy files,
 /// locks, watermarks, quarantined files, corrupt raw files, and busy streams (R7#5, R14#4, R14#34).
 #[must_use]
 pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
-    if is_legacy_dir(dir).unwrap_or(true) {
+    if check_stream(dir).is_err() {
         return 0;
     }
     if read_pruned_checked(dir).is_err() {
@@ -2833,7 +2586,7 @@ pub fn evict_oldest_segment_locked(dir: &Path, expected_name: &str) -> Result<u6
 }
 
 /// Owner-coordinated age-only retention sweep for a dormant unopened stream directory (R14#31).
-/// Skips legacy 0.1 directories and busy streams without blocking; returns
+/// Skips directories of another format and busy streams without blocking; returns
 /// `(removed_segments, added_bytes, freed_bytes)`.
 pub fn retain_unopened_age_only(
     dir: &Path,
@@ -2874,7 +2627,7 @@ pub fn estimate_age_reclaimable_bytes(dir: &Path, retain_seconds: u64, now_ms: u
         if !matches!(layout::parse_store_name(fname), Some(StoreName::Active(_))) {
             continue;
         }
-        if let Ok((_, summary, _)) = summarize_active_file_checked(raw_path)
+        if let Ok((_, summary)) = summarize_active_file_checked(raw_path)
             && summary.record_count > 0
             && summary.max_ts_ms < cutoff
         {
@@ -2893,9 +2646,6 @@ pub fn retain_unopened_age_only_with_access(
     if retain_seconds == 0 {
         return Ok((0, 0, 0));
     }
-    if is_legacy_dir(dir)? {
-        return Ok((0, 0, 0));
-    }
     let has_store_files = fs::read_dir(dir).ok().is_some_and(|entries| {
         entries.flatten().any(|e| {
             e.file_name().to_str().is_some_and(|n| {
@@ -2911,7 +2661,7 @@ pub fn retain_unopened_age_only_with_access(
     }
     let lock = match try_lock_stream_dir(dir) {
         Ok(l) => l,
-        Err(FsError::StreamBusy | FsError::LegacyLayout) => return Ok((0, 0, 0)),
+        Err(FsError::StreamBusy | FsError::UnsupportedFormat(_)) => return Ok((0, 0, 0)),
         Err(err) => return Err(err),
     };
     let policy = Policy {
@@ -2922,7 +2672,7 @@ pub fn retain_unopened_age_only_with_access(
     let (mut by_age, _, mut added, mut freed) =
         retain_with_delta_with_access(dir, &policy, now_ms, access)?;
 
-    // Also age-prune dormant v2 raw active files whose validated max_ts < cutoff (R15#29).
+    // Also age-prune dormant raw active files whose validated max_ts < cutoff (R15#29).
     let cutoff = now_ms.saturating_sub(retain_seconds.saturating_mul(1000));
     if let Ok(listing) = layout::list(dir) {
         for raw_path in listing.actives {
@@ -2932,7 +2682,7 @@ pub fn retain_unopened_age_only_with_access(
             if !matches!(layout::parse_store_name(fname), Some(StoreName::Active(_))) {
                 continue;
             }
-            let Ok((_, summary, _)) = summarize_active_file_checked(&raw_path) else {
+            let Ok((_, summary)) = summarize_active_file_checked(&raw_path) else {
                 continue;
             };
             let max_ts = summary.max_ts_ms;
@@ -3241,24 +2991,4 @@ impl LocalSink for LogFsStore {
 #[allow(dead_code)]
 pub(crate) fn count_lines<R: Read>(r: R) -> usize {
     BufReader::new(r).lines().map_while(Result::ok).count()
-}
-
-#[cfg(test)]
-pub(crate) fn tests_summarize(raw: &[u8], seg: &Path) -> SegmentMeta {
-    let mut meta = summarize_checked(raw).expect("valid test raw");
-    meta.file = seg
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_owned();
-    if seg.exists() {
-        if meta.seal_for_segment(seg).is_err() {
-            // A payload without a seal trailer has a version 6 index.
-            meta.version = 6;
-            let _ = meta.seal_for_segment(seg);
-        }
-    } else {
-        meta.compressed_bytes = 0;
-    }
-    meta
 }

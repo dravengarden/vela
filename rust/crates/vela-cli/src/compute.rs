@@ -894,6 +894,7 @@ pub fn replay(args: &Replay) -> Result<()> {
             }
             paths.sort();
         }
+        let (mut answered, mut refused) = (false, None);
         for dir in paths {
             if pace.expired() {
                 break;
@@ -913,9 +914,21 @@ pub fn replay(args: &Replay) -> Result<()> {
                     .checked_sub(cost)
                     .unwrap_or_else(|| unavailable("replay sort budget exceeded, narrow --since"));
                 rows.push(input);
-            })
-            .unwrap_or_else(|e| unavailable(e));
-            reasons.extend(issues);
+            });
+            match issues {
+                Ok(issues) => {
+                    answered = true;
+                    reasons.extend(issues);
+                }
+                Err(err @ vela_fs::FsError::UnsupportedFormat(_)) => {
+                    reasons.push(err.to_string());
+                    refused = Some(err);
+                }
+                Err(err) => unavailable(err),
+            }
+        }
+        if !answered && let Some(err) = refused {
+            unavailable(err);
         }
         if !reasons.is_empty() {
             engine.gap(signal, end);

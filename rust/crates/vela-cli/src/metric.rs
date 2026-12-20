@@ -275,9 +275,10 @@ fn run(
             );
         }
         if snap.coverage == Coverage::Unavailable {
+            let reasons = [vec!["raw_unavailable".to_owned()], snap.reasons].concat();
             println!(
                 "{}",
-                json!({"coverage":snap.coverage,"reasons":["raw_unavailable"],"sources_tried":[ROOT],"limits":pace.limits,"truncated":false,"results":[]})
+                json!({"coverage":snap.coverage,"reasons":reasons,"sources_tried":[ROOT],"limits":pace.limits,"truncated":false,"results":[]})
             );
             crate::exit(1)
         }

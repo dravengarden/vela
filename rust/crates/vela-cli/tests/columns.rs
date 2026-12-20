@@ -388,7 +388,7 @@ fn plans_on_columns_equal_plans_on_lines() {
     for special in [false, true] {
         let dir = Temp::new(&format!("plans-{special}"));
         let raw = Temp::new(&format!("plans-raw-{special}"));
-        std::fs::create_dir(&raw.0).unwrap();
+        drop(LogFsStore::open(&raw.0, None).unwrap());
         let mut store = LogFsStore::open(&dir.0, None).unwrap();
         for generation in 0..2 {
             // More than one block, and less.

@@ -38,7 +38,7 @@ pub(in crate::raw) struct BatchEntry {
 }
 
 #[derive(Default)]
-pub(in crate::raw) struct KeysV3 {
+pub(in crate::raw) struct Keys {
     pub sequence: Vec<u64>,
     pub event: Vec<u64>,
     pub received: Vec<u64>,
@@ -1198,7 +1198,7 @@ pub(in crate::raw) fn keys(
     batches: &[BatchEntry],
     remaining: u64,
     need_received: bool,
-    keys: &mut KeysV3,
+    keys: &mut Keys,
     scratch_a: &mut Vec<u64>,
     scratch_b: &mut Vec<u64>,
     scratch_i64: &mut Vec<i64>,
@@ -1705,7 +1705,7 @@ pub(in crate::raw) fn distributions(
 /// Decode full `Vec<Record>` from a `CLB3` chunk after `keys(..., need_received = true)`.
 pub(in crate::raw) fn records(
     b: &mut &[u8],
-    keys: &KeysV3,
+    keys: &Keys,
     series: &Arc<Series>,
 ) -> io::Result<Vec<Record>> {
     let n = keys.sequence.len();

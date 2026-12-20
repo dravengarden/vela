@@ -5,7 +5,7 @@ pub(crate) mod columns;
 mod project;
 mod streams;
 use super::{
-    FsError, MetaTrust, TaggedFile,
+    FsError,
     blocks::{Block, Blocks},
     discovery::{Opened, open_data_streams},
     layout, pruned_watermark_checked,
@@ -247,7 +247,7 @@ pub fn filtered_schema(
         ordered(
             chunk,
             |(path, m)| {
-                if !m.matches_query(spec) && verified(path, m, pace) {
+                if !m.matches_query(spec) && m.is_trusted_for(path) {
                     return (Catalog::default(), true);
                 }
                 // Whole-segment catalogs cannot describe a subset of rows.
@@ -255,7 +255,7 @@ pub fn filtered_schema(
                     && lower <= m.min_ts_ms
                     && m.max_ts_ms <= upper
                     && let Some(c) = Catalog::load(path, m, pace)
-                    && verified(path, m, pace)
+                    && m.is_trusted_for(path)
                 {
                     return (c, true);
                 }
@@ -342,7 +342,7 @@ fn matching_history(
             return false;
         }
         let Some(blocks) = &m.blocks else {
-            return m.matches_query(spec) || !verified(path, m, pace);
+            return m.matches_query(spec) || !m.is_trusted_for(path);
         };
         let mut damaged = false;
         let mut keep = blocks.select(spec, Some(pace), &mut damaged);
@@ -528,56 +528,18 @@ fn scan(
     pace: &Pacer,
     visit: impl FnMut(&str) -> bool,
 ) -> io::Result<bool> {
-    if let Some(m) = meta
-        && m.version >= 7
-    {
-        let trust = m.trust_for(path);
-        let ok = lines(
-            Meter(sealed(path, m, trust, pace)?, pace, false),
-            false,
-            None,
-            visit,
-        )?;
-        Ok(ok && trust != MetaTrust::IntegrityMismatch)
-    } else if let Some(m) = meta {
-        let mut file = TaggedFile::open(path)?;
-        let z = zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(
-            65536,
-            Meter(&mut file, pace, true),
-        ))?;
-        let ok = lines(Meter(z, pace, false), false, None, visit)?;
-        Ok(ok && m.trust_with(path, || file.finish()) != MetaTrust::IntegrityMismatch)
+    if let Some(m) = meta {
+        let trusted = m.is_trusted_for(path);
+        let text = if trusted {
+            m.sealed_text(path)?
+        } else {
+            crate::col::file::unverified_text(path)?
+        };
+        Ok(lines(Meter(text, pace, false), false, None, visit)? && trusted)
     } else {
         let (file, len) = layout::open_active_bounded(path)?;
         lines(Meter(file, pace, true), true, len, visit)
     }
-}
-/// The lines of a version 7 payload. When its index is trusted, every frame is
-/// checked, and the payload has to end where its seal says.
-fn sealed<'a>(
-    path: &Path,
-    m: &super::SegmentMeta,
-    trust: MetaTrust,
-    pace: &'a Pacer,
-) -> io::Result<Box<dyn Read + 'a>> {
-    let meter = |file| -> Box<dyn Read + 'a> {
-        Box::new(BufReader::with_capacity(65536, Meter(file, pace, true)))
-    };
-    if trust == MetaTrust::Trusted {
-        m.sealed_text(path, meter)
-    } else {
-        crate::unverified_text(path, meter)
-    }
-}
-/// Whether the index of a segment can be trusted. Only a version 5 or 6 index
-/// reads the payload for this.
-pub(crate) fn verified(path: &Path, m: &super::SegmentMeta, pace: &Pacer) -> bool {
-    m.trust_with(path, || {
-        let mut file = TaggedFile::open(path)?;
-        let mut block = vec![0; 65536];
-        while Meter(&mut file, pace, true).read(&mut block)? > 0 {}
-        file.finish()
-    }) == MetaTrust::Trusted
 }
 /// One thread without a limit.
 #[must_use]
@@ -716,14 +678,14 @@ fn project_file(
         let out_of_range = spec.from_ms.is_some_and(|lo| m.max_ts_ms < lo)
             || spec.to_ms.is_some_and(|hi| m.min_ts_ms > hi);
         // Reading a column tells as much as the catalog, and costs less.
-        let by_line = m.blocks.as_ref().is_none_or(|b| b.columns.is_none());
+        let by_line = m.blocks.is_none();
         if (out_of_range
             || !p.intersects(m.min_ts_ms, m.max_ts_ms)
             || (by_line
                 && p.track.is_none()
                 && p.predicate.as_ref().is_some_and(|v| !v.tests.is_empty())
                 && Catalog::load(path, m, pace).is_some_and(|c| c.excludes(p))))
-            && (m.blocks.is_some() || verified(path, m, pace))
+            && (m.blocks.is_some() || m.is_trusted_for(path))
         {
             return true;
         }
@@ -866,8 +828,7 @@ pub fn visit_committed_matching(
                     continue;
                 }
             } else if let Some(m) = &meta
-                && m.version >= 7
-                && m.trust_for(&path) == MetaTrust::Trusted
+                && m.is_trusted_for(&path)
                 && !m.matches_query(spec)
             {
                 continue;
@@ -1059,45 +1020,20 @@ pub(crate) fn visit_file(
         visit(&pos, &rec, def);
         true
     };
-    Ok(
-        if let Some(m) = meta
-            && m.version >= 7
-        {
-            let trust = m.trust_for(path);
-            trust == MetaTrust::Trusted
-                && lines(
-                    Meter(sealed(path, m, trust, pace)?, pace, false),
-                    false,
-                    Some(m.raw_bytes),
-                    &mut read,
-                )?
-        } else if let Some(m) = meta {
-            let mut tagged = TaggedFile::open(path)?;
-            let mut file = tagged.file.try_clone()?;
-            io::copy(&mut Meter(&mut tagged, pace, true), &mut io::sink())?;
-            if m.trust_with(path, || tagged.finish()) == MetaTrust::Trusted {
-                use std::io::Seek;
-                file.rewind()?;
-                lines(
-                    Meter(
-                        zstd::stream::read::Decoder::new(Meter(file, pace, true))?,
-                        pace,
-                        false,
-                    ),
-                    false,
-                    Some(m.raw_bytes),
-                    &mut read,
-                )?
-            } else {
-                false
-            }
+    Ok(if let Some(m) = meta {
+        m.is_trusted_for(path)
+            && lines(
+                Meter(m.sealed_text(path)?, pace, false),
+                false,
+                Some(m.raw_bytes),
+                &mut read,
+            )?
+    } else {
+        let (file, len) = layout::open_active_bounded(path)?;
+        if strict && len.is_none() {
+            false
         } else {
-            let (file, len) = layout::open_active_bounded(path)?;
-            if strict && len.is_none() {
-                false
-            } else {
-                lines(Meter(file, pace, true), true, len, &mut read)?
-            }
-        },
-    )
+            lines(Meter(file, pace, true), true, len, &mut read)?
+        }
+    })
 }

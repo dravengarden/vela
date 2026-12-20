@@ -824,6 +824,7 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
+            vela_fs::check_stream(&dir)?;
             // The owner of a stream inside `<data_dir>/{logs,traces}/` also
             // owns the store identity every origin and cursor names.
             if let Some(data_dir) = dir

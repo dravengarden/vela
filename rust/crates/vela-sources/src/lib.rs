@@ -27,6 +27,9 @@ pub enum SourceError {
     CommandFailed { status: i32, stderr: String },
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// Its stores have records that this version cannot read.
+    #[error("unavailable: {0}")]
+    Unsupported(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +92,10 @@ impl LogFsSource {
             }
             Ok(gaps)
         })
-        .map_err(|e| SourceError::Unavailable(format!("{}: {e}", self.dir.display())))?;
+        .map_err(|e| match e {
+            vela_fs::FsError::UnsupportedFormat(_) => SourceError::Unsupported(e.to_string()),
+            e => SourceError::Unavailable(format!("{}: {e}", self.dir.display())),
+        })?;
         let incomplete = !issues.is_empty();
         reasons.extend(
             issues
@@ -819,6 +825,8 @@ impl SourceChain {
         // (records, truncated, coverage, discarded_max_ts) of each successful source, in order.
         let mut answers: Vec<(Vec<Row>, bool, Coverage, Option<u64>)> = Vec::new();
         let mut failed = false;
+        // A source has records that nobody can see.
+        let mut unsupported = false;
         let mut out_of_time = false;
         let mut remaining_limit = if spec.limit == 0 { 200 } else { spec.limit };
         let mut remaining_bytes = if spec.max_bytes == 0 {
@@ -894,10 +902,12 @@ impl SourceChain {
                 Err(err) => {
                     failed = true;
                     reasons.push(format!("source `{}` failed: {err}", src.name()));
-                    let status = if matches!(err, SourceError::Unavailable(_)) {
-                        SourceStatus::Unavailable
-                    } else {
-                        SourceStatus::Error
+                    unsupported |= matches!(err, SourceError::Unsupported(_));
+                    let status = match err {
+                        SourceError::Unavailable(_) | SourceError::Unsupported(_) => {
+                            SourceStatus::Unavailable
+                        }
+                        _ => SourceStatus::Error,
                     };
                     attempts.push(SourceAttempt {
                         name: src.name().to_owned(),
@@ -927,16 +937,19 @@ impl SourceChain {
                 let earlier_truncated = answers[..pick].iter().any(|a| a.1);
                 let earlier_partial = answers[..pick].iter().any(|a| a.2 == Coverage::Partial);
                 let (recs, pick_trunc, mut pick_cov, _) = answers.swap_remove(pick);
-                if earlier_truncated || earlier_partial {
+                if earlier_truncated || earlier_partial || unsupported {
                     pick_cov = pick_cov.max(Coverage::Partial);
                 }
                 (recs, pick_trunc || earlier_truncated, pick_cov)
             } else {
-                let coverage = answers
+                let mut coverage = answers
                     .iter()
                     .map(|a| a.2)
                     .max()
                     .unwrap_or(Coverage::Unavailable);
+                if unsupported {
+                    coverage = coverage.max(Coverage::Partial);
+                }
                 let truncated = answers.iter().any(|a| a.1);
                 (Vec::new(), truncated, coverage)
             }
@@ -1177,6 +1190,58 @@ mod tests {
         assert_eq!(res.sources_tried[1].status, SourceStatus::Ok);
         assert_eq!(res.records.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_of_another_format_keeps_every_later_answer_incomplete() {
+        let root = std::env::temp_dir().join(format!("vela-src-format-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let [old, mixed, full, empty] =
+            ["old/logs", "mixed/logs", "full", "empty"].map(|name| root.join(name));
+        let raw = r#"{"ts_ms":1795800001000,"level":"info","service":"a","msg":"old"}"#;
+        for stream in [old.join("api"), mixed.join("api")] {
+            std::fs::create_dir_all(&stream).unwrap();
+            std::fs::write(stream.join("active.jsonl"), format!("{raw}\n")).unwrap();
+            std::fs::write(stream.join("policy.json"), "{}").unwrap();
+        }
+        for stream in [mixed.join("web"), full.clone()] {
+            let mut store = LogFsStore::open(&stream, None).unwrap();
+            let row = serde_json::from_str(&raw.replace("old", "new")).unwrap();
+            store.write_legacy_row(&row).unwrap();
+            vela_core::LocalSink::flush(&mut store).unwrap();
+        }
+        drop(LogFsStore::open(&empty, None).unwrap());
+        let ask = |dirs: &[&PathBuf], mode| {
+            let mut chain = SourceChain::new();
+            for dir in dirs {
+                let name = dir.display().to_string();
+                chain.push(AnySource::LogFs(LogFsSource::new(name, dir)));
+            }
+            let answer = chain.query(&QuerySpec::default(), mode);
+            assert!(answer.records.iter().all(|row| row.msg == "new"));
+            assert!(
+                answer.coverage == Coverage::Complete
+                    || answer
+                        .reasons
+                        .iter()
+                        .any(|reason| reason.contains(vela_fs::UNSUPPORTED)),
+                "{answer:?}"
+            );
+            let status = answer.sources_tried[0].status;
+            (answer.records.len(), answer.coverage, status)
+        };
+        let (ok, refused) = (SourceStatus::Ok, SourceStatus::Unavailable);
+        for mode in [ChainMode::Fallback, ChainMode::FanOut] {
+            assert_eq!(ask(&[&full], mode), (1, Coverage::Complete, ok));
+            // Another stream of the source answers.
+            assert_eq!(ask(&[&mixed], mode), (1, Coverage::Partial, ok));
+            assert_eq!(ask(&[&old], mode), (0, Coverage::Unavailable, refused));
+            let stream = old.join("api");
+            assert_eq!(ask(&[&stream], mode), (0, Coverage::Unavailable, refused));
+            assert_eq!(ask(&[&old, &full], mode), (1, Coverage::Partial, refused));
+            assert_eq!(ask(&[&old, &empty], mode), (0, Coverage::Partial, refused));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

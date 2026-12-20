@@ -1,4 +1,4 @@
-//! One publication per slice. Extra passes are unpublished CLB2 runs.
+//! One publication per slice. Extra passes are unpublished runs.
 use super::{Budget, Frame, Manifest, Record, Writer, boundary, fs, invalid, io};
 use crate::raw::{block, codec::clb3, fold};
 use std::{
@@ -31,12 +31,11 @@ impl Job {
         }
     }
     fn includes(self, f: &Frame) -> bool {
-        f.block
-            && f.min_ns <= self.end
+        f.min_ns <= self.end
             && f.max_ns >= self.start
             && match self.level {
-                1 => f.level.unwrap_or(0) <= 1,
-                _ => f.level.is_some_and(|l| l >= 1),
+                1 => f.level <= 1,
+                _ => f.level >= 1,
             }
     }
 }
@@ -44,8 +43,8 @@ impl Manifest {
     pub(super) fn job(&self, now: u64, late: u64, quiet: impl Fn(u64) -> bool) -> Option<Job> {
         let mut seals = BTreeMap::new();
         let mut day = None;
-        for f in self.frames.iter().filter(|f| f.block) {
-            match f.level.unwrap_or(0) {
+        for f in &self.frames {
+            match f.level {
                 0 => {
                     let seal = seals
                         .entry(f.min_ns / self.width_ns)
@@ -206,30 +205,10 @@ impl block::Rows for Sorted<'_> {
         self.series.last().map(|(_, text, _)| &**text)
     }
 }
-fn sort(rows: &[Record]) -> io::Result<Vec<Record>> {
-    let mut rows = Sorted::new(rows)?;
-    Ok(std::iter::from_fn(|| rows.next()).collect())
-}
 type HeapEntry = Reverse<(Key, (u64, u64), usize)>;
-enum Input {
-    Legacy(std::vec::IntoIter<Record>),
-    Binary(Box<block::Cursor>),
-}
-impl Input {
-    async fn read(&mut self, allowance: &block::Allowance) -> io::Result<Option<Record>> {
-        match self {
-            Self::Legacy(rows) => Ok(rows.next()),
-            Self::Binary(cursor) => cursor.read_row(allowance).await,
-        }
-    }
-    /// That of the last row.
-    fn key(&self, row: &Record) -> io::Result<Key> {
-        let text = match self {
-            Self::Legacy(_) => None,
-            Self::Binary(cursor) => cursor.text(),
-        };
-        key(&row.sample.series, text)
-    }
+/// The series of the last row of `input`.
+fn last_key(input: &block::Cursor, row: &Record) -> io::Result<Key> {
+    key(&row.sample.series, input.text())
 }
 /// The input that the next rows are from, which is not in the heap.
 struct Run {
@@ -240,7 +219,7 @@ struct Run {
 }
 #[derive(Default)]
 struct Merge {
-    inputs: Vec<Input>,
+    inputs: Vec<block::Cursor>,
     heads: Vec<Option<Record>>,
     heap: BinaryHeap<HeapEntry>,
     run: Option<Run>,
@@ -248,12 +227,12 @@ struct Merge {
     text: Option<Arc<[u8]>>,
 }
 impl Merge {
-    async fn push(&mut self, rows: Input, allowance: &block::Allowance) -> io::Result<()> {
+    async fn push(&mut self, rows: block::Cursor, allowance: &block::Allowance) -> io::Result<()> {
         let i = self.inputs.len();
         self.inputs.push(rows);
         self.heads.push(None);
-        if let Some(r) = self.inputs[i].read(allowance).await? {
-            let series = self.inputs[i].key(&r)?;
+        if let Some(r) = self.inputs[i].read_row(allowance).await? {
+            let series = last_key(&self.inputs[i], &r)?;
             self.heap.push(Reverse((series, r.key(), i)));
             self.heads[i] = Some(r);
         }
@@ -273,7 +252,7 @@ impl Merge {
         };
         let i = run.input;
         let head = self.heads[i].take().ok_or_else(invalid)?;
-        if let Some(r) = self.inputs[i].read(allowance).await? {
+        if let Some(r) = self.inputs[i].read_row(allowance).await? {
             let same = Arc::ptr_eq(&head.sample.series, &r.sample.series);
             if same && run.end.is_none_or(|end| r.key() < end) {
                 // The heap would return it next.
@@ -282,7 +261,7 @@ impl Merge {
                 let series = if same {
                     run.series
                 } else {
-                    self.inputs[i].key(&r)?
+                    last_key(&self.inputs[i], &r)?
                 };
                 self.heap.push(Reverse((series, r.key(), i)));
             }
@@ -321,7 +300,6 @@ struct Stage {
     access: super::EvidenceAccess,
     generation: u64,
     serial: u64,
-    width: u64,
     memory: usize,
     catalog: usize,
     slice: block::Slice,
@@ -349,14 +327,10 @@ impl Stage {
             .fold(self.catalog.saturating_add(6 << 20), usize::saturating_add)
     }
     fn input_bytes(f: &Frame) -> usize {
-        // Account for legacy whole-frame decoders separately. CLB2
-        // cursors retain a group, a footer decoder and sequence pages.
-        if f.format == 1 {
-            return f.decoded.saturating_mul(4);
-        }
+        // A cursor retains a group, a footer decoder and sequence pages.
         let pages = (f.last / 4096 - f.first / 4096 + 1).min(8192).min(f.count);
         // A seal has a small window, and often less than one full group.
-        let cursor = if f.format == 3 && f.level == Some(0) {
+        let cursor = if f.level == 0 {
             let rows = (f.count as usize).min(clb3::MAX_CHUNK_ROWS) * size_of::<Record>();
             (block::SEAL_WINDOW + (512 << 10) + rows).saturating_add(2 * f.decoded.min(512 << 10))
         } else {
@@ -374,13 +348,10 @@ impl Stage {
         self.slice.range = job.start..=job.end;
         let mut merge = Merge::default();
         for f in inputs {
-            let rows = if f.format == 1 {
-                Input::Legacy(sort(&f.read(&self.root)?)?.into_iter())
-            } else {
-                let file = super::secure::open_regular_file_read(&self.root.join(f.name()))?;
-                Input::Binary(Box::new(block::Cursor::open(file, f)?))
-            };
-            merge.push(rows, &self.slice.allowance).await?;
+            let file = super::secure::open_regular_file_read(&self.root.join(f.name()))?;
+            merge
+                .push(block::Cursor::open(file, f)?, &self.slice.allowance)
+                .await?;
         }
         let output = self.write(merge, job.level).await?;
         for f in inputs.iter().filter(|f| f.generation == self.generation) {
@@ -392,31 +363,15 @@ impl Stage {
         let mut outputs = Vec::new();
         for f in &inputs {
             // The oldest eligible window cannot have a prefix. Preserve its suffix
-            // at the original level, including legacy data crossing many windows.
+            // at the original level.
             if f.min_ns < job.start {
                 return Err(invalid());
             }
-            if f.max_ns > job.end && f.format == 1 {
-                // Legacy files may span more than two width partitions.
-                let mut suffixes = BTreeMap::<u64, Vec<Record>>::new();
-                for r in f.read(&self.root)? {
-                    if r.sample.event_ns > job.end {
-                        suffixes
-                            .entry(r.sample.event_ns / self.width)
-                            .or_default()
-                            .push(r);
-                    }
-                }
-                for rows in suffixes.into_values() {
-                    self.slice.range = 0..=u64::MAX;
-                    let suffix = self.write(Sorted::new(&rows)?, 0).await?;
-                    outputs.push(suffix);
-                }
-            } else if f.max_ns > job.end {
+            if f.max_ns > job.end {
                 let suffix = Job {
                     start: job.end + 1,
                     end: u64::MAX,
-                    level: f.level.unwrap_or(0),
+                    level: f.level,
                 };
                 let remainder = self.merge(std::slice::from_ref(f), suffix).await?;
                 outputs.push(remainder);
@@ -476,7 +431,6 @@ impl Promotion {
             access: owner.access,
             generation,
             serial: FIRST_RUN,
-            width: owner.m.width_ns,
             memory: owner.limits.resident_bytes,
             catalog: owner.catalog.bytes(),
             slice: block::Slice::new(slice.clone()),
@@ -516,8 +470,7 @@ impl Writer {
             })
     }
     fn waiting(&self) -> impl Iterator<Item = &Frame> {
-        let blocks = self.m.frames.iter().filter(|f| f.block);
-        blocks.filter(|f| f.level.unwrap_or(0) == 0)
+        self.m.frames.iter().filter(|f| f.level == 0)
     }
     /// Seal what is pending, and merge every sealed block into its window, even
     /// if that is still open or has no other block, and closed days as usual.
@@ -564,10 +517,7 @@ impl Writer {
         Ok(out)
     }
     fn merge_all(&mut self, b: Budget, stage: Budget, out: &mut Compaction) -> io::Result<()> {
-        if self.wal2.is_some()
-            || self.m.active_wal.is_some()
-            || self.m.frames.iter().any(|f| !f.block)
-        {
+        if self.wal2.is_some() || self.m.active_wal.is_some() {
             self.compact(b)?;
         }
         loop {
@@ -662,27 +612,10 @@ impl Writer {
                 w.m.high = w.m.high.max(w2.written_high);
             }
             w.m.synced_high = Some(w.m.high);
-            // Also drain any legacy format-1 WAL frames if mixed.
-            for f in w.m.frames.iter().filter(|f| !f.block) {
-                read.append(&mut f.read(&w.root)?);
-            }
         } else {
-            let committed = || w.m.frames.iter().filter(|f| !f.block);
-            let (first, last) = (committed().next(), committed().next_back());
-            if buffered.len() as u64 != committed().map(|f| f.count).sum::<u64>()
-                || buffered.first().map(|r| r.sequence) != first.map(|f| f.first)
-                || buffered.last().map(|r| r.sequence) != last.map(|f| f.last)
-            {
-                wal = &[];
-                for f in committed() {
-                    read.append(&mut f.read(&w.root)?);
-                }
-            }
+            wal = &[];
         }
         if !read.is_empty() {
-            if !wal.is_empty() {
-                read.extend_from_slice(wal);
-            }
             wal = &read;
         }
         let mut parts = BTreeMap::<u64, Vec<u32>>::new();
@@ -694,7 +627,6 @@ impl Writer {
             part.extend(start..end);
             start = end;
         }
-        w.m.frames.retain(|f| f.block);
         let start_file = w.max_block_file_for_gen(w.m.generation)?;
         for (i, rows) in parts.into_values().enumerate() {
             let file_num = start_file.checked_add(i as u64 + 1).ok_or_else(invalid)?;
@@ -823,7 +755,7 @@ impl Writer {
     }
 }
 impl Writer {
-    // Overlapping legacy publications are exceptional. Validate identical
+    // Overlapping publications are exceptional. Validate identical
     // copies in bounded passes before reclaiming any part of their union.
     pub(super) fn unique(&self, removed: &[Frame]) -> io::Result<(u64, u64, u64)> {
         let (mut total, mut lost, mut through) = (0, 0, 0);

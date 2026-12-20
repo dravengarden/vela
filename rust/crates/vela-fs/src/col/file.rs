@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 
 const MAGIC: &[u8; 4] = b"VLC1";
 const END: &[u8; 8] = b"VLC1END\0";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 pub(crate) const HEADER: usize = 16;
 pub(crate) const TRAILER: usize = 64;
 const MAX_FOOTER_STORED: u64 = 16 << 20;
@@ -124,6 +124,10 @@ impl Parts {
     }
     pub(crate) fn has(&self, id: ColumnId) -> bool {
         self.columns.binary_search_by_key(&id, |c| c.0).is_ok()
+    }
+    #[cfg(test)]
+    pub(crate) fn holds(&self, kind: super::index::Kind) -> bool {
+        self.filters[kind as usize].is_some()
     }
     /// Bytes of some columns in the segment.
     pub(crate) fn stored(&self, wanted: impl Fn(ColumnId) -> bool) -> usize {
@@ -1041,14 +1045,6 @@ pub(crate) fn unverified_text(path: &std::path::Path) -> io::Result<Text> {
     Text::new(footer.into(), file)
 }
 
-/// Whether a payload starts as columnar ones do, whatever its name.
-pub(crate) fn is_columnar(path: &std::path::Path) -> io::Result<bool> {
-    let file = crate::fs_security::open_regular_file_read(path)?;
-    let mut start = Vec::new();
-    file.take(MAGIC.len() as u64).read_to_end(&mut start)?;
-    Ok(start == MAGIC)
-}
-
 /// Check the filters and the catalog of the segment at `path`.
 pub(crate) fn extras_of(path: &std::path::Path) -> io::Result<usize> {
     let mut file = crate::fs_security::open_regular_file_read(path)?;
@@ -1094,6 +1090,23 @@ impl Read for Text {
     }
 }
 
+/// Where each block has the chunks of its columns, and their lengths.
+#[cfg(test)]
+pub(crate) fn places_of_columns(path: &std::path::Path) -> Vec<Vec<(usize, usize)>> {
+    let mut file = std::fs::File::open(path).unwrap();
+    let footer = Footer::decode(read_footer(&mut file).unwrap()).unwrap();
+    let places = |parts: &Parts| {
+        let runs = parts.columns.iter().map(|column| column.1);
+        runs.flat_map(|(from, to)| &parts.chunks[from as usize..to as usize])
+            .map(|chunk| (chunk.at as usize, chunk.stored as usize))
+            .collect()
+    };
+    footer
+        .blocks
+        .iter()
+        .map(|(_, parts)| places(parts))
+        .collect()
+}
 /// Where the first block has its filter of this kind, and its length.
 #[cfg(test)]
 pub(crate) fn place_of_filter(path: &std::path::Path, kind: super::index::Kind) -> (usize, usize) {

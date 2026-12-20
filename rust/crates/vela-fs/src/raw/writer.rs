@@ -117,8 +117,6 @@ impl Limits {
 pub const MAX_GROUP: usize = 16;
 /// Rows that a group can have for its memory to be kept.
 const MAX_SPARE: usize = 16 << 10;
-/// Unsealed WAL frames at which the WAL is sealed.
-const SEAL_FRAMES: usize = 64;
 
 #[derive(Default)]
 pub struct Outcome {
@@ -617,13 +615,6 @@ impl Manifest {
     fn loss(&mut self, l: Loss) {
         coalesce_loss(&mut self.losses, l);
     }
-    fn wal_bytes(&self) -> usize {
-        self.frames
-            .iter()
-            .filter(|f| !f.block)
-            .map(|f| f.decoded)
-            .sum()
-    }
 }
 impl Writer {
     pub fn open(
@@ -644,6 +635,7 @@ impl Writer {
     ) -> io::Result<Self> {
         limits.validate()?;
         let root = dir.join(ROOT);
+        Manifest::check(&root)?;
         secure::ensure_dir_with_access(&root, access)?;
         secure::sync_dir(dir)?;
         let owner = secure::open_private_file_rw(&root.join("owner.lock"), true)?;
@@ -665,7 +657,7 @@ impl Writer {
                 0
             };
             Manifest {
-                version: 1,
+                version: super::VERSION,
                 width_ns,
                 epoch: epoch(),
                 cutover_ns,
@@ -820,7 +812,7 @@ impl Writer {
             Manifest::load(&self.root)?
         } else if self.watermark.get().is_none() && !self.root.join("ESTABLISHED").try_exists()? {
             Manifest {
-                version: 1,
+                version: super::VERSION,
                 width_ns: self.m.width_ns,
                 epoch: self.m.epoch.clone(),
                 cutover_ns: self.m.cutover_ns,
@@ -1200,14 +1192,8 @@ impl Writer {
         let mut c = Catalog::default();
         let mut count = 0u64;
         let mut damaged = false;
-        // Blocks first, so that WAL samples are compared with sealed heads.
-        let frames = std::mem::take(&mut self.m.frames);
-        let order = (0..frames.len())
-            .filter(|&i| frames[i].block)
-            .chain((0..frames.len()).filter(|&i| !frames[i].block));
-        let mut kept = vec![false; frames.len()];
-        for index in order {
-            let frame = &frames[index];
+        let mut kept = vec![];
+        for frame in std::mem::take(&mut self.m.frames) {
             let result = (|| -> io::Result<()> {
                 let mut cached: Option<(Arc<vela_core::raw::Series>, Hash)> = None;
                 for r in frame.rows(&self.root)? {
@@ -1242,13 +1228,7 @@ impl Writer {
                         c.labels.extend(labels);
                     }
                     let head = c.heads.entry(key).or_default();
-                    if frame.block {
-                        head.sealed = head.sealed.max(s.event_ns);
-                    } else if s.event_ns < head.sealed {
-                        let late = c.late.entry(s.event_ns / self.m.width_ns).or_default();
-                        late.0 += 1;
-                        late.1 += charge(&s.series, encoded_len(s)?);
-                    }
+                    head.sealed = head.sealed.max(s.event_ns);
                     head.last = head.last.max(s.event_ns);
                 }
                 Ok(())
@@ -1280,14 +1260,10 @@ impl Writer {
                 }
                 Err(e) => return Err(e),
             }
-            kept[index] = true;
             count = count.checked_add(frame.count).ok_or_else(invalid)?;
+            kept.push(frame);
         }
-        self.m.frames = frames
-            .into_iter()
-            .zip(kept)
-            .filter_map(|(f, kept)| kept.then_some(f))
-            .collect();
+        self.m.frames = kept;
         if count > self.m.retained().ok_or_else(invalid)? {
             count = self.unique(&[])?.0;
         }
@@ -1390,15 +1366,6 @@ impl Writer {
                 boundary("unlinked")?;
             } else {
                 keep(&mut used)?;
-            }
-        }
-        if let Some(f) = self.m.frames.iter().rev().find(|f| !f.block) {
-            let wal = secure::open_evidence_file_rw(&self.root.join(f.name()), false, self.access)?;
-            let len = f.offset.checked_add(f.len).ok_or_else(invalid)?;
-            if wal.metadata()?.len() > len {
-                wal.set_len(len)?;
-                wal.sync_all()?;
-                used = None;
             }
         }
         self.used.set(used);
@@ -1572,14 +1539,7 @@ impl Writer {
     /// Memory of the index of series, interner, WAL2 buffers, and manifest, roughly.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        let wal = if let Some(w2) = &self.wal2 {
-            w2.resident_bytes()
-        } else if self.wal.is_empty() {
-            0
-        } else {
-            // The text is larger than the records.
-            self.m.wal_bytes()
-        };
+        let wal = self.wal2.as_ref().map_or(0, Wal2State::resident_bytes);
         self.catalog
             .bytes()
             .saturating_add(self.interned.bytes())
@@ -1774,9 +1734,7 @@ impl Writer {
         // A maintenance error cannot have published the caller's new batch.
         let previous = self.m.pruned;
         let over_cap = self.under_pressure(b)?;
-        let seal = self.wal2.is_some()
-            || self.m.active_wal.is_some()
-            || self.m.frames.iter().any(|f| !f.block);
+        let seal = self.wal2.is_some() || self.m.active_wal.is_some();
         let expired = self.m.frames.iter().any(|f| f.max_ns < b.cutoff_ns);
         let job = if seal || over_cap || expired {
             None
@@ -1816,9 +1774,7 @@ impl Writer {
     }
 
     fn prune(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
-        self.m
-            .frames
-            .sort_by_key(|f| (!f.block, if f.block { f.max_ns } else { f.first }));
+        self.m.frames.sort_by_key(|f| f.max_ns);
         let mut used = self.m.frames.iter().map(|f| f.len).sum::<u64>()
             + encoded_len(&self.m).map_or(u64::MAX / 2, |len| len as u64)
             + 256;
@@ -1831,7 +1787,7 @@ impl Writer {
             .sum::<u128>()
             > u128::from(self.m.retained().ok_or_else(invalid)?);
         self.m.frames.retain(|f| {
-            if f.block && (f.max_ns < b.cutoff_ns || over_cap && used > b.retained()) {
+            if f.max_ns < b.cutoff_ns || over_cap && used > b.retained() {
                 used -= f.len;
                 removed.push(f.clone());
                 false
@@ -1898,19 +1854,7 @@ impl Writer {
             false
         };
         let seal = wal2_seal
-            || self.m.frames.iter().any(|f| {
-                f.max_ns < b.cutoff_ns
-                    || (!f.block
-                        && self.quiet(f.min_ns / self.m.width_ns, b.now_ns)
-                        && (f.min_ns / self.m.width_ns < b.now_ns / self.m.width_ns
-                            || f.min_ns / merge::DAY
-                                < b.now_ns
-                                    .saturating_sub(self.limits.late_window_ms * 1_000_000)
-                                    / merge::DAY))
-            })
-            || self.m.wal_bytes() >= self.limits.resident_bytes.min(16 << 20) / 4
-            || self.m.wal_bytes() as u64 > b.cap / 16
-            || self.m.frames.iter().filter(|f| !f.block).count() >= SEAL_FRAMES
+            || self.m.frames.iter().any(|f| f.max_ns < b.cutoff_ns)
             || self.under_pressure(b)?;
         if seal {
             self.compact(b)?;

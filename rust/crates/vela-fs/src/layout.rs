@@ -1,14 +1,7 @@
-//! Directory layout: numbered store files plus the read-only legacy (0.1) layout.
-//!
-//! Store layout (written by this crate):
+//! Directory layout of a stream:
+//! - `policy.json` — the format and the policy, see [`crate::format`]
 //! - `active-<n>.jsonl` — appended by the single owner, never renamed
-//! - `seg-<n>.jsonl.zst` + `seg-<n>.idx.json` — the index rename completes a segment
-//! - `seg-<n>.blocks` — optional, see [`crate::blocks`]
-//! - `checks.json` — left by earlier versions, ignored, and deleted by the owner
-//!
-//! Legacy (0.1, read-only): `active.jsonl` and `seg-<min>-<max>-<seq>.jsonl.zst` with
-//! `.meta.json` sidecars. Payload names are always derived from the sidecar's own
-//! file name; the sidecar's `file` field is never trusted.
+//! - `seg-<n>.col` + `seg-<n>.idx.json` — the index rename completes a segment
 
 use crate::fs_security;
 use crate::{FsError, SegmentMeta};
@@ -16,7 +9,6 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-pub(crate) const LEGACY_ACTIVE: &str = "active.jsonl";
 pub(crate) const LOCK_FILE: &str = "owner.lock";
 pub(crate) const HALTED_FILE: &str = "stream.halted";
 
@@ -26,33 +18,18 @@ pub(crate) fn active_name(n: u64) -> String {
 }
 
 #[must_use]
-pub(crate) fn seg_name(n: u64) -> String {
-    format!("seg-{n:020}.jsonl.zst")
-}
-
-#[must_use]
 pub(crate) fn col_name(n: u64) -> String {
     format!("seg-{n:020}.col")
 }
 
-/// The payload of generation `n`: a columnar one if there is such a file.
+/// The payload of generation `n`.
 pub(crate) fn payload(dir: &Path, n: u64) -> PathBuf {
-    let columns = dir.join(col_name(n));
-    if columns.symlink_metadata().is_ok() {
-        columns
-    } else {
-        dir.join(seg_name(n))
-    }
+    dir.join(col_name(n))
 }
 
 #[must_use]
 pub(crate) fn idx_name(n: u64) -> String {
     format!("seg-{n:020}.idx.json")
-}
-
-#[must_use]
-pub(crate) fn blocks_name(n: u64) -> String {
-    format!("seg-{n:020}.blocks")
 }
 
 #[must_use]
@@ -64,13 +41,6 @@ pub(crate) fn quarantine_name(n: u64) -> String {
 pub(crate) fn parse_quarantine_name(name: &str) -> Option<u64> {
     name.strip_prefix("torn-")?
         .strip_suffix(".quarantine")
-        .and_then(parse_number)
-}
-
-#[must_use]
-pub(crate) fn parse_blocks_name(name: &str) -> Option<u64> {
-    name.strip_prefix("seg-")?
-        .strip_suffix(".blocks")
         .and_then(parse_number)
 }
 
@@ -99,10 +69,7 @@ pub fn parse_store_name(name: &str) -> Option<StoreName> {
             .map(StoreName::Active);
     }
     let rest = name.strip_prefix("seg-")?;
-    if let Some(d) = rest
-        .strip_suffix(".col")
-        .or_else(|| rest.strip_suffix(".jsonl.zst"))
-    {
+    if let Some(d) = rest.strip_suffix(".col") {
         return parse_number(d).map(StoreName::Segment);
     }
     rest.strip_suffix(".idx.json")
@@ -110,30 +77,15 @@ pub fn parse_store_name(name: &str) -> Option<StoreName> {
         .map(StoreName::Index)
 }
 
-/// Legacy sidecar name `seg-<16 digits>-<16 digits>-<4 digits>.meta.json` → payload name.
-#[must_use]
-pub(crate) fn legacy_payload_for_meta(meta_name: &str) -> Option<String> {
-    let stem = meta_name.strip_suffix(".meta.json")?;
-    let rest = stem.strip_prefix("seg-")?;
-    let parts: Vec<&str> = rest.split('-').collect();
-    let ok = parts.len() == 3
-        && parts[0].len() == 16
-        && parts[1].len() == 16
-        && parts[2].len() == 4
-        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
-    ok.then(|| format!("{stem}.jsonl.zst"))
-}
-
 /// One readable input of a store directory.
 #[derive(Debug, Clone)]
 pub enum Source {
-    /// A complete compressed segment (store or legacy layout) with its index.
+    /// A complete compressed segment with its index.
     Segment {
         path: PathBuf,
         meta: Box<SegmentMeta>,
     },
-    /// An uncompressed active file (`active-<n>` or the legacy `active.jsonl`); read up to
-    /// its last newline.
+    /// An uncompressed active file (`active-<n>`); read up to its last newline.
     Active { path: PathBuf },
 }
 
@@ -178,8 +130,9 @@ pub(crate) fn read_meta(path: &Path) -> Option<SegmentMeta> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// List a store directory (store and legacy layouts). A store generation is read from its
-/// segment once the index exists, otherwise from its active file, never both.
+/// List a store directory. A generation is read from its segment once the index
+/// exists, otherwise from its active file, never both. A store of another format
+/// is an error.
 pub fn list(dir: &Path) -> Result<Listing, FsError> {
     list_paced(dir, None)
 }
@@ -208,6 +161,7 @@ fn list_stable(
     pace: Option<&vela_compute::Pacer>,
     mut list: impl FnMut() -> Result<Listing, FsError>,
 ) -> Result<Listing, FsError> {
+    crate::format::check_stream(dir)?;
     let mut retries = LIST_RETRIES;
     loop {
         let before = store_names(dir)?;
@@ -288,9 +242,6 @@ fn list_with(
     let mut actives = Vec::new();
     let mut indexes = Vec::new();
     let mut segment_nums = Vec::new();
-    let mut legacy_metas = Vec::new();
-    let mut legacy_active = None;
-    let mut extra_logs = Vec::new();
     for entry in entries {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
@@ -309,39 +260,16 @@ fn list_with(
                 segment_nums.push(n);
                 listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
             }
-            None if name == LEGACY_ACTIVE => legacy_active = Some(dir.join(&name)),
             None => {
                 if name == HALTED_FILE {
                     listing.unreadable += 1;
                 } else if let Some(n) = parse_quarantine_name(&name) {
                     listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
                     listing.unreadable += 1;
-                } else if let Some(payload) = legacy_payload_for_meta(&name) {
-                    legacy_metas.push((name, payload));
-                } else if std::path::Path::new(&name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-                    || name
-                        .strip_suffix(".zst")
-                        .or_else(|| name.strip_suffix(".ZST"))
-                        .is_some_and(|base| {
-                            std::path::Path::new(base)
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-                        })
-                {
-                    extra_logs.push(name);
+                } else if is_foreign_log(&name) {
+                    listing.unreadable += 1;
                 }
             }
-        }
-    }
-    let legacy_payloads: std::collections::BTreeSet<&str> = legacy_metas
-        .iter()
-        .map(|(_, payload)| payload.as_str())
-        .collect();
-    for name in &extra_logs {
-        if !legacy_payloads.contains(name.as_str()) {
-            listing.unreadable += 1;
         }
     }
     let actives_set: std::collections::BTreeSet<u64> = actives.iter().copied().collect();
@@ -351,7 +279,7 @@ fn list_with(
         .filter(|n| payload(dir, *n).symlink_metadata().is_ok())
         .collect();
     let indexes_set: std::collections::BTreeSet<u64> = indexes.iter().copied().collect();
-    // Orphan `seg-<n>.idx.json` whose `.jsonl.zst` payload is missing and uncovered by an
+    // Orphan `seg-<n>.idx.json` whose `.col` payload is missing and uncovered by an
     // `active-<n>.jsonl` file must report partial coverage (`unreadable += 1`, R16#21).
     for n in &indexes {
         if !complete.contains(n) && !actives_set.contains(n) {
@@ -389,18 +317,14 @@ fn list_with(
                 // and keep an intact raw copy readable if the sealed copy fails trust or is shorter (R17#2).
                 let active_path = dir.join(active_name(*n));
                 let raw_len = committed_bytes(&active_path);
-                let trusted = pace.map_or_else(
-                    || meta.is_trusted_for(&seg_path),
-                    |p| crate::compute::verified(&seg_path, &meta, p),
-                );
-                // Trusting a version 7 index reads no frame, so the sealed
-                // copy has to be read in full before it hides the raw one.
+                let trusted = meta.is_trusted_for(&seg_path);
+                // Trusting an index reads no chunk, so the sealed copy has to
+                // be read in full before it hides the raw one.
                 let comparable = raw_len.is_some_and(|len| len > 0 && len <= meta.raw_bytes);
-                let copy = if trusted && comparable && meta.version >= 7 {
-                    // Columns are first checked against the index as a whole.
-                    let passes = if meta.version >= 8 { 2 } else { 1 };
+                let copy = if trusted && comparable {
+                    // It is first checked against the index as a whole.
                     let cost = meta.compressed_bytes.saturating_add(meta.raw_bytes);
-                    let cost = cost.saturating_mul(passes);
+                    let cost = cost.saturating_mul(2);
                     if let Some(budget) = budget.as_deref_mut() {
                         if cost > *budget as u64 {
                             // Neither copy is read.
@@ -457,24 +381,9 @@ fn list_with(
             listing.segments.push((seg_path, meta));
         }
     }
-    for (meta_name, payload) in legacy_metas {
-        let payload_path = dir.join(&payload);
-        if payload_path.symlink_metadata().is_err() {
-            listing.unreadable += 1;
-            continue;
-        }
-        if let Some(meta) = read_meta(&dir.join(&meta_name)) {
-            listing.segments.push((payload_path, meta));
-        } else {
-            listing.unreadable += 1;
-        }
-    }
     listing.segments.sort_by(|(a, m), (b, n)| {
         (m.min_ts_ms, m.max_ts_ms, a).cmp(&(n.min_ts_ms, n.max_ts_ms, b))
     });
-    if let Some(p) = legacy_active {
-        listing.actives.push(p);
-    }
     actives.sort_unstable();
     for n in actives {
         if !complete.contains(&n) || conflict_actives.contains(&n) {
@@ -482,6 +391,20 @@ fn list_with(
         }
     }
     Ok(listing)
+}
+
+/// Lines that no generation has, such as a file that somebody renamed.
+fn is_foreign_log(name: &str) -> bool {
+    let name = Path::new(name);
+    let has = |name: &Path, end: &str| {
+        name.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(end))
+    };
+    has(name, "jsonl")
+        || has(name, "zst")
+            && name
+                .file_stem()
+                .is_some_and(|stem| has(stem.as_ref(), "jsonl"))
 }
 
 fn file_name(path: &Path) -> String {
@@ -551,14 +474,10 @@ fn compare_sealed(
     meta: &SegmentMeta,
     pace: Option<&vela_compute::Pacer>,
 ) -> SealedCopy {
-    if meta.version >= 8 && !crate::checks::replaces_raw(seg_path, meta, pace) {
+    if !crate::checks::replaces_raw(seg_path, meta, pace) {
         return SealedCopy::Damaged;
     }
-    let sealed = meta.sealed_text(seg_path, |file| match pace {
-        Some(pace) => Box::new(crate::compute::metered(file, pace, true)),
-        None => Box::new(file),
-    });
-    let Ok(mut decoded) = sealed else {
+    let Ok(mut decoded) = meta.sealed_text(seg_path) else {
         return SealedCopy::Damaged;
     };
     let mut raw = fs_security::open_regular_file_read(active_path)
@@ -623,11 +542,9 @@ pub(crate) fn committed_len_path(active_path: &Path) -> PathBuf {
 }
 
 /// Dual-slot checksummed `.len` sidecar with explicit `c2:` format discriminator so a
-/// truncated prefix can never be confused with a legacy plain-decimal `.len` file (R14#1).
+/// truncated prefix can never be read as a length (R14#1).
 pub(crate) const LEN_SLOT_BYTES: usize = 41; // `c2:` (3) + 20 digits + `:` (1) + 16 hex + `\n` (1)
 pub(crate) const LEN_FILE_BYTES: usize = LEN_SLOT_BYTES * 2;
-const LEGACY_V1_SLOT_BYTES: usize = 38;
-const LEGACY_V1_FILE_BYTES: usize = LEGACY_V1_SLOT_BYTES * 2;
 
 fn committed_len_hash(len: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x636c_696f_6c65_6e31;
@@ -668,21 +585,7 @@ pub(crate) fn parse_committed_len_slot(slot: &[u8]) -> Option<u64> {
     (hash == committed_len_hash(len)).then_some(len)
 }
 
-fn parse_committed_len_slot_v1(slot: &[u8]) -> Option<u64> {
-    if slot.len() != LEGACY_V1_SLOT_BYTES || slot[20] != b':' || slot[37] != b'\n' {
-        return None;
-    }
-    let len_str = std::str::from_utf8(&slot[..20]).ok()?;
-    let hash_str = std::str::from_utf8(&slot[21..37]).ok()?;
-    let len = len_str.parse::<u64>().ok()?;
-    let hash = u64::from_str_radix(hash_str, 16).ok()?;
-    (hash == committed_len_hash(len)).then_some(len)
-}
-
 /// Read the optional committed-length boundary sidecar for `active_path`.
-/// Supports the discriminated `c2:` dual-slot checksummed format (82 bytes), legacy 76-byte
-/// checksummed slots, and strict legacy plain ASCII decimal `.len` files (rejecting ambiguous
-/// zero-padded prefixes like `000` that can come from a truncated checksummed slot) (R14#1).
 pub(crate) fn read_committed_len(
     active_path: &Path,
     private_only: bool,
@@ -706,78 +609,20 @@ fn read_committed_lens(
     };
     match raw {
         Ok(b) => {
-            if b.starts_with(b"c2:") || b.len() == LEN_FILE_BYTES {
-                let s0 = (b.len() >= LEN_SLOT_BYTES)
-                    .then(|| parse_committed_len_slot(&b[..LEN_SLOT_BYTES]))
-                    .flatten();
-                let s1 = (b.len() >= LEN_FILE_BYTES)
-                    .then(|| parse_committed_len_slot(&b[LEN_SLOT_BYTES..LEN_FILE_BYTES]))
-                    .flatten();
-                return match (s0, s1) {
-                    (Some(a), Some(c)) => Ok(Some((a.max(c), Some(a.min(c))))),
-                    (Some(a), None) | (None, Some(a)) => Ok(Some((a, None))),
-                    (None, None) => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "corrupt or truncated c2 .len sidecar",
-                    )),
-                };
+            let s0 = (b.len() >= LEN_SLOT_BYTES)
+                .then(|| parse_committed_len_slot(&b[..LEN_SLOT_BYTES]))
+                .flatten();
+            let s1 = (b.len() >= LEN_FILE_BYTES)
+                .then(|| parse_committed_len_slot(&b[LEN_SLOT_BYTES..LEN_FILE_BYTES]))
+                .flatten();
+            match (s0, s1) {
+                (Some(a), Some(c)) => Ok(Some((a.max(c), Some(a.min(c))))),
+                (Some(a), None) | (None, Some(a)) => Ok(Some((a, None))),
+                (None, None) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt or truncated .len sidecar",
+                )),
             }
-            if b.len() >= LEGACY_V1_SLOT_BYTES && b.len() <= LEGACY_V1_FILE_BYTES {
-                let s0 = parse_committed_len_slot_v1(&b[..LEGACY_V1_SLOT_BYTES]);
-                let s1 = (b.len() == LEGACY_V1_FILE_BYTES)
-                    .then(|| parse_committed_len_slot_v1(&b[LEGACY_V1_SLOT_BYTES..]))
-                    .flatten();
-                return match (s0, s1) {
-                    (Some(a), Some(c)) => Ok(Some((a.max(c), Some(a.min(c))))),
-                    (Some(a), None) | (None, Some(a)) => Ok(Some((a, None))),
-                    (None, None) => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "corrupt v1 .len sidecar checksums",
-                    )),
-                };
-            }
-            // Strict legacy plain-decimal `.len` parser: reject empty, leading-zero multi-digit
-            // prefixes (e.g. `000` from a truncated v1 slot), colons, or non-ASCII digits (R14#1).
-            if b.len() <= 22 && !b.contains(&b':') {
-                let s = std::str::from_utf8(&b).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 in .len sidecar")
-                })?;
-                let trimmed = s
-                    .strip_suffix("\r\n")
-                    .or_else(|| s.strip_suffix('\n'))
-                    .unwrap_or(s);
-                let canonical_plain = trimmed == "0"
-                    || (!trimmed.is_empty()
-                        && matches!(trimmed.as_bytes()[0], b'1'..=b'9')
-                        && trimmed.bytes().all(|c| c.is_ascii_digit()));
-                if !canonical_plain {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ambiguous or truncated .len sidecar",
-                    ));
-                }
-                let n = trimmed.parse::<u64>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid integer in .len sidecar",
-                    )
-                })?;
-                // A legacy checksummed slot truncated to its first byte is commonly `0`.
-                // Never accept bare legacy `"0"` when the active payload is nonempty (R15#4).
-                if n == 0
-                    && fs::symlink_metadata(active_path).is_ok_and(|m| m.is_file() && m.len() > 0)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ambiguous bare zero legacy .len sidecar for nonempty active file",
-                    ));
-                }
-                return Ok(Some((n, None)));
-            }
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected .len sidecar length",
-            ))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -826,32 +671,18 @@ mod tests {
             parse_store_name(&active_name(7)),
             Some(StoreName::Active(7))
         );
-        assert_eq!(parse_store_name(&seg_name(7)), Some(StoreName::Segment(7)));
+        assert_eq!(parse_store_name(&col_name(7)), Some(StoreName::Segment(7)));
         assert_eq!(parse_store_name(&idx_name(7)), Some(StoreName::Index(7)));
         assert_eq!(parse_store_name("active.jsonl"), None);
-        assert_eq!(parse_store_name("seg-1.jsonl.zst"), None);
-        assert_eq!(
-            parse_store_name("seg-00000000000000000007.jsonl.zst~"),
-            None
-        );
-    }
-
-    #[test]
-    fn legacy_payload_is_derived_from_the_sidecar_name() {
-        assert_eq!(
-            legacy_payload_for_meta("seg-0000000000000001-0000000000000002-0000.meta.json")
-                .as_deref(),
-            Some("seg-0000000000000001-0000000000000002-0000.jsonl.zst")
-        );
-        assert_eq!(legacy_payload_for_meta("../evil.meta.json"), None);
-        assert_eq!(legacy_payload_for_meta("seg-1-2-3.meta.json"), None);
+        assert_eq!(parse_store_name("seg-1.col"), None);
+        assert_eq!(parse_store_name("seg-00000000000000000007.col~"), None);
     }
 
     #[test]
     fn a_generation_that_changes_its_form_is_listed_again() {
         let dir = std::env::temp_dir().join(format!("vela-list-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        crate::format::make_stream(&dir);
         for (changes, calls) in [(0, 1), (2, 3), (usize::MAX, LIST_RETRIES + 1)] {
             let mut n = 1;
             fs::write(dir.join(active_name(n)), b"").unwrap();

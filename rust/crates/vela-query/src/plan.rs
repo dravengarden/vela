@@ -64,14 +64,22 @@ pub(super) fn run(
             .data_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from("/var/lib/vela"));
-        if let Ok(out) =
-            vela_fs::compute::data_scan_signal(&root, signal_filter, &checked, &pace, &spec)
-        {
-            out
-        } else {
-            let mut issues = vec![format!("missing_data_dir:{}", root.display())];
-            pace.report(&mut issues);
-            vela_compute::Engine::new(&checked).finish(issues)
+        match vela_fs::compute::data_scan_signal(&root, signal_filter, &checked, &pace, &spec) {
+            Ok(out) => out,
+            Err(err) => {
+                let unsupported = matches!(err, vela_fs::FsError::UnsupportedFormat(_));
+                let mut issues = vec![if unsupported {
+                    err.to_string()
+                } else {
+                    format!("missing_data_dir:{}", root.display())
+                }];
+                pace.report(&mut issues);
+                let mut out = vela_compute::Engine::new(&checked).finish(issues);
+                if unsupported {
+                    out.coverage = Coverage::Unavailable;
+                }
+                out
+            }
         }
     } else {
         let mut dirs = Vec::new();
@@ -88,6 +96,8 @@ pub(super) fn run(
         }
         dirs.sort();
         dirs.dedup();
+        let unsupported = |reason: &String| reason.contains(vela_fs::UNSUPPORTED);
+        let none_is_left = dirs.is_empty() && issues.iter().any(unsupported);
         let mut engine = vela_compute::Engine::new(&checked);
         let mut slots = checked.row();
         for dir in dirs {
@@ -105,7 +115,11 @@ pub(super) fn run(
             }
         }
         pace.report(&mut issues);
-        engine.finish(issues)
+        let mut out = engine.finish(issues);
+        if none_is_left {
+            out.coverage = Coverage::Unavailable;
+        }
+        out
     };
     let truncated = pace.expired() || out.reasons.iter().any(|r| r == vela_compute::EXHAUSTED);
     if !checked.logical.plan.windows.is_empty() {

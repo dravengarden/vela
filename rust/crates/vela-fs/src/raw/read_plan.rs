@@ -2,7 +2,7 @@
 //! sequence intervals. An event-time exclusion never hides a duplicate.
 use super::{Bounds, Frame, Path, Record, block, invalid, io};
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, hash_map::Entry},
     ops::ControlFlow,
     sync::Arc,
 };
@@ -10,7 +10,6 @@ use vela_compute::{
     Pacer,
     pool::{Speed, with_pool},
 };
-use vela_core::raw::Series;
 
 // Retain the earliest runs across all candidate frames. If they don't fit,
 // resume strictly after the last tuple in the next authenticated index pass.
@@ -57,8 +56,6 @@ pub(super) struct Read {
     pub broken: bool,
     candidate: bool,
     binary: Option<block::View>,
-    /// Already decoded and selected.
-    rows: Option<Vec<Record>>,
     pinned: Option<(super::PathBuf, super::File, super::Pin)>,
 }
 
@@ -89,7 +86,7 @@ impl Read {
     /// Split a non-overlapping indexed block read into up to `max_shards` parallel
     /// group-range reads when multiple worker threads are available.
     pub fn split_for_parallel(mut self, from: u64, to: u64, max_shards: usize) -> Vec<Self> {
-        if max_shards <= 1 || self.broken || self.full || self.rows.is_some() {
+        if max_shards <= 1 || self.broken || self.full {
             return vec![self];
         }
         let Some(view) = self.binary.take() else {
@@ -107,7 +104,6 @@ impl Read {
                 broken: false,
                 candidate: self.candidate,
                 binary: Some(v),
-                rows: None,
                 pinned: None,
             })
             .collect()
@@ -122,7 +118,6 @@ impl Read {
     ) -> io::Result<Box<dyn Iterator<Item = io::Result<block::Part>> + Send>> {
         if !self.broken
             && !self.full
-            && self.rows.is_none()
             && let Some(index) = self.binary.take()
         {
             return Ok(Box::new(index.parts(f, from, to)?));
@@ -140,18 +135,12 @@ impl Read {
         if self.broken {
             return Err(invalid());
         }
-        if let Some(rows) = self.rows.take() {
-            Ok(Box::new((!rows.is_empty()).then_some(Ok(rows)).into_iter()))
-        } else if let Some(index) = self.binary.take() {
+        if let Some(index) = self.binary.take() {
             Ok(Box::new(index.chunks(f, from, to, self.full)?))
         } else {
             let (_, file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
-            if f.is_columnar() {
-                let cursor = block::Cursor::open(file.try_clone()?, f)?;
-                Ok(Box::new(cursor.chunks()))
-            } else {
-                Ok(Box::new(std::iter::once(f.read_file(file))))
-            }
+            let cursor = block::Cursor::open(file.try_clone()?, f)?;
+            Ok(Box::new(cursor.chunks()))
         }
     }
 }
@@ -164,9 +153,8 @@ pub(super) fn each(chunk: io::Result<Vec<Record>>) -> impl Iterator<Item = io::R
     rows.into_iter().map(Ok).chain(error)
 }
 
-/// For the bytes of blocks whose index is read, and of text in WAL frames.
+/// For the bytes of blocks whose index is read.
 static OPEN: Speed = Speed::new(3_000);
-static SELECT: Speed = Speed::new(500);
 
 pub(super) struct Plan {
     pub reads: Vec<Read>,
@@ -176,7 +164,7 @@ pub(super) struct Plan {
     /// Those of them that no node of the plan selects.
     pub evidence: u64,
     pub workspace_bytes: u64,
-    /// The selected series of the blocks, without those of other frames.
+    /// The selected series of the blocks.
     pub identities: block::Known,
 }
 impl Plan {
@@ -211,36 +199,14 @@ impl Plan {
                 union += u128::from(f.count);
             }
             // Open the snapshot as a unit before any paced footer scans.
-            // A concurrent promotion can immediately retire a WAL or seal.
-            // Always verify WAL file commitment (length >= offset + len) even for out-of-range
-            // WAL frames so truncated/missing WAL tails still surface partial coverage, while
-            // keeping out-of-range WAL frames out of scanned sample counts.
-            let needed =
-                f.is_columnar() || !f.block || candidate || (f.min_ns <= to && f.max_ns >= from);
-            let mut broken = false;
-            let pinned = if needed {
-                let path = root.join(f.name());
-                let pin = super::Pin::new(&path);
-                if let Ok(file) = super::secure::open_regular_file_read(&path) {
-                    let committed = f.block
-                        || file
-                            .metadata()
-                            .is_ok_and(|m| m.len() >= f.offset.saturating_add(f.len));
-                    if committed {
-                        Some((path, file, pin))
-                    } else {
-                        broken = true;
-                        None
-                    }
-                } else {
-                    broken = true;
-                    None
-                }
-            } else {
-                None
-            };
+            // A concurrent promotion can immediately retire a seal.
+            let path = root.join(f.name());
+            let pin = super::Pin::new(&path);
+            let pinned = super::secure::open_regular_file_read(&path)
+                .ok()
+                .map(|file| (path, file, pin));
             reads.push(Read {
-                broken,
+                broken: pinned.is_none(),
                 candidate,
                 pinned,
                 ..Read::default()
@@ -299,7 +265,7 @@ impl Plan {
         let alone: Vec<_> = reads
             .iter_mut()
             .zip(frames)
-            .filter(|(read, f)| f.is_columnar() && !read.candidate && !read.broken)
+            .filter(|(read, _)| !read.candidate && !read.broken)
             .collect();
         let mut alone = alone.into_iter();
         // Blocks mostly have the same series. The first one to be read checks
@@ -349,7 +315,7 @@ impl Plan {
                 if read.broken || !read.candidate || f.last < spans.after.0 {
                     continue;
                 }
-                if f.is_columnar() {
+                {
                     let visit = |a, b| {
                         spans.add((a, b, i));
                     };
@@ -367,21 +333,6 @@ impl Plan {
                             return None;
                         }
                     }
-                } else if f.block {
-                    // v1 blocks have no authenticated run list.
-                    if pace.is_some_and(|p| !p.batch(f.len as usize)) {
-                        return None;
-                    }
-                    match f.read_file(&read.pinned.as_ref()?.1) {
-                        Ok(rows) => {
-                            for r in rows {
-                                spans.add((r.sequence, r.sequence, i));
-                            }
-                        }
-                        Err(_) => read.broken = true,
-                    }
-                } else {
-                    spans.add((f.first, f.last, i));
                 }
             }
             sorting = sorting.max(spans.batch.capacity() * size_of::<Span>());
@@ -415,24 +366,10 @@ impl Plan {
                 break;
             }
         }
-        let mut series = identities.len() as u64;
+        let series = identities.len() as u64;
         for (read, f) in reads.iter_mut().zip(frames) {
             if let Some(index) = &read.binary {
                 read.bounds = index.bounds(from, to, read.full);
-            } else if f.format == 1 && (read.full || (f.min_ns <= to && f.max_ns >= from)) {
-                // Legacy frames and WAL frames have no authenticated series directory.
-                // Out-of-range non-overlapping WAL frames are excluded from scanned bounds.
-                if f.min_ns <= to && f.max_ns >= from {
-                    series = series.saturating_add(f.count);
-                }
-                read.bounds = Bounds {
-                    series: f.count,
-                    evidence: 0,
-                    workspace_bytes: 0,
-                    samples: f.count,
-                    decoded_bytes: f.decoded as u64,
-                    frame_bytes: f.len,
-                };
             } else if read.broken && (read.full || (f.min_ns <= to && f.max_ns >= from)) {
                 read.bounds = Bounds {
                     series: 0,
@@ -467,100 +404,6 @@ impl Plan {
             all.decoded_bytes = all.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
         }
         all
-    }
-    /// A WAL frame has no directory of its series, so that each of its records
-    /// counts as a selected one of a series of its own at first. Decode the
-    /// frames, which the query does anyway, and keep what it selects.
-    pub fn select_wal(
-        &mut self,
-        frames: &[Frame],
-        (from, to): (u64, u64),
-        filter: Option<&super::selector::Filter>,
-        threads: usize,
-    ) {
-        let units: Vec<_> = self
-            .reads
-            .iter_mut()
-            .zip(frames)
-            // Overlapping frames are compared as a whole; out-of-range WAL frames are already excluded.
-            .filter(|(read, f)| {
-                !f.block
-                    && f.format == 1
-                    && !read.broken
-                    && !read.full
-                    && f.min_ns <= to
-                    && f.max_ns >= from
-            })
-            // The decoded records of a frame are in memory at once.
-            .filter(|(_, f)| filter.is_none_or(|filter| f.decoded <= filter.memory / 4))
-            .collect();
-        let mut series = HashMap::new();
-        let known = &self.identities;
-        with_pool(
-            threads.clamp(1, units.len().max(1)),
-            units.len().max(1),
-            &SELECT,
-            || (),
-            |(), (read, f): (&mut Read, &Frame)| {
-                let (_, file, _) = read.pinned.as_ref()?;
-                let (mut rows, series) =
-                    f.select(file, (from, to), filter, known).or_else(|| {
-                        // In another form. This also finds out whether it is damaged.
-                        let mut rows = f.read_file(file).ok()?;
-                        let mut series = HashMap::new();
-                        rows.retain(|r| {
-                            let s = &r.sample.series;
-                            (from..=to).contains(&r.sample.event_ns)
-                                && series
-                                    .entry(Arc::as_ptr(s).addr())
-                                    .or_insert_with(|| {
-                                        (Arc::clone(s), filter.is_none_or(|f| f.matches(s)))
-                                    })
-                                    .1
-                        });
-                        let series = series.into_values().filter(|(_, selected)| *selected);
-                        Some((rows, series.map(|(s, _)| s).collect()))
-                    })?;
-                rows.shrink_to_fit();
-                let counted = if f.min_ns <= to && f.max_ns >= from {
-                    f.count
-                } else {
-                    0
-                };
-                read.bounds.series = series.len() as u64;
-                read.bounds.samples = rows.len() as u64;
-                // Only the parts of the kept records remain.
-                read.bounds.decoded_bytes =
-                    (f.decoded as u64 * read.bounds.samples).div_ceil(f.count.max(1));
-                read.rows = Some(rows);
-                Some((counted, series))
-            },
-            |pool| {
-                let mut accept = |found: Option<(u64, Vec<Arc<Series>>)>| {
-                    if let Some((counted, found)) = found {
-                        self.series = self.series.saturating_sub(counted);
-                        series.extend(found.into_iter().map(|s| (Arc::as_ptr(&s).addr(), s)));
-                    }
-                    ControlFlow::Continue(())
-                };
-                for unit in units {
-                    let _ = pool.push(unit.1.decoded as u64, unit, &mut accept);
-                }
-                let _ = pool.finish(&mut accept);
-            },
-        );
-        // Those of the blocks are counted already.
-        let counted = self.identities.values().map(|s| Arc::as_ptr(s).addr());
-        counted.for_each(|place| drop(series.remove(&place)));
-        for s in series.values() {
-            if let Ok(text) = serde_json::to_vec(s.as_ref())
-                && let Entry::Vacant(new) = self.identities.entry(super::fold::fingerprint(&text))
-            {
-                new.insert(Arc::clone(s));
-                self.series += 1;
-                self.evidence += u64::from(filter.is_some_and(|f| f.only_evidence(s)));
-            }
-        }
     }
 }
 

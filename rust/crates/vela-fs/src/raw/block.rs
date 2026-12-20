@@ -1,4 +1,4 @@
-//! Immutable CLB2/CLB3 blocks. Group data is independent of the footer stream.
+//! Immutable CLB3 blocks. Group data is independent of the footer stream.
 pub(super) mod cache;
 mod canonical;
 mod identities;
@@ -6,11 +6,11 @@ mod spill;
 use super::selector::{Candidate, Filter};
 use super::{
     Digest, File, Frame, Hash, MAX_FRAME, Path, Record, Sha256,
-    codec::{binary, binary::Keys, clb3, compatible, get, put},
+    codec::{clb3, compatible, get, put},
     fold, hash, inflate, invalid, io, pread, secure,
     writer::boundary,
 };
-pub(super) use canonical::{Parts, parts};
+pub(super) use canonical::parts;
 use identities::Checker;
 pub(super) use identities::{known, parsed_bytes, series};
 use std::{
@@ -26,8 +26,8 @@ use std::{
 use vela_compute::metric::{Distributions, Numbers};
 use vela_core::raw::{Kind, Series};
 
-const TARGET: usize = 128 << 10;
-const MAX_GROUP: usize = 256 << 10;
+/// Of a frame.
+pub(super) const FORMAT: u8 = 3;
 
 fn check(ok: bool) -> io::Result<()> {
     if ok { Ok(()) } else { Err(invalid()) }
@@ -191,12 +191,8 @@ impl Group {
 fn bounds(f: &Frame) -> [u64; 5] {
     [f.first, f.last, f.min_ns, f.max_ns, f.count]
 }
-fn header(format: u8, level: u8) -> io::Result<[u8; 8]> {
-    match format {
-        2 => Ok([67, 76, 66, 50, level, 0, 0, 0]),
-        3 => Ok([67, 76, 66, 51, level, 0, 0, 0]),
-        _ => Err(invalid()),
-    }
+fn header(level: u8) -> [u8; 8] {
+    [b'C', b'L', b'B', b'3', level, 0, 0, 0]
 }
 
 // Sparse pages avoid allocating the entire first..last interval on backfill.
@@ -612,28 +608,21 @@ fn index(
     )?;
     let (mut pos, mut decoded, mut rows, mut hi, mut min, mut max) =
         (8, size, 0u64, 0, u64::MAX, 0);
-    let max_group = if f.format == 3 {
-        clb3::MAX_GROUP as u64
-    } else {
-        MAX_GROUP as u64
-    };
     let mut groups = vec![];
     for _ in 0..number(r)? {
         let mut g = Group::read(r)?;
-        let density_ok = f.format == 3 || g.count <= g.decoded / 4;
         check(
             g.offset == pos
                 && g.len > 0
                 && g.len <= zstd::zstd_safe::compress_bound(MAX_FRAME) as u64
                 && g.decoded > 0
                 && g.decoded <= MAX_FRAME as u64
-                && (g.decoded <= max_group || g.count == 1)
+                && (g.decoded <= clb3::MAX_GROUP as u64 || g.count == 1)
                 && g.lo >= hi
                 && g.lo <= hi + u64::from(rows != 0)
                 && g.lo <= g.hi
                 && g.hi < n
                 && g.count > g.hi - g.lo
-                && density_ok
                 && g.min <= g.max,
         )?;
         g.excluded = filter.is_some()
@@ -798,8 +787,7 @@ pub(super) struct Cursor {
     pos: usize,
     chunks: u64,
     rows: std::vec::IntoIter<Record>,
-    keys: Keys,
-    keys_v3: clb3::KeysV3,
+    keys: clb3::Keys,
     batches: Vec<clb3::BatchEntry>,
     scratch_a: Vec<u64>,
     scratch_b: Vec<u64>,
@@ -884,7 +872,7 @@ impl Index {
 
         let result = (|| -> io::Result<Self> {
             let head = pread(file, 0, 8)?;
-            check(head == header(f.format, f.level.ok_or_else(invalid)?)?)?;
+            check(head == header(f.level))?;
             let trailer = pread(file, f.len - 24, 24)?;
             let field = |i| u64::from_le_bytes(trailer[i..i + 8].try_into().unwrap());
             let (offset, len, size) = (field(0), field(8), field(16));
@@ -1219,8 +1207,7 @@ impl Cursor {
             pos: 0,
             chunks: 0,
             rows: vec![].into_iter(),
-            keys: Keys::default(),
-            keys_v3: clb3::KeysV3::default(),
+            keys: clb3::Keys::default(),
             batches: vec![],
             scratch_a: vec![],
             scratch_b: vec![],
@@ -1279,14 +1266,9 @@ impl Cursor {
         )?;
         self.group.run(usize_of(g.decoded)?)?;
         let mut b = self.group.data.as_slice();
-        if self.frame.format == 3 {
-            clb3::decode_batch_table(&mut b, &mut self.batches)?;
-            self.chunks = get(&mut b)?;
-            check(self.chunks > 0 && self.chunks <= g.count)?;
-        } else {
-            self.chunks = get(&mut b)?;
-            check(self.chunks > 0 && self.chunks <= g.count && g.count <= g.decoded / 4)?;
-        }
+        clb3::decode_batch_table(&mut b, &mut self.batches)?;
+        self.chunks = get(&mut b)?;
+        check(self.chunks > 0 && self.chunks <= g.count)?;
         self.pos = self.group.data.len() - b.len();
         self.actual = Group::default();
         self.expected = g;
@@ -1333,23 +1315,14 @@ impl Cursor {
         }
         while self.advance_keys(false)? {
             let mut b = &self.group.data[self.pos..];
-            let v3 = self.frame.format == 3;
-            let (sequence, event) = if v3 {
-                (&self.keys_v3.sequence, &self.keys_v3.event)
-            } else {
-                (&self.keys.sequence, &self.keys.event)
-            };
+            let (sequence, event) = (&self.keys.sequence, &self.keys.event);
             let n = event.len();
             // The keys are in order.
             let lo = event.partition_point(|t| *t < from);
             let hi = event.partition_point(|t| *t <= to);
             let part = match &self.series {
                 Some(series) if lo < hi => Some(if Numbers::fit(series) {
-                    let (start_ns, values) = if v3 {
-                        clb3::numbers(&mut b, n, lo..hi)?
-                    } else {
-                        binary::numbers(&mut b, n, lo..hi)?
-                    };
+                    let (start_ns, values) = clb3::numbers(&mut b, n, lo..hi)?;
                     Part::Numbers {
                         sequences: [lo, hi - 1].map(|i| sequence[i]),
                         numbers: Numbers {
@@ -1365,11 +1338,7 @@ impl Cursor {
                         distributions,
                     }
                 } else {
-                    let mut rows = if v3 {
-                        clb3::records(&mut b, &self.keys_v3, series)?
-                    } else {
-                        binary::records(&mut b, &self.keys, series)?
-                    };
+                    let mut rows = clb3::records(&mut b, &self.keys, series)?;
                     rows.truncate(hi);
                     rows.drain(..lo);
                     Part::Rows(rows)
@@ -1379,11 +1348,7 @@ impl Cursor {
                         .selected
                         .as_ref()
                         .is_some_and(|s| s.exponential.has(self.id));
-                    if v3 {
-                        clb3::skip(&mut b, n, is_exp)?;
-                    } else {
-                        binary::skip(&mut b, n, is_exp)?;
-                    }
+                    clb3::skip(&mut b, n, is_exp)?;
                     None
                 }
             };
@@ -1408,12 +1373,7 @@ impl Cursor {
             return Ok(None);
         }
         let (mut rest, mut found) = (*b, None);
-        let ok = if self.frame.format == 3 {
-            clb3::distributions(&mut rest, &self.keys_v3.event, range, series, &mut found)?
-        } else {
-            binary::distributions(&mut rest, &self.keys.event, range, series, &mut found)?
-        };
-        if ok {
+        if clb3::distributions(&mut rest, &self.keys.event, range, series, &mut found)? {
             *b = rest;
             return Ok(found);
         }
@@ -1504,11 +1464,7 @@ impl Cursor {
         }
         let mut b = &self.group.data[self.pos..];
         let series = self.series.as_ref().ok_or_else(invalid)?;
-        let rows = if self.frame.format == 3 {
-            clb3::records(&mut b, &self.keys_v3, series)?
-        } else {
-            binary::records(&mut b, &self.keys, series)?
-        };
+        let rows = clb3::records(&mut b, &self.keys, series)?;
         self.pos = self.group.data.len() - b.len();
         Ok(Some(rows))
     }
@@ -1550,30 +1506,21 @@ impl Cursor {
         }
         let room = self.expected.count.checked_sub(self.actual.count);
         let mut b = &self.group.data[self.pos..];
-        let v3 = self.frame.format == 3;
-        if v3 {
-            let need_received =
-                force_received || self.series.as_ref().is_some_and(|s| !Numbers::fit(s));
-            clb3::keys(
-                &mut b,
-                &self.batches,
-                room.ok_or_else(invalid)?,
-                need_received,
-                &mut self.keys_v3,
-                &mut self.scratch_a,
-                &mut self.scratch_b,
-                &mut self.scratch_i64,
-            )?;
-        } else {
-            binary::keys(&mut b, room.ok_or_else(invalid)?, &mut self.keys)?;
-        }
+        let need_received =
+            force_received || self.series.as_ref().is_some_and(|s| !Numbers::fit(s));
+        clb3::keys(
+            &mut b,
+            &self.batches,
+            room.ok_or_else(invalid)?,
+            need_received,
+            &mut self.keys,
+            &mut self.scratch_a,
+            &mut self.scratch_b,
+            &mut self.scratch_i64,
+        )?;
         self.pos = self.group.data.len() - b.len();
         self.chunks -= 1;
-        let (sequence, event) = if v3 {
-            (&self.keys_v3.sequence, &self.keys_v3.event)
-        } else {
-            (&self.keys.sequence, &self.keys.event)
-        };
+        let (sequence, event) = (&self.keys.sequence, &self.keys.event);
         let keys = || event.iter().copied().zip(sequence.iter().copied());
         let first = keys().next().ok_or_else(invalid)?;
         check(self.last.is_none_or(|last| last < first) && keys().is_sorted_by(|a, b| a < b))?;
@@ -1778,51 +1725,22 @@ struct Builder<'a> {
     f: Frame,
     output: Sink<'a>,
     groups: Vec<Group>,
-    group: Group,
-    bytes: Vec<u8>,
-    chunks: u64,
-    /// Buffered `(series_id, rows)` for the active `CLB3` group.
-    pending_v3: Vec<(u64, Vec<Record>)>,
-    pending_v3_est: usize,
-    pending_v3_rows: usize,
+    /// Buffered `(series_id, rows)` for the active group.
+    pending: Vec<(u64, Vec<Record>)>,
+    pending_est: usize,
+    pending_rows: usize,
     seen: spill::Runs,
     root: &'a Path,
 }
 impl Builder<'_> {
     fn flush(&mut self) -> io::Result<()> {
-        if self.f.format == 3 {
-            let pending = std::mem::take(&mut self.pending_v3);
-            self.pending_v3_est = 0;
-            self.pending_v3_rows = 0;
-            return self.flush_v3_chunks(pending);
-        }
-        if self.chunks == 0 {
-            return Ok(());
-        }
-        let mut data = vec![];
-        put(self.chunks, &mut data);
-        data.append(&mut self.bytes);
-        check(data.len() <= MAX_FRAME)?;
-        self.chunks = 0;
-        let compressed = zstd::bulk::compress(&data, 1)?;
-        let mut g = std::mem::take(&mut self.group);
-        g.offset = self.output.written;
-        g.len = compressed.len() as u64;
-        g.decoded = data.len() as u64;
-        g.digest = hash(&compressed);
-        self.f.decoded = self.f.decoded.checked_add(data.len()).ok_or_else(invalid)?;
-        self.output.write_all(&compressed)?;
-        if self.groups.len() >= 16384 {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "raw directory workspace limit",
-            ));
-        }
-        self.groups.push(g);
-        Ok(())
+        let pending = std::mem::take(&mut self.pending);
+        self.pending_est = 0;
+        self.pending_rows = 0;
+        self.flush_chunks(pending)
     }
 
-    fn flush_v3_chunks(&mut self, mut pending: Vec<(u64, Vec<Record>)>) -> io::Result<()> {
+    fn flush_chunks(&mut self, mut pending: Vec<(u64, Vec<Record>)>) -> io::Result<()> {
         if pending.is_empty() {
             return Ok(());
         }
@@ -1830,14 +1748,14 @@ impl Builder<'_> {
         if data.len() > clb3::MAX_GROUP {
             if pending.len() > 1 {
                 let right = pending.split_off(pending.len() / 2);
-                self.flush_v3_chunks(pending)?;
-                return self.flush_v3_chunks(right);
+                self.flush_chunks(pending)?;
+                return self.flush_chunks(right);
             }
             if pending[0].1.len() > 1 {
                 let (id, mut left) = pending.pop().unwrap();
                 let right = left.split_off(left.len() / 2);
-                self.flush_v3_chunks(vec![(id, left)])?;
-                return self.flush_v3_chunks(vec![(id, right)]);
+                self.flush_chunks(vec![(id, left)])?;
+                return self.flush_chunks(vec![(id, right)]);
             }
         }
         check(data.len() <= MAX_FRAME)?;
@@ -1854,7 +1772,7 @@ impl Builder<'_> {
                 f.count += 1;
             }
         }
-        let zstd_level = if self.f.level.unwrap_or(0) >= 1 { 3 } else { 1 };
+        let zstd_level = if self.f.level >= 1 { 3 } else { 1 };
         let compressed = zstd::bulk::compress(&data, zstd_level)?;
         g.offset = self.output.written;
         g.len = compressed.len() as u64;
@@ -1872,7 +1790,7 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn chunk_v3(&mut self, id: u64, rows: Vec<Record>) -> io::Result<()> {
+    fn chunk(&mut self, id: u64, rows: Vec<Record>) -> io::Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -1889,63 +1807,28 @@ impl Builder<'_> {
             })
             .sum::<usize>()
             + 32;
-        if !self.pending_v3.is_empty()
-            && (self.pending_v3_est + est > clb3::MAX_GROUP
-                || self.pending_v3_rows + rows.len() > 65_536)
+        if !self.pending.is_empty()
+            && (self.pending_est + est > clb3::MAX_GROUP || self.pending_rows + rows.len() > 65_536)
         {
             self.flush()?;
         }
-        self.pending_v3_est += est;
-        self.pending_v3_rows += rows.len();
-        self.pending_v3.push((id, rows));
-        if self.pending_v3_est >= clb3::TARGET_GROUP || self.pending_v3_rows >= 32_768 {
+        self.pending_est += est;
+        self.pending_rows += rows.len();
+        self.pending.push((id, rows));
+        if self.pending_est >= clb3::TARGET_GROUP || self.pending_rows >= 32_768 {
             self.flush()?;
         }
         Ok(())
     }
 
-    fn chunk(&mut self, id: u64, rows: &[Record]) -> io::Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let bytes = binary::chunk(id, rows);
-        if bytes.len() + 10 > MAX_GROUP && rows.len() > 1 {
-            let (a, b) = rows.split_at(rows.len() / 2);
-            self.chunk(id, a)?;
-            return self.chunk(id, b);
-        }
-        if self.bytes.len() + bytes.len() + 10 > MAX_GROUP {
-            self.flush()?;
-        }
-        for r in rows {
-            self.seen.insert(r.sequence, self.root, self.output.left)?;
-            self.group.add(id, &[r.sample.event_ns]);
-            let f = &mut self.f;
-            f.first = f.first.min(r.sequence);
-            f.last = f.last.max(r.sequence);
-            f.min_ns = f.min_ns.min(r.sample.event_ns);
-            f.max_ns = f.max_ns.max(r.sample.event_ns);
-            f.count += 1;
-        }
-        self.bytes.extend(bytes);
-        self.chunks += 1;
-        if self.bytes.len() >= TARGET {
-            self.flush()?;
-        }
-        Ok(())
-    }
     fn finish(mut self, head: [u8; 8], n: u64, dict: &Path, posts: &Postings) -> io::Result<Frame> {
         self.flush()?;
         let offset = self.output.written;
         self.output.hash = Sha256::new().chain_update(head);
         let left = self.output.left;
-        let zstd_level = if self.f.format == 3 && self.f.level.unwrap_or(0) >= 1 {
-            3
-        } else {
-            1
-        };
+        let zstd_level = if self.f.level >= 1 { 3 } else { 1 };
         let mut z = zstd::Encoder::new(&mut self.output, zstd_level)?;
-        z.window_log(if self.f.level == Some(0) {
+        z.window_log(if self.f.level == 0 {
             SEAL_WINDOW.ilog2()
         } else {
             20
@@ -2038,22 +1921,6 @@ pub(super) fn write(
         .allowance
         .complete(stream(root, access, generation, file, level, &slice, rows))
 }
-#[cfg(test)]
-pub(super) fn write_v2(
-    root: &Path,
-    access: super::EvidenceAccess,
-    generation: u64,
-    file: u64,
-    level: u8,
-    space: u64,
-    rows: impl Iterator<Item = io::Result<Record>>,
-) -> io::Result<Option<Frame>> {
-    let slice = Slice::new(Arc::default());
-    slice.allowance.start(space);
-    slice.allowance.complete(stream_format(
-        root, access, generation, file, level, 2, &slice, rows,
-    ))
-}
 pub(super) trait Rows {
     async fn read_row(&mut self, allowance: &Allowance) -> io::Result<Option<Record>>;
     /// The canonical bytes of the series of the last row, if they are known.
@@ -2073,24 +1940,11 @@ pub(super) async fn stream(
     file: u64,
     level: u8,
     slice: &Slice,
-    rows: impl Rows,
-) -> io::Result<Option<Frame>> {
-    stream_format(root, access, generation, file, level, 3, slice, rows).await
-}
-#[allow(clippy::too_many_arguments)]
-async fn stream_format(
-    root: &Path,
-    access: super::EvidenceAccess,
-    generation: u64,
-    file: u64,
-    level: u8,
-    format: u8,
-    slice: &Slice,
     mut rows: impl Rows,
 ) -> io::Result<Option<Frame>> {
     let f = Frame {
-        format,
-        level: Some(level),
+        format: FORMAT,
+        level,
         block: true,
         generation,
         file,
@@ -2115,26 +1969,18 @@ async fn stream_format(
     )?;
     let mut dictionary = io::BufWriter::new(Sink::new(&mut dict, left)?);
     let mut posts = Postings::default();
-    let head = header(format, level)?;
+    let head = header(level);
     let mut output = Sink::new(&mut temp, left)?;
     output.write_all(&head)?;
     let mut builder = Builder {
         f,
         output,
         groups: vec![],
-        group: Group::default(),
-        bytes: vec![],
-        chunks: 0,
-        pending_v3: vec![],
-        pending_v3_est: 0,
-        pending_v3_rows: 0,
+        pending: vec![],
+        pending_est: 0,
+        pending_rows: 0,
         seen: spill::Runs::default(),
         root,
-    };
-    let max_chunk_rows = if format == 3 {
-        clb3::MAX_CHUNK_ROWS
-    } else {
-        256
     };
     let mut chunk: Vec<Record> = vec![];
     let mut previous: Option<(Arc<str>, Arc<str>, Vec<u8>)> = None;
@@ -2164,12 +2010,7 @@ async fn stream_format(
                 let key = (s.name.clone(), s.service.clone(), text.into_owned());
                 check(previous.as_ref().is_none_or(|p| p < &key))?;
                 if !chunk.is_empty() {
-                    if format == 3 {
-                        builder.chunk_v3(n - 1, std::mem::take(&mut chunk))?;
-                    } else {
-                        builder.chunk(n - 1, &chunk)?;
-                        chunk.clear();
-                    }
+                    builder.chunk(n - 1, std::mem::take(&mut chunk))?;
                 }
                 var(&mut dictionary, key.2.len() as u64)?;
                 dictionary.write_all(&key.2)?;
@@ -2192,17 +2033,12 @@ async fn stream_format(
             }
             last_series = Some(s.clone());
         }
-        if chunk.len() >= max_chunk_rows
+        if chunk.len() >= clb3::MAX_CHUNK_ROWS
             || chunk
                 .first()
                 .is_some_and(|p| !compatible(&p.sample.value, &r.sample.value))
         {
-            if format == 3 {
-                builder.chunk_v3(n - 1, std::mem::take(&mut chunk))?;
-            } else {
-                builder.chunk(n - 1, &chunk)?;
-                chunk.clear();
-            }
+            builder.chunk(n - 1, std::mem::take(&mut chunk))?;
         }
         chunk.push(r);
     }
@@ -2211,11 +2047,7 @@ async fn stream_format(
     if n == 0 {
         return Ok(None);
     }
-    if format == 3 {
-        builder.chunk_v3(n - 1, chunk)?;
-    } else {
-        builder.chunk(n - 1, &chunk)?;
-    }
+    builder.chunk(n - 1, chunk)?;
     dictionary.flush()?;
     drop(dictionary);
     posts.spill(root, left)?;
@@ -2296,7 +2128,7 @@ mod tests {
     fn both_forms_of_seen_sequences_are_the_same() {
         let mut state = 3_u64;
         let mut random = |below: u64| {
-            state = crate::bloom::splitmix64(state);
+            state = crate::col::fuse::splitmix64(state);
             state % below
         };
         for round in 0..300 {

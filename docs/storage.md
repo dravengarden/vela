@@ -257,38 +257,6 @@ with legacy rows such as
 Legacy rows are shown like `record` lines; see
 [otel-mapping.md](otel-mapping.md#legacy-rows).
 
-
-## Search measurement
-
-Run `cargo run --release -p vela-observability-fs --example search` from `rust/` on
-Linux. This sample uses 2,016,000 journal rows over 14 days with the
-constrained profile and 20 samples per case. Cold runs request page
-eviction. Warm runs repeat immediately. The benchmark checks ordered
-matches and coverage. Costs vary with the host. The full payload check
-explains why read volume stays high even when few segments decompress.
-
-```text
-mode needle cache index_B read_B segments peak_KiB p95_throttle_ms p95_us
-forced checkpoint cold 386998 10234564 28 8740 2580 3451277
-forced checkpoint warm 386998 10234564 28 8740 2558 3411340
-forced journal cold 386998 10234564 28 8740 2434 3255893
-forced journal warm 386998 10234564 28 8740 2439 3251646
-forced missing cold 386998 10234564 28 8740 2590 3463309
-forced missing warm 386998 10234564 28 8740 2647 3530743
-v5 checkpoint cold 285334 10132900 28 6280 2571 3437710
-v5 checkpoint warm 285334 10132900 28 6280 2533 3377181
-v5 journal cold 285334 10132900 28 6280 2432 3251997
-v5 journal warm 285334 10132900 28 6280 2414 3216724
-v5 missing cold 285334 10132900 28 6280 2602 3484011
-v5 missing warm 285334 10132900 28 6280 2568 3425427
-v6 checkpoint cold 386998 10234564 1 6368 271 329995
-v6 checkpoint warm 386998 10234564 1 6368 282 328559
-v6 journal cold 386998 10234564 28 8740 2430 3251311
-v6 journal warm 386998 10234564 28 8740 2421 3226293
-v6 missing cold 386998 10234564 0 3700 279 305209
-v6 missing warm 386998 10234564 0 3700 290 305209
-```
-
 ## Raw metric samples
 
 The store at `raw-metrics-v1/` has a single owner. `CURRENT` authenticates

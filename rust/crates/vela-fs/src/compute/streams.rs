@@ -3,7 +3,7 @@
 //! The files are in the order of the streams and of their age. Partial states
 //! are merged in this order, so that the answer does not depend on threads.
 use super::columns::{self, Columnar};
-use super::{Reduce, Scope, bounds, from, has_filters, project_file, reasons, verified, windows};
+use super::{Reduce, Scope, bounds, from, has_filters, project_file, reasons, windows};
 use crate::blocks::Blocks;
 use crate::discovery::Opened;
 use crate::{FsError, SegmentMeta, layout};
@@ -191,7 +191,7 @@ impl<'s> Stream<'s> {
                 if !parts.any(|(block, keep)| *keep && what.includes(p, block)) {
                     continue;
                 }
-            } else if what.filters && !meta.matches_query(spec) && verified(&path, &meta, pace) {
+            } else if what.filters && !meta.matches_query(spec) && meta.is_trusted_for(&path) {
                 continue;
             }
             segments.push(File {

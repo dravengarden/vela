@@ -1,20 +1,19 @@
 //! Vela local log store (`LogFs`).
 //!
 //! Modelled on journald and `VictoriaMetrics`: append-only plain NDJSON files,
-//! immutable zstd segments completed by an index rename, no write-ahead log,
+//! immutable columnar segments completed by an index rename, no write-ahead log,
 //! startup removes incomplete work, damaged segments are skipped and reported.
 //! One owner process (holding `owner.lock`) writes a directory; readers take no
-//! locks. Legacy (0.1) directories (`active.jsonl`, `seg-<min>-<max>-<seq>`) stay
-//! readable.
+//! locks. A directory of another format is refused as a whole.
 //! See `docs/design/storage.md`.
 
 mod blocks;
-pub mod bloom;
 mod cache;
 mod checks;
 mod col;
 pub mod compute;
 mod discovery;
+mod format;
 pub use discovery::{
     SignalFilter, check_log_root, stream_inside, visit_data_streams, visit_log_streams,
 };
@@ -26,14 +25,13 @@ mod prefilter;
 mod query;
 pub mod raw;
 mod scan;
-mod seal;
 mod store;
 mod summary;
 mod writer;
 
-pub use bloom::BloomIndex;
 pub use cache::{index_cache_bytes, limit_index_cache};
 pub use checks::{VerifyReport, verify_dir};
+pub use format::{UNSUPPORTED, check_stream, unsupported_stores};
 pub use fs_security::EvidenceAccess;
 pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
@@ -46,16 +44,14 @@ pub use metrics::{
     read_metrics_paced, valid_interval, validate_otlp_job_record, write_metric_loss_ledger,
 };
 pub use store::LogFsStore;
-#[cfg(feature = "legacy-writer")]
-pub use store::seal_as_version_7;
 pub use store::{
     LogPosition, MAX_RECORD_LINE_BYTES, estimate_age_reclaimable_bytes, evict_oldest_raw_locked,
     evict_oldest_raw_with_delta_and_lock, evict_oldest_raw_with_delta_and_lock_access,
     evict_oldest_raw_with_lock, evict_oldest_segment_locked,
     evict_oldest_segment_with_delta_and_lock, evict_oldest_segment_with_delta_and_lock_access,
-    evict_oldest_segment_with_lock, has_committed_stream_data, is_legacy_stream_dir,
-    list_evictable_segments_dir, oldest_evictable_raw_dir, oldest_evictable_segment_dir,
-    reclaimable_stream_bytes, reconcile_dormant_indexless_segments, retain_unopened_age_only,
+    evict_oldest_segment_with_lock, has_committed_stream_data, list_evictable_segments_dir,
+    oldest_evictable_raw_dir, oldest_evictable_segment_dir, reclaimable_stream_bytes,
+    reconcile_dormant_indexless_segments, retain_unopened_age_only,
     retain_unopened_age_only_with_access, stream_has_watermark, stream_watermark_covers,
     try_lock_stream_dir,
 };
@@ -99,10 +95,8 @@ pub enum FsError {
     InvalidJob(String),
     #[error("emitter `{0}` was created with a different job definition; use a new emitter id")]
     JobChanged(String),
-    #[error(
-        "legacy (0.1) directory: this version only reads it; stop the 0.1 writer and write to a new directory"
-    )]
-    LegacyLayout,
+    #[error("unsupported format: `{}` was written by another version; move it away", .0.display())]
+    UnsupportedFormat(std::path::PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,22 +183,11 @@ impl Policy {
     }
 }
 
-/// Segment index version 7 binds the index to the seal trailer of its payload
-/// instead of a tag over the whole payload. Versions 5 and 6 stay readable.
-pub(crate) const CURRENT_INDEX_VERSION: u8 = 8;
-/// The last version of segments of compressed lines.
-pub(crate) const LINES_INDEX_VERSION: u8 = 7;
-
-/// Index versions whose metadata may prune.
-const fn known_version(version: u8) -> bool {
-    matches!(version, 5..=CURRENT_INDEX_VERSION)
-}
+/// The version of segment indexes.
+pub(crate) const INDEX_VERSION: u8 = 9;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentMeta {
-    // Load only on demand to avoid retaining catalogs for an entire stream.
-    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-    pub catalog: Option<compute::Catalog>,
     pub version: u8,
     pub file: String,
     pub min_ts_ms: u64,
@@ -223,152 +206,38 @@ pub struct SegmentMeta {
     /// True if at least one record in this segment carries a `code` or `event_name`.
     #[serde(default)]
     pub has_codes: bool,
-    /// Compact Bloom filter over lowercased `trace_id` values present in this segment.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_opt_bloom",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub trace_bloom: Option<BloomIndex>,
-    /// Compact Bloom filter over lowercased `span_id` values present in this segment.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_opt_bloom",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub span_bloom: Option<BloomIndex>,
-    /// Compact Bloom filter over `code` and `event_name` values present in this segment.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_opt_bloom",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub code_bloom: Option<BloomIndex>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub search: Option<Box<bloom::SearchIndex>>,
-    /// Versions 5 and 6: 128-bit digest binding this index to its `.jsonl.zst` payload's length
-    /// and full contents (R14#10).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_tag: Option<String>,
-    /// Version 7: the seal id in the trailer of the payload.
+    /// The seal id of the payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<String>,
-    /// Version 7: the number of data frames of the payload.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frames: Option<u64>,
-    /// Version 8: what the payload is.
+    /// What the payload is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
-    /// Version 8: records by position in `services`, severity number, and
+    /// Records by position in `services`, severity number, and
     /// their number. Empty when there are too many services.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counts: Vec<(u32, u8, u64)>,
-    /// Version 8: SHA-256 and length of the raw generation.
+    /// SHA-256 and length of the raw generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_prefix_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_prefix_len: Option<u64>,
-    /// Version 8: SHA-256 of header, stored footer and trailer.
+    /// SHA-256 of header, stored footer and trailer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_sha256: Option<String>,
     /// The verified block index, if this was read from it instead.
     #[serde(skip)]
     pub(crate) blocks: Option<std::sync::Arc<blocks::Blocks>>,
-    /// 64-bit integrity checksum over the entire `SegmentMeta` (version, generation filename,
-    /// timestamps, counts, services, presence flags, Bloom digests, and `payload_tag` or `seal`
-    /// and `frames`) (R14#10).
+    /// Over all of the above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_checksum: Option<u64>,
 }
 
-/// Stream the complete compressed payload through the same tag function
-/// for pre-pruning verification and for fused decompression.
-pub(crate) struct TaggedFile {
-    file: std::fs::File,
-    len: u64,
-    read: u64,
-    h1: u64,
-    h2: u64,
-}
-impl TaggedFile {
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = fs_security::open_regular_file_read(path)?;
-        let len = file.metadata()?.len();
-        let mut tag = Self {
-            file,
-            len,
-            read: 0,
-            h1: 0xcbf2_9ce4_8422_2325 ^ 0x7061_796c_6f61_6431,
-            h2: 0x8422_2325_cbf2_9ce4 ^ 0x7061_796c_6f61_6432,
-        };
-        tag.mix(&len.to_le_bytes());
-        Ok(tag)
-    }
-    fn mix(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.h1 ^= u64::from(b);
-            self.h1 = self.h1.wrapping_mul(0x0100_0000_01b3);
-            self.h2 = self.h2.rotate_left(7) ^ u64::from(b);
-            self.h2 = self.h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-    }
-    pub(crate) fn finish(mut self) -> io::Result<(u64, String)> {
-        #[cfg(test)]
-        TAGS_COMPUTED.set(TAGS_COMPUTED.get() + 1);
-        io::copy(&mut self, &mut io::sink())?;
-        if self.read != self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "segment size changed while computing payload tag",
-            ));
-        }
-        Ok((self.len, format!("{:016x}{:016x}", self.h1, self.h2)))
-    }
-}
-impl io::Read for TaggedFile {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(buf)?;
-        self.mix(&buf[..n]);
-        self.read += n as u64;
-        Ok(n)
-    }
-}
-#[cfg(test)]
-thread_local! {
-    /// Whole payloads read by this thread.
-    pub(crate) static TAGS_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
-    TaggedFile::open(path)?.finish()
-}
-
-fn deserialize_opt_bloom<'de, D>(deserializer: D) -> Result<Option<BloomIndex>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    // A wrong-typed or checksum-corrupt Bloom object must NEVER fail sidecar deserialization
-    // or silently prune rows; fail open to `None` so the segment payload stays readable (R11#6).
-    let raw: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    let Some(val) = raw else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_value::<BloomIndex>(val)
-        .ok()
-        .filter(BloomIndex::is_valid))
-}
-
-/// The text of any sealed payload, trusting what it says of itself. `wrap` can
-/// meter the stored bytes of compressed lines.
-pub(crate) fn unverified_text<'a>(
-    path: &Path,
-    wrap: impl FnOnce(std::fs::File) -> Box<dyn io::Read + 'a>,
-) -> io::Result<Box<dyn io::Read + 'a>> {
-    if col::file::is_columnar(path)? {
-        return Ok(Box::new(col::file::unverified_text(path)?));
-    }
-    let file = wrap(fs_security::open_regular_file_read(path)?);
-    Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
 }
 
 /// The lines of a columnar segment file on its own, without its index. Every
@@ -377,15 +246,12 @@ pub fn read_columnar_segment(path: &Path) -> io::Result<Box<dyn io::Read>> {
     Ok(Box::new(col::file::unverified_text(path)?))
 }
 
-/// Whether the filters and the catalog of a sealed payload are intact. Only a
-/// columnar one has them.
+/// Whether the filters and the catalog of a sealed payload are intact.
 pub(crate) fn extras_intact(path: &Path) -> bool {
-    // A temporary file has more after the extension.
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    !(name.ends_with(".col") || name.contains(".col.")) || col::file::extras_of(path).is_ok()
+    col::file::extras_of(path).is_ok()
 }
 
-/// `format` of version 8.
+/// `format` of a segment index.
 pub(crate) const FORMAT: &str = "vlc1";
 /// Trailer, stored footer and checksum of a columnar segment.
 pub(crate) type StoredFooter = (col::file::Trailer, Vec<u8>, [u8; 32]);
@@ -393,7 +259,6 @@ pub(crate) type StoredFooter = (col::file::Trailer, Vec<u8>, [u8; 32]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MetaTrust {
     Trusted,
-    LegacyUnsealed,
     IntegrityMismatch,
 }
 
@@ -436,152 +301,30 @@ impl SegmentMeta {
                 u8::from(self.has_codes),
             ],
         );
-        // Preserve the exact v5 byte sequence, including absence of any extension marker.
-        if self.version >= 6 {
-            match self.search.as_deref() {
-                Some(index) => feed(&mut h, &[1, index.tokenizer, index.width]),
-                None => feed(&mut h, &[0]),
-            }
+        feed_str(&mut h, self.seal.as_deref().unwrap_or_default());
+        for text in [&self.format, &self.raw_prefix_sha256, &self.footer_sha256] {
+            feed_str(&mut h, text.as_deref().unwrap_or_default());
         }
-        let search = self.search.iter().flat_map(|s| s.filters());
-        for b in [&self.trace_bloom, &self.span_bloom, &self.code_bloom]
-            .into_iter()
-            .chain(search)
-        {
-            match b {
-                Some(bl) => {
-                    feed(&mut h, &[1]);
-                    feed(&mut h, &[bl.k]);
-                    feed(&mut h, &bl.bits.to_le_bytes());
-                    feed(&mut h, &bl.checksum.to_le_bytes());
-                    feed_str(&mut h, &bl.data);
-                }
-                None => feed(&mut h, &[0]),
-            }
-        }
-        match self.payload_tag.as_deref() {
-            Some(tag) => {
-                feed(&mut h, &[1]);
-                feed_str(&mut h, tag);
-            }
-            None => feed(&mut h, &[0]),
-        }
-        if self.version >= 7 {
-            match (self.seal.as_deref(), self.frames) {
-                (Some(seal), Some(frames)) => {
-                    feed(&mut h, &[1]);
-                    feed_str(&mut h, seal);
-                    feed(&mut h, &frames.to_le_bytes());
-                }
-                _ => feed(&mut h, &[0]),
-            }
-        }
-        if self.version >= 8 {
-            for text in [&self.format, &self.raw_prefix_sha256, &self.footer_sha256] {
-                feed_str(&mut h, text.as_deref().unwrap_or_default());
-            }
-            feed(
-                &mut h,
-                &self.raw_prefix_len.unwrap_or(u64::MAX).to_le_bytes(),
-            );
-            feed(&mut h, &(self.counts.len() as u64).to_le_bytes());
-            for &(service, level, count) in &self.counts {
-                feed(&mut h, &service.to_le_bytes());
-                feed(&mut h, &[level]);
-                feed(&mut h, &count.to_le_bytes());
-            }
+        feed(
+            &mut h,
+            &self.raw_prefix_len.unwrap_or(u64::MAX).to_le_bytes(),
+        );
+        feed(&mut h, &(self.counts.len() as u64).to_le_bytes());
+        for &(service, level, count) in &self.counts {
+            feed(&mut h, &service.to_le_bytes());
+            feed(&mut h, &[level]);
+            feed(&mut h, &count.to_le_bytes());
         }
         h
     }
 
-    /// Bind this index to the finalized compressed file `seg_path` and seal its `meta_checksum`.
-    /// Version 7 binds to the seal trailer of the payload; older versions to a tag over all of it.
-    pub fn seal_for_segment(&mut self, seg_path: &Path) -> io::Result<()> {
-        if self.version >= 8 {
-            let mut file = fs_security::open_regular_file_read(seg_path)?;
-            let (trailer, _, sha256) = col::file::read_footer(&mut file)?;
-            self.compressed_bytes = file.metadata()?.len();
-            self.payload_tag = None;
-            self.seal = Some(seal::hex(&trailer.id));
-            self.frames = None;
-            self.footer_sha256 = Some(seal::hex(&sha256));
-        } else if self.version >= 7 {
-            let (len, trailer) = seal::read(seg_path)?;
-            let trailer = trailer.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "payload has no seal trailer")
-            })?;
-            self.compressed_bytes = len;
-            self.payload_tag = None;
-            self.seal = Some(trailer.id_hex());
-            self.frames = Some(trailer.frames);
-        } else {
-            let (len, tag) = compute_payload_tag(seg_path)?;
-            self.compressed_bytes = len;
-            self.payload_tag = Some(tag);
-            self.seal = None;
-            self.frames = None;
-        }
-        self.meta_checksum = Some(self.compute_meta_checksum());
-        if let Some(c) = &mut self.catalog {
-            c.seal(self.meta_checksum.unwrap());
-        }
-        Ok(())
-    }
-
-    /// Classify sidecar metadata trust so legacy unsealed segments fail open cleanly while
-    /// sealed/current segments with integrity mismatches report partial coverage (R14#10, R16#21).
-    /// A version 7 index costs one `stat` and one read of the seal trailer; older versions read
-    /// the whole payload.
+    /// Whether this index is intact and that of the segment at `seg_path`,
+    /// which costs one read of its ends.
     #[must_use]
     pub(crate) fn trust_for(&self, seg_path: &Path) -> MetaTrust {
-        self.trust_with(seg_path, || compute_payload_tag(seg_path))
-    }
-
-    /// As [`Self::trust_for`], with the payload tag of a version 5 or 6 index from `tag`.
-    /// A version 7 index never reads the payload.
-    pub(crate) fn trust_with(
-        &self,
-        seg_path: &Path,
-        tag: impl FnOnce() -> io::Result<(u64, String)>,
-    ) -> MetaTrust {
-        if self.version < 5 && self.meta_checksum.is_none() && self.payload_tag.is_none() {
-            return MetaTrust::LegacyUnsealed;
-        }
-        if !known_version(self.version) {
-            return MetaTrust::IntegrityMismatch;
-        }
-        if let Some(search) = &self.search
-            && (self.version < 6 || !search.valid())
+        if self.meta_checksum == Some(self.compute_meta_checksum())
+            && self.columns_of(seg_path).is_some()
         {
-            return MetaTrust::IntegrityMismatch;
-        }
-        if seg_path.file_name().and_then(|n| n.to_str()) != Some(self.file.as_str()) {
-            return MetaTrust::IntegrityMismatch;
-        }
-        let Some(expected_cksum) = self.meta_checksum else {
-            return MetaTrust::IntegrityMismatch;
-        };
-        if expected_cksum != self.compute_meta_checksum() {
-            return MetaTrust::IntegrityMismatch;
-        }
-        if self.version >= 8 {
-            return if self.columns_of(seg_path).is_some() {
-                MetaTrust::Trusted
-            } else {
-                MetaTrust::IntegrityMismatch
-            };
-        }
-        if self.version >= 7 {
-            return if self.sealed_by(seg_path).is_some() {
-                MetaTrust::Trusted
-            } else {
-                MetaTrust::IntegrityMismatch
-            };
-        }
-        let Some(expected_tag) = self.payload_tag.as_deref() else {
-            return MetaTrust::IntegrityMismatch;
-        };
-        if tag().is_ok_and(|(len, tag)| len == self.compressed_bytes && tag == expected_tag) {
             MetaTrust::Trusted
         } else {
             MetaTrust::IntegrityMismatch
@@ -596,7 +339,10 @@ impl SegmentMeta {
         let layout::StoreName::Segment(generation) = layout::parse_store_name(name)? else {
             return None;
         };
-        if self.version < 8 || self.file != name || self.format.as_deref() != Some(FORMAT) {
+        if self.version != INDEX_VERSION
+            || self.file != name
+            || self.format.as_deref() != Some(FORMAT)
+        {
             return None;
         }
         let mut file = fs_security::open_regular_file_read(path).ok()?;
@@ -606,8 +352,8 @@ impl SegmentMeta {
         let footer = col::file::read_footer(&mut file).ok()?;
         let (trailer, _, sha256) = &footer;
         (trailer.generation == generation
-            && self.seal.as_deref() == Some(seal::hex(&trailer.id).as_str())
-            && self.footer_sha256.as_deref() == Some(seal::hex(sha256).as_str()))
+            && self.seal.as_deref() == Some(hex(&trailer.id).as_str())
+            && self.footer_sha256.as_deref() == Some(hex(sha256).as_str()))
         .then_some((file, footer))
     }
 
@@ -622,81 +368,22 @@ impl SegmentMeta {
         Ok(pace.is_none_or(|pace| pace.batch(read)))
     }
 
-    /// The text of a sealed payload of version 7 or 8 that this index, which
-    /// has to be trusted, describes. Everything that is read of it is checked.
-    /// `wrap` can meter the stored bytes of version 7.
-    pub(crate) fn sealed_text<'a>(
-        &self,
-        path: &Path,
-        wrap: impl FnOnce(std::fs::File) -> Box<dyn io::Read + 'a>,
-    ) -> io::Result<Box<dyn io::Read + 'a>> {
-        if self.version >= 8 {
-            let (file, footer) = self.columns_of(path).ok_or_else(col::damaged)?;
-            let footer = col::file::Footer::decode(footer)?;
-            return Ok(Box::new(col::file::Text::new(footer.into(), file)?));
-        }
-        let trailer = self.expected_trailer().ok_or_else(col::damaged)?;
-        let file = fs_security::open_regular_file_read(path)?;
-        Ok(Box::new(seal::Frames::new(wrap(file), trailer)?))
+    /// The text of the payload that this index, which has to be trusted,
+    /// describes. Everything that is read of it is checked.
+    pub(crate) fn sealed_text(&self, path: &Path) -> io::Result<col::file::Text> {
+        let (file, footer) = self.columns_of(path).ok_or_else(col::damaged)?;
+        let footer = col::file::Footer::decode(footer)?;
+        col::file::Text::new(footer.into(), file)
     }
 
-    /// The trailer that a version 7 payload must end with, as this index records it.
-    pub(crate) fn expected_trailer(&self) -> Option<seal::Trailer> {
-        if self.version != LINES_INDEX_VERSION {
-            return None;
-        }
-        let Some(layout::StoreName::Segment(generation)) = layout::parse_store_name(&self.file)
-        else {
-            return None;
-        };
-        let seal = self.seal.as_deref()?;
-        let mut id = [0; 16];
-        if seal.len() != 32 {
-            return None;
-        }
-        for (byte, pair) in id.iter_mut().zip(seal.as_bytes().chunks(2)) {
-            *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-        }
-        let trailer = seal::Trailer {
-            id,
-            generation,
-            frames: self.frames?,
-            data_len: self.compressed_bytes.checked_sub(seal::LEN)?,
-        };
-        (trailer.id_hex() == seal).then_some(trailer)
-    }
-
-    /// The trailer of `seg_path`, when it is the one that this index records.
-    pub(crate) fn sealed_by(&self, seg_path: &Path) -> Option<seal::Trailer> {
-        let expected = self.expected_trailer()?;
-        let (len, trailer) = seal::read(seg_path).ok()?;
-        (len == self.compressed_bytes && trailer == Some(expected)).then_some(expected)
-    }
-
-    /// Return `true` only when this sidecar matches the supported sealed index version, generation
-    /// filename, full metadata integrity checksum, and observed compressed payload tag (R14#10).
+    /// Whether [`Self::trust_for`] trusts this.
     #[must_use]
     pub(crate) fn is_trusted_for(&self, seg_path: &Path) -> bool {
         self.trust_for(seg_path) == MetaTrust::Trusted
     }
 
+    /// Whether the segment of this trusted index can have matching records.
     fn matches_query(&self, spec: &QuerySpec) -> bool {
-        self.matches_base(spec) && self.matches_search(spec)
-    }
-
-    fn matches_search(&self, spec: &QuerySpec) -> bool {
-        self.version < 6
-            || self
-                .search
-                .as_ref()
-                .is_none_or(|index| index.candidate(spec))
-    }
-
-    fn matches_base(&self, spec: &QuerySpec) -> bool {
-        // Never prune pre-upgrade or unknown future index versions (R9#19, R10#25, R14#10).
-        if !known_version(self.version) {
-            return true;
-        }
         if let Some(from) = spec.from_ms
             && self.max_ts_ms < from
         {
@@ -725,15 +412,8 @@ impl SegmentMeta {
                 return false;
             }
         }
-        if let Some(code) = &spec.code {
-            if !self.has_codes {
-                return false;
-            }
-            if let Some(bloom) = &self.code_bloom
-                && !bloom.might_contain(code.as_bytes())
-            {
-                return false;
-            }
+        if spec.code.is_some() && !self.has_codes {
+            return false;
         }
         if let Some(filter) = &spec.filter {
             let hints = filter.index_hints();
@@ -754,43 +434,13 @@ impl SegmentMeta {
                     return false;
                 }
             }
-            if let Some(tids) = &hints.trace_ids {
-                if tids.is_empty() || !self.has_traces {
-                    return false;
-                }
-                if let Some(bloom) = &self.trace_bloom
-                    && !tids.iter().any(|t| bloom.might_contain(t.as_bytes()))
-                {
-                    return false;
-                }
-            }
-            if let Some(sids) = &hints.span_ids {
-                if sids.is_empty() || !self.has_spans {
-                    return false;
-                }
-                if let Some(bloom) = &self.span_bloom
-                    && !sids.iter().any(|s| bloom.might_contain(s.as_bytes()))
-                {
-                    return false;
-                }
-            }
-            if let Some(codes) = &hints.codes {
-                if codes.is_empty() || !self.has_codes {
-                    return false;
-                }
-                if let Some(bloom) = &self.code_bloom
-                    && !codes.iter().any(|c| bloom.might_contain(c.as_bytes()))
-                {
-                    return false;
-                }
-            }
-            if let Some(events) = &hints.event_names {
-                if events.is_empty() || !self.has_codes {
-                    return false;
-                }
-                if let Some(bloom) = &self.code_bloom
-                    && !events.iter().any(|e| bloom.might_contain(e.as_bytes()))
-                {
+            for (wanted, has) in [
+                (&hints.trace_ids, self.has_traces),
+                (&hints.span_ids, self.has_spans),
+                (&hints.codes, self.has_codes),
+                (&hints.event_names, self.has_codes),
+            ] {
+                if wanted.as_ref().is_some_and(|any| any.is_empty() || !has) {
                     return false;
                 }
             }
@@ -812,13 +462,7 @@ impl SegmentMeta {
             has_traces: true,
             has_spans: true,
             has_codes: true,
-            trace_bloom: None,
-            span_bloom: None,
-            code_bloom: None,
-            search: None,
-            payload_tag: None,
             seal: None,
-            frames: None,
             format: None,
             counts: Vec::new(),
             raw_prefix_sha256: None,
@@ -826,7 +470,6 @@ impl SegmentMeta {
             footer_sha256: None,
             meta_checksum: None,
             blocks: None,
-            catalog: None,
         }
     }
 }
@@ -923,6 +566,7 @@ pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {
 /// Segments that were not reached in time count as store errors.
 pub fn stats_dir_paced(dir: impl AsRef<Path>, pace: &Pacer) -> Result<StoreStats, FsError> {
     let dir = dir.as_ref();
+    check_stream(dir)?;
     let policy_path = dir.join(POLICY_FILE);
     let policy = if policy_path.exists() {
         serde_json::from_slice(&fs_security::read_regular_file(&policy_path)?)?
@@ -947,7 +591,7 @@ pub fn stats_dir_paced(dir: impl AsRef<Path>, pace: &Pacer) -> Result<StoreStats
         if pace.expired() {
             out_of_time = true;
             health.store_errors = health.store_errors.saturating_add(1);
-        } else if compute::verified(path, meta, pace) {
+        } else if meta.is_trusted_for(path) {
             total_records_in_cold += meta.record_count;
             total_raw_bytes_in_cold += meta.raw_bytes;
             for (k, &v) in &meta.level_counts {
@@ -1483,13 +1127,11 @@ struct ScannedSegmentStats {
     services: BTreeSet<String>,
 }
 
-/// Bounded streaming fallback stat scan for untrusted or legacy segments (R15#42).
+/// What a segment without a trusted index says, within bounds.
 fn scan_untrusted_segment_stats(path: &Path) -> Option<ScannedSegmentStats> {
     const MAX_STAT_BYTES: usize = 32 * 1024 * 1024;
     const MAX_STAT_LINE: usize = 2 * 1024 * 1024;
-    let f = fs_security::open_regular_file_read(path).ok()?;
-    let dec = zstd::stream::read::Decoder::new(f).ok()?;
-    let mut reader = BufReader::new(dec);
+    let mut reader = BufReader::new(col::file::unverified_text(path).ok()?);
     let mut decoder = LineDecoder::default();
     let mut buf = Vec::with_capacity(4096);
     let mut scanned = 0_usize;
@@ -1697,35 +1339,29 @@ pub fn probe_matching_span_ids(
             res.incomplete = true;
             break;
         }
-        // Charge compressed payload bytes against the shared byte budget BEFORE full-file
-        // digest verification so multi-directory probes stay bounded even when Bloom skips (R16#31).
-        let trust = if let Some(meta) = &file.meta {
+        // Charge the stored bytes first, so that probes of many directories stay
+        // bounded.
+        if let Some(meta) = &file.meta {
             if !charge_payload(&file.path, max_bytes_budget) {
                 res.incomplete = true;
                 break;
             }
-            meta.trust_for(&file.path)
-        } else {
-            MetaTrust::LegacyUnsealed
-        };
-        let trusted = trust == MetaTrust::Trusted;
-        if trust == MetaTrust::IntegrityMismatch {
-            res.incomplete = true;
+            if meta.trust_for(&file.path) != MetaTrust::Trusted {
+                res.incomplete = true;
+                continue;
+            }
+            if !meta.matches_query(&probe_spec) {
+                continue;
+            }
         }
-        if let Some(meta) = &file.meta
-            && trusted
-            && !meta.matches_query(&probe_spec)
-        {
-            continue;
-        }
-        let mut use_prefilter = file.meta.is_some() && trusted && prefilter.is_active();
+        let mut use_prefilter = file.meta.is_some() && prefilter.is_active();
         let mut decoder = LineDecoder::default();
         // Span ids found in a compressed payload count once all of it was
         // decoded and passed its checksums.
         let mut deferred = true;
         let mut reader: Box<dyn BufRead> = if let Some(meta) = &file.meta {
             scanned_paths.insert(file.path.clone());
-            let Some(reader) = probe_reader(&file.path, meta, trust) else {
+            let Some(reader) = probe_reader(&file.path, meta) else {
                 res.incomplete = true;
                 continue;
             };
@@ -1739,7 +1375,7 @@ pub fn probe_matching_span_ids(
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     // Concurrent rotation/compression may have replaced `active-<n>` with
-                    // `seg-<n>.jsonl.zst`: reopen the replacement segment if not yet scanned,
+                    // `seg-<n>.col`: reopen the replacement segment if not yet scanned,
                     // otherwise mark the probe incomplete so a missed generation is never silent (R15#33).
                     let replacement = file
                         .path
@@ -1760,11 +1396,7 @@ pub fn probe_matching_span_ids(
                         res.incomplete = true;
                         break;
                     }
-                    if let Some((reader, trusted)) = replacement_reader(&seg_path) {
-                        if !trusted {
-                            // Its index could not be trusted.
-                            res.incomplete = true;
-                        }
+                    if let Some(reader) = replacement_reader(&seg_path) {
                         scanned_paths.insert(seg_path);
                         use_prefilter = false;
                         reader
@@ -1923,36 +1555,24 @@ fn drain(reader: &mut dyn BufRead, budget: &mut usize) -> bool {
     }
 }
 
-/// The lines of a segment for a span probe. A version 7 payload is read only
-/// through its seal, with a trusted index.
-fn probe_reader(path: &Path, meta: &SegmentMeta, trust: MetaTrust) -> Option<Box<dyn BufRead>> {
-    if trust == MetaTrust::Trusted && meta.version >= 7 {
-        let text = meta.sealed_text(path, |file| Box::new(BufReader::new(file)));
-        return Some(Box::new(BufReader::new(text.ok()?)));
-    }
-    let file = fs_security::open_regular_file_read(path).ok()?;
-    // Without a trusted index, a sealed payload cannot be checked: zstd
-    // accepts its frames without content checksums. A damaged trailer still
-    // marks a sealed payload, and a tail that cannot be read may be one.
-    if meta.version >= 7 || seal::has_seal(path).unwrap_or(true) {
+/// The lines of a segment for a span probe. Without a trusted index there are
+/// none.
+fn probe_reader(path: &Path, meta: &SegmentMeta) -> Option<Box<dyn BufRead>> {
+    if meta.trust_for(path) != MetaTrust::Trusted {
         return None;
     }
-    let zst = zstd::stream::read::Decoder::new(file).ok()?;
-    Some(Box::new(BufReader::new(zst)))
+    let text = meta.sealed_text(path).ok()?;
+    Some(Box::new(BufReader::new(text)))
 }
 
-/// The lines of the segment that replaced an active file during a probe, and
-/// whether its index is trusted.
-fn replacement_reader(seg_path: &Path) -> Option<(Box<dyn BufRead>, bool)> {
+/// The lines of the segment that replaced an active file during a probe.
+fn replacement_reader(seg_path: &Path) -> Option<Box<dyn BufRead>> {
     let name = seg_path.file_name()?.to_str()?;
     let layout::StoreName::Segment(n) = layout::parse_store_name(name)? else {
         return None;
     };
-    let meta = layout::read_meta(&seg_path.with_file_name(layout::idx_name(n)))
-        .unwrap_or_else(|| SegmentMeta::untrusted(name.to_owned()));
-    let trust = meta.trust_for(seg_path);
-    let reader = probe_reader(seg_path, &meta, trust)?;
-    Some((reader, trust == MetaTrust::Trusted))
+    let meta = layout::read_meta(&seg_path.with_file_name(layout::idx_name(n)))?;
+    probe_reader(seg_path, &meta)
 }
 
 #[cfg(test)]

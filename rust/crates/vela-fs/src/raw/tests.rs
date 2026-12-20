@@ -38,32 +38,15 @@ const B: Budget = Budget {
     cap: 64 << 20,
     max_services: 512,
 };
-fn seed_legacy_v1_wal(root: &Path, generation: u64, file: u64, rows: &[Record]) -> Frame {
-    let mut text = wal::Text::with_capacity(256);
-    for r in rows {
-        let series = serde_json::to_vec(&r.sample.series).unwrap();
-        text.push(r.sequence, &r.sample, &series).unwrap();
-    }
-    let decoded = text.finish();
-    let compressed = zstd::bulk::compress(&decoded, 1).unwrap();
-    let frame = Frame {
-        block: false,
-        format: 1,
-        level: None,
-        generation,
-        file,
-        offset: 0,
-        len: compressed.len() as u64,
-        decoded: decoded.len(),
-        digest: hash(&compressed),
-        first: rows.iter().map(|r| r.sequence).min().unwrap(),
-        last: rows.iter().map(|r| r.sequence).max().unwrap(),
-        count: rows.len() as u64,
-        min_ns: rows.iter().map(|r| r.sample.event_ns).min().unwrap(),
-        max_ns: rows.iter().map(|r| r.sample.event_ns).max().unwrap(),
-    };
-    secure::atomic_write_private(&root.join(frame.name()), &compressed).unwrap();
-    frame
+/// A block with these rows, which are of one series.
+fn block_of(root: &Path, generation: u64, file: u64, level: u8, rows: Vec<Record>) -> Frame {
+    let mut rows = rows;
+    rows.sort_by_key(Record::key);
+    let rows = rows.into_iter().map(Ok);
+    let access = EvidenceAccess::Private;
+    block::write(root, access, generation, file, level, B.peak, rows)
+        .unwrap()
+        .unwrap()
 }
 
 fn sample(t: u64, value: V) -> Sample {
@@ -505,40 +488,22 @@ fn identical_overlap_conflict_and_missing_ranges() {
     let mut manifest = d.manifest();
     manifest.active_wal = None;
     manifest.high = 1;
-    let wal = seed_legacy_v1_wal(
-        &root,
-        manifest.generation,
-        1,
-        &[Record {
-            sequence: 1,
-            sample: sample(20, V::Int(1)),
-        }],
-    );
-    let mut block = wal.clone();
-    block.block = true;
-    block.generation += 1;
-    for value in [1, 2] {
-        let rows = vec![Record {
-            sequence: 1,
-            sample: sample(20, V::Int(value)),
-        }];
-        let data = codec::block(&rows).unwrap();
-        let mut bad_index = data.clone();
-        bad_index[8] ^= 1;
-        assert!(codec::unpack(&bad_index).is_err());
-        let bytes = zstd::bulk::compress(&data, 1).unwrap();
-        block.len = bytes.len() as u64;
-        block.decoded = data.len();
-        block.digest = hash(&bytes);
-        secure::atomic_write_private(&root.join(block.name()), &bytes).unwrap();
-        manifest.frames = vec![wal.clone(), block.clone()];
-        let data = serde_json::to_vec(&manifest).unwrap();
-        secure::atomic_write_private(&root.join(manifest.name()), &data).unwrap();
-        secure::atomic_write_private(
-            &root.join("CURRENT"),
-            &serde_json::to_vec(&(manifest.generation, hash(&data))).unwrap(),
-        )
-        .unwrap();
+    let row = |value| Record {
+        sequence: 1,
+        sample: sample(20, V::Int(value)),
+    };
+    let first = block_of(&root, manifest.generation, 1, 0, vec![row(1)]);
+    let mut block = first.clone();
+    for value in [1_i64, 2] {
+        block = block_of(
+            &root,
+            manifest.generation,
+            1 + value.cast_unsigned(),
+            0,
+            vec![row(value)],
+        );
+        manifest.frames = vec![first.clone(), block.clone()];
+        install_manifest(&root, &manifest);
         let view = d.read();
         assert_eq!(view.records.len(), usize::from(value == 1));
         assert_eq!(
@@ -901,7 +866,7 @@ fn past_partitions_wait_for_more_records_before_they_merge() {
     let seals = |d: &Temp| {
         let m = d.manifest();
         let level = |l| m.frames.iter().filter(|f| f.level == l).count();
-        (m.active_wal.is_some(), level(Some(0)), level(Some(1)))
+        (m.active_wal.is_some(), level(0), level(1))
     };
     for i in 1..=10 {
         b.now_ns += 10 * SECOND;
@@ -1272,7 +1237,7 @@ fn threshold_spill_daily_reopen_and_prune() {
     w.maintain(B).unwrap();
     let m = dir.manifest();
     assert_eq!(m.frames.len(), 1);
-    assert_eq!(m.frames[0].level, Some(1));
+    assert_eq!(m.frames[0].level, 1);
     let closed = Budget {
         now_ns: DAY + HOUR,
         ..B
@@ -1284,14 +1249,14 @@ fn threshold_spill_daily_reopen_and_prune() {
     .unwrap();
     assert_eq!(dir.manifest().generation, m.generation);
     w.maintain(closed).unwrap();
-    assert_eq!(dir.manifest().frames[0].level, Some(2));
+    assert_eq!(dir.manifest().frames[0].level, 2);
     w.append([Ok(point(16))], [], closed).unwrap();
     for _ in 0..3 {
         w.maintain(closed).unwrap();
     }
     let m = dir.manifest();
     assert_eq!(m.frames.len(), 1);
-    assert_eq!(m.frames[0].level, Some(2));
+    assert_eq!(m.frames[0].level, 2);
     assert_eq!(dir.read().records.len(), 9);
     w.maintain(Budget {
         cutoff_ns: 18,
@@ -1337,7 +1302,7 @@ fn forced_compaction_merges_open_windows_and_removes_nothing() {
         let frames = dir.manifest().frames;
         frames.iter().map(|f| f.level).collect::<Vec<_>>()
     };
-    assert!(levels().iter().all(|l| *l == Some(0)) && levels().len() >= 8);
+    assert!(levels().iter().all(|l| *l == 0) && levels().len() >= 8);
 
     // Without space it ends early, says so, and keeps all.
     let used = w.bytes().unwrap();
@@ -1368,7 +1333,7 @@ fn forced_compaction_merges_open_windows_and_removes_nothing() {
     assert_eq!((done.waiting, done.deferred), (0, None));
     assert!(done.merged >= 5 && done.bytes_after < done.bytes_before);
     assert_eq!(records(), before);
-    assert!(levels().iter().all(|l| l.unwrap() >= 1));
+    assert!(levels().iter().all(|l| *l >= 1));
     let again = w.force_compact(b).unwrap();
     assert_eq!((again.merged, again.waiting), (0, 0));
     // The owner goes on as before.
@@ -1396,12 +1361,12 @@ fn force_straddling_partition_then_split_at_midnight() {
         .unwrap();
     w.maintain(b).unwrap();
     w.maintain(b).unwrap();
-    assert_eq!(dir.manifest().frames[0].level, Some(1));
+    assert_eq!(dir.manifest().frames[0].level, 1);
     w.maintain(b).unwrap();
     let m = dir.manifest();
     assert_eq!(m.frames.len(), 2);
-    assert_eq!((m.frames[0].level, m.frames[0].max_ns), (Some(2), DAY - 1));
-    assert_eq!((m.frames[1].level, m.frames[1].min_ns), (Some(1), DAY));
+    assert_eq!((m.frames[0].level, m.frames[0].max_ns), (2, DAY - 1));
+    assert_eq!((m.frames[1].level, m.frames[1].min_ns), (1, DAY));
     assert_eq!(dir.read().records.len(), 2);
 }
 
@@ -1457,18 +1422,6 @@ fn restart_at_each_publication_operation() {
     }
 }
 
-fn publish_fixture(root: &Path, m: &Manifest) {
-    let mut json = serde_json::to_value(m).unwrap();
-    json["frames"][0].as_object_mut().unwrap().remove("format");
-    let data = serde_json::to_vec(&json).unwrap();
-    secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
-    secure::atomic_write_private(
-        &root.join("CURRENT"),
-        &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
-    )
-    .unwrap();
-}
-
 #[test]
 fn golden_mixed_store_and_pinned_reclamation() {
     let d = Temp::new();
@@ -1481,41 +1434,19 @@ fn golden_mixed_store_and_pinned_reclamation() {
     drop(w);
     let mut m = d.manifest();
     let epoch = m.epoch.clone();
-    // Seed a legacy format-1 WAL frame as the 4th frame (seq 4, t=13) to verify
-    // mixed legacy v1 block + CLB3 block + legacy v1 WAL reading & pinned reclamation.
     m.active_wal = None;
     m.high = 4;
-    let legacy_wal = seed_legacy_v1_wal(
-        &root,
-        m.generation,
-        1,
-        &[Record {
-            sequence: 4,
-            sample: point(13),
-        }],
-    );
-    m.frames.push(legacy_wal);
+    let row = Record {
+        sequence: 4,
+        sample: point(13),
+    };
+    let last = block_of(&root, m.generation, 9, 1, vec![row]);
+    m.frames.push(last);
     let mut golden = Sha256::new();
-    for (i, f) in m.frames.iter_mut().enumerate() {
-        let path = root.join(f.name());
-        if i < 2 {
-            let rows = f
-                .rows(&root)
-                .unwrap()
-                .collect::<io::Result<Vec<_>>>()
-                .unwrap();
-            let data = codec::block(&rows).unwrap();
-            let bytes = zstd::bulk::compress(&data, 1).unwrap();
-            f.format = 1;
-            f.level = None;
-            f.digest = hash(&bytes);
-            f.len = bytes.len() as u64;
-            f.decoded = data.len();
-            secure::atomic_write_private(&path, &bytes).unwrap();
-        }
-        golden.update(fs::read(path).unwrap());
+    for f in &m.frames {
+        golden.update(fs::read(root.join(f.name())).unwrap());
     }
-    publish_fixture(&root, &m);
+    install_manifest(&root, &m);
     assert_eq!(d.read().coverage, Coverage::Complete);
     let mut w = d.writer();
     let b = Budget {
@@ -1557,7 +1488,7 @@ fn golden_mixed_store_and_pinned_reclamation() {
     );
     assert_eq!(
         format!("{:x}", golden.finalize()),
-        "7912cc72e86f2c3011dee1e998cbd9349badbce3b977f9b4ceef041de1dc5736"
+        "e8e77852d94edff953b3f6ffc8abc7d22c288ef07c22d36f7e4c2b3e52a3d2da"
     );
 }
 
@@ -1655,27 +1586,42 @@ fn corrupt_group_trailer_header_and_reauthenticated_footer() {
     }
 }
 
+/// The records of a group, of which every chunk has this series.
+fn decode_group(data: &[u8], series: &Arc<Series>) -> io::Result<Vec<Record>> {
+    use codec::clb3;
+    let mut b = data;
+    let mut batches = vec![];
+    clb3::decode_batch_table(&mut b, &mut batches)?;
+    let mut keys = clb3::Keys::default();
+    let mut out = vec![];
+    for _ in 0..codec::get(&mut b)? {
+        codec::get(&mut b)?;
+        let (mut x, mut y, mut z) = (vec![], vec![], vec![]);
+        let left = 1 << 20;
+        clb3::keys(
+            &mut b, &batches, left, true, &mut keys, &mut x, &mut y, &mut z,
+        )?;
+        out.append(&mut clb3::records(&mut b, &keys, series)?);
+    }
+    assert!(b.is_empty());
+    Ok(out)
+}
+
 #[test]
 fn exact_columns_flags_predictors_and_decimal() {
-    for (values, tag) in [
-        (vec![V::Int(i64::MIN), V::Int(i64::MAX), V::Int(0)], 1),
-        (
-            vec![
-                V::Double(0.01f64.to_bits()),
-                V::Double(0.02f64.to_bits()),
-                V::Double(0.03f64.to_bits()),
-            ],
-            2,
-        ),
-        (
-            vec![
-                V::Double(0x7ff8_0000_0000_0042),
-                V::Double(1 << 63),
-                V::Double(0),
-            ],
-            3,
-        ),
-        (vec![V::Stale; 3], 0),
+    for values in [
+        vec![V::Int(i64::MIN), V::Int(i64::MAX), V::Int(0)],
+        vec![
+            V::Double(0.01f64.to_bits()),
+            V::Double(0.02f64.to_bits()),
+            V::Double(0.03f64.to_bits()),
+        ],
+        vec![
+            V::Double(0x7ff8_0000_0000_0042),
+            V::Double(1 << 63),
+            V::Double(0),
+        ],
+        vec![V::Stale; 3],
     ] {
         let rows = values
             .into_iter()
@@ -1692,17 +1638,13 @@ fn exact_columns_flags_predictors_and_decimal() {
                 }
             })
             .collect::<Vec<_>>();
-        let data = codec::binary::chunk(0, &rows);
-        let mut bytes = data.as_slice();
-        for _ in 0..14 {
-            codec::get(&mut bytes).unwrap();
-        }
-        assert_eq!(bytes[14], tag);
-        let mut b = &data[1..];
-        let decoded = codec::binary::decode_chunk(&mut b, &rows[0].sample.series, 3).unwrap();
-        assert!(b.is_empty());
+        // Alone and as the second one of a group.
+        let mut first = rows[0].clone();
+        first.sequence = 7;
+        let group = codec::clb3::encode_group(&[(0, vec![first.clone()]), (1, rows.clone())]);
+        let decoded = decode_group(&group, &rows[0].sample.series).unwrap();
         assert_eq!(
-            serde_json::to_vec(&rows).unwrap(),
+            serde_json::to_vec(&[&[first], &rows[..]].concat()).unwrap(),
             serde_json::to_vec(&decoded).unwrap()
         );
     }
@@ -1764,7 +1706,7 @@ fn overlapping_copies_pruned_once() {
 }
 
 #[test]
-fn legacy_crossing_windows_are_published_together() {
+fn blocks_crossing_windows_are_published_together() {
     let dir = Temp::new();
     let root = dir.0.join(ROOT);
     let mut w = dir.writer();
@@ -1792,27 +1734,9 @@ fn legacy_crossing_windows_are_published_together() {
             sample: point(2 * HOUR),
         },
     ];
-    let bytes = codec::block(&rows).unwrap();
-    let compressed = zstd::bulk::compress(&bytes, 1).unwrap();
-    let f = Frame {
-        block: true,
-        format: 1,
-        level: None,
-        generation: m.generation,
-        file: 1,
-        offset: 0,
-        len: compressed.len() as u64,
-        decoded: bytes.len(),
-        digest: hash(&compressed),
-        first: 1,
-        last: 3,
-        count: 3,
-        min_ns: 10,
-        max_ns: 2 * HOUR,
-    };
-    secure::atomic_write_private(&root.join(f.name()), &compressed).unwrap();
+    let f = block_of(&root, m.generation, 1, 0, rows);
     m.frames = vec![f];
-    publish_fixture(&root, &m);
+    install_manifest(&root, &m);
     let mut w = dir.writer();
     w.maintain(b).unwrap();
     let after = dir.manifest();
@@ -1823,7 +1747,7 @@ fn legacy_crossing_windows_are_published_together() {
             .iter()
             .map(|f| (f.level, f.count))
             .collect::<Vec<_>>(),
-        [(Some(1), 1), (Some(0), 1), (Some(0), 1)]
+        [(1, 1), (0, 2)]
     );
     assert_eq!(dir.read().records.len(), 3);
 }
@@ -1913,12 +1837,12 @@ fn promotion_yields_across_wal_commits_and_restart() {
             dir.manifest()
                 .frames
                 .iter()
-                .filter(|f| f.level == Some(0))
+                .filter(|f| f.level == 0)
                 .count(),
             8
         );
         w.maintain(B).unwrap();
-        if dir.manifest().frames.iter().any(|f| f.level == Some(1)) {
+        if dir.manifest().frames.iter().any(|f| f.level == 1) {
             break;
         }
     }
@@ -1934,7 +1858,7 @@ fn promotion_yields_across_wal_commits_and_restart() {
     };
     for _ in 0..16 {
         w.maintain(closed).unwrap();
-        if dir.manifest().frames.iter().any(|f| f.level == Some(2)) {
+        if dir.manifest().frames.iter().any(|f| f.level == 2) {
             break;
         }
         sequence += 1;
@@ -1947,7 +1871,7 @@ fn promotion_yields_across_wal_commits_and_restart() {
             sequence
         );
     }
-    assert_eq!(dir.manifest().frames[0].level, Some(2));
+    assert_eq!(dir.manifest().frames[0].level, 2);
     assert_eq!(dir.read().records.len() as u64, sequence);
 }
 
@@ -2042,37 +1966,31 @@ fn golden_histogram_payloads_preserve_nan_and_signed_zero() {
         (
             exp,
             vec![
-                4, 3, 5, 66, 0, 0, 0, 0, 0, 248, 127, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0,
-                240, 63, 1, 0, 0, 0, 0, 0, 0, 192, 63, 13, 2, 1, 2, 4, 1, 1,
+                3, 5, 66, 0, 0, 0, 0, 0, 248, 127, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 240,
+                63, 1, 0, 0, 0, 0, 0, 0, 192, 63, 13, 2, 1, 2, 4, 1, 1,
             ],
         ),
         (
             explicit,
             vec![
-                4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 128, 0, 1, 0, 0, 0, 0, 0, 0, 240, 63, 1, 0, 0, 0, 0,
-                0, 0, 224, 63, 2, 1, 1,
+                2, 1, 0, 0, 0, 0, 0, 0, 0, 128, 0, 1, 0, 0, 0, 0, 0, 0, 240, 63, 1, 0, 0, 0, 0, 0,
+                0, 224, 63, 2, 1, 1,
             ],
         ),
     ] {
-        let mut row = Record {
-            sequence: 1,
-            sample,
-        };
-        row.sample.received_ns = 10;
-        let series = row.sample.series.clone();
-        let bytes = codec::binary::chunk(0, &[row]);
-        assert_eq!(&bytes[..8], &[0, 1, 1, 10, 10, 1, 1, 0]);
-        assert_eq!(bytes[8..], payload);
-        let mut data = &bytes[1..];
-        let rows = codec::binary::decode_chunk(&mut data, &series, 1).unwrap();
-        assert!(data.is_empty());
-        assert_eq!(codec::binary::chunk(0, &rows), bytes);
-        let mut bad = bytes.clone();
-        bad[6] = 3;
-        assert!(codec::binary::decode_chunk(&mut &bad[1..], &series, 1).is_err());
-        bad[6] = 1;
-        bad[8] = 5;
-        assert!(codec::binary::decode_chunk(&mut &bad[1..], &series, 1).is_err());
+        let kind = sample.series.kind;
+        let mut bytes = vec![];
+        codec::binary::distribution(&sample.value, &mut bytes);
+        assert_eq!(bytes, payload);
+        let mut rest = bytes.as_slice();
+        let value = codec::binary::histogram(&mut rest, kind).unwrap();
+        assert!(rest.is_empty());
+        let mut again = vec![];
+        codec::binary::distribution(&value, &mut again);
+        assert_eq!(again, bytes);
+        for end in 0..bytes.len() {
+            assert!(codec::binary::histogram(&mut &bytes[..end], kind).is_err());
+        }
     }
 }
 
@@ -2113,44 +2031,74 @@ fn manifest_rejects_invalid_format_level_and_offsets() {
     w.compact(B).unwrap();
     drop(w);
     let root = dir.0.join(ROOT);
-    let mut orig = dir.manifest();
-    orig.active_wal = None;
-    orig.high = 2;
-    orig.frames.push(seed_legacy_v1_wal(
-        &root,
-        orig.generation,
-        1,
-        &[Record {
-            sequence: 2,
-            sample: point(11),
-        }],
-    ));
-    for (index, format, level, offset) in [
-        (0, 4, Some(0), 0),
-        (0, 0, Some(0), 0),
-        (0, 2, None, 0),
-        (0, 2, Some(3), 0),
-        (0, 2, Some(0), 1),
-        (0, 3, None, 0),
-        (0, 3, Some(3), 0),
-        (0, 3, Some(0), 1),
-        (1, 2, Some(0), 0),
-        (1, 3, Some(0), 0),
-        (1, 1, None, u64::MAX),
-    ] {
-        let mut m = orig.clone();
-        let frame = &mut m.frames[index];
-        frame.format = format;
-        frame.level = level;
-        frame.offset = offset;
-        let data = serde_json::to_vec(&m).unwrap();
-        secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
-        secure::atomic_write_private(
-            &root.join("CURRENT"),
-            &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
-        )
-        .unwrap();
-        assert!(Manifest::load(&root).is_err());
+    let orig = dir.manifest();
+    let damages: [fn(&mut serde_json::Value); 10] = [
+        |f| f["format"] = 0.into(),
+        |f| f["format"] = 1.into(),
+        |f| f["format"] = 2.into(),
+        |f| f["format"] = 4.into(),
+        |f| drop(f.as_object_mut().unwrap().remove("format")),
+        |f| f["level"] = 3.into(),
+        |f| f["level"] = serde_json::Value::Null,
+        |f| drop(f.as_object_mut().unwrap().remove("level")),
+        |f| f["offset"] = 1.into(),
+        |f| f["block"] = false.into(),
+    ];
+    for damage in damages {
+        let mut m = serde_json::to_value(&orig).unwrap();
+        damage(&mut m["frames"][0]);
+        install_bytes(&root, &orig, &serde_json::to_vec(&m).unwrap());
+        let error = Manifest::load(&root).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    install_manifest(&root, &orig);
+    assert_eq!(dir.read().coverage, Coverage::Complete);
+}
+
+/// Nothing of such a store is read, whatever else its manifest says, and
+/// nothing of it is changed.
+#[test]
+fn a_store_of_another_version_is_refused_and_stays_as_it_is() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    append(&mut w, vec![point(10)]);
+    w.compact(B).unwrap();
+    append(&mut w, vec![point(11)]);
+    drop(w);
+    let root = dir.0.join(ROOT);
+    assert!(has_format(&dir.0));
+    let m = dir.manifest();
+    for (version, other_members) in [(1, false), (3, false), (1, true)] {
+        let mut json = serde_json::to_value(&m).unwrap();
+        if other_members {
+            json = serde_json::json!({"frames": "other"});
+        }
+        json["version"] = version.into();
+        install_bytes(&root, &m, &serde_json::to_vec(&json).unwrap());
+        // Not even the lock is taken or made.
+        let _ = fs::remove_file(root.join("owner.lock"));
+        let files = || {
+            let mut all = vec![];
+            for entry in fs::read_dir(&root).unwrap() {
+                let entry = entry.unwrap();
+                let changed = entry.metadata().unwrap().modified().unwrap();
+                all.push((entry.path(), changed, fs::read(entry.path()).unwrap()));
+            }
+            all.sort();
+            all
+        };
+        let before = files();
+        assert!(!has_format(&dir.0));
+        let opened = Writer::open(&dir.0, EvidenceAccess::Private, Limits::default(), 10);
+        let error = opened.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains(root.to_str().unwrap()));
+        let view = dir.read();
+        assert_eq!(view.coverage, Coverage::Unavailable);
+        assert_eq!(view.reasons, [crate::format::UNSUPPORTED]);
+        assert!(view.records.is_empty());
+        assert!(view.evidence().unavailable);
+        assert_eq!(files(), before);
     }
 }
 
@@ -2210,7 +2158,7 @@ fn promotions_back_off_without_blocking_or_rebuilding_on_append() {
         if reason == io::ErrorKind::StorageFull {
             w.maintain(B).unwrap();
             assert!(w.compaction_deferral().is_none());
-            assert_eq!(d.manifest().frames[0].level, Some(1));
+            assert_eq!(d.manifest().frames[0].level, 1);
         } else {
             assert_eq!(
                 w.maintain(Budget {
@@ -2262,11 +2210,14 @@ fn retryable_rollback_restores_catalog_and_manifest_without_rebuild() {
 }
 
 fn install_manifest(root: &Path, m: &Manifest) {
-    let data = serde_json::to_vec(m).unwrap();
-    secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
+    install_bytes(root, m, &serde_json::to_vec(m).unwrap());
+}
+/// Publish `data` as the manifest `m`.
+fn install_bytes(root: &Path, m: &Manifest, data: &[u8]) {
+    secure::atomic_write_private(&root.join(m.name()), data).unwrap();
     secure::atomic_write_private(
         &root.join("CURRENT"),
-        &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
+        &serde_json::to_vec(&(m.generation, hash(data))).unwrap(),
     )
     .unwrap();
 }
@@ -2474,63 +2425,32 @@ fn interleaved_index_passes_preserve_group_exclusions() {
 }
 
 #[test]
-fn out_of_window_v1_frames_are_not_charged_or_read() {
+fn out_of_window_groups_are_not_charged_or_read() {
     use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
     let dir = Temp::new();
     let root = dir.0.join(ROOT);
     append(&mut dir.writer(), vec![point(1_000_000)]);
     let mut m = dir.manifest();
     m.active_wal = None;
-    // Legacy v1 block at t=1_000_000..=1_000_009 (10 samples, disjoint sequences 1..=10).
-    let legacy_rows: Vec<Record> = (1..=10)
-        .map(|sequence| Record {
+    let rows = |sequences: std::ops::RangeInclusive<u64>, at: u64| {
+        let first = *sequences.start();
+        let row = |sequence| Record {
             sequence,
-            sample: point(1_000_000 + sequence - 1),
-        })
-        .collect();
-    let legacy_data = codec::block(&legacy_rows).unwrap();
-    let legacy_bytes = zstd::bulk::compress(&legacy_data, 1).unwrap();
-    let legacy = Frame {
-        block: true,
-        format: 1,
-        level: None,
-        generation: m.generation,
-        file: 1,
-        offset: 0,
-        len: legacy_bytes.len() as u64,
-        decoded: legacy_data.len(),
-        digest: hash(&legacy_bytes),
-        first: 1,
-        last: 10,
-        count: 10,
-        min_ns: 1_000_000,
-        max_ns: 1_000_009,
+            sample: point(at + sequence - first),
+        };
+        sequences.map(row).collect()
     };
-    fs::write(root.join(legacy.name()), &legacy_bytes).unwrap();
-    // Intersecting CLB2 block at t=9_999_000_000..=9_999_000_001 (2 samples, sequences 11..=12).
-    let clb2_rows = (11..=12).map(|sequence| {
-        Ok(Record {
-            sequence,
-            sample: point(9_999_000_000 + sequence - 11),
-        })
-    });
-    let clb2 = block::write(
-        &root,
-        EvidenceAccess::Private,
-        m.generation,
-        11,
-        1,
-        B.peak,
-        clb2_rows,
-    )
-    .unwrap()
-    .unwrap();
+    let outside = block_of(&root, m.generation, 10, 1, rows(1..=10, 1_000_000));
+    let inside = block_of(&root, m.generation, 11, 1, rows(11..=12, 9_999_000_000));
     m.high = 12;
-    m.frames = vec![legacy.clone(), clb2];
+    m.frames = vec![outside.clone(), inside];
     install_manifest(&root, &m);
 
-    // Corrupt the out-of-window legacy v1 block to prove narrow query never opens/decodes it.
-    fs::write(root.join(legacy.name()), b"corrupt").unwrap();
+    // A narrow query never reads the only group of the block outside.
+    let path = root.join(outside.name());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[8] ^= 1;
+    fs::write(&path, &bytes).unwrap();
 
     let mut plan: MetricPlanV1 = serde_json::from_str(
         r#"{"version":1,"lookback_ms":1000,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#,
@@ -2549,7 +2469,7 @@ fn out_of_window_v1_frames_are_not_charged_or_read() {
     assert_eq!(bounds.samples, 2);
     assert_eq!(view.coverage, Coverage::Complete);
     assert!(view.records.iter().map(|r| r.sequence).eq(11..=12));
-    // Full-range read still intersects and detects the corrupted legacy v1 block.
+    // A read of the whole range does.
     assert_eq!(dir.read().coverage, Coverage::Partial);
 }
 
@@ -2559,6 +2479,8 @@ fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
         Limits as ComputeLimits,
         metric::{Matcher, MetricPlanV1, Node},
     };
+    // Every hash collides, including across domains.
+    block::COLLIDE.set(true);
     let dir = Temp::new();
     let root = dir.0.join(ROOT);
     let mut w = dir.writer();
@@ -2567,33 +2489,15 @@ fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
     drop(w);
     let mut m = dir.manifest();
     m.active_wal = None;
-    let f = &mut m.frames[0];
-    let data = codec::block(&[Record {
-        sequence: 1,
-        sample: point(2_000_000),
-    }])
-    .unwrap();
-    let bytes = zstd::bulk::compress(&data, 1).unwrap();
-    f.format = 1;
-    f.level = None;
-    f.decoded = data.len();
-    f.len = bytes.len() as u64;
-    f.digest = hash(&bytes);
-    fs::write(root.join(f.name()), bytes).unwrap();
-    // Include a legacy v1 WAL frame (seq 2) alongside v1 block, CLB2, and CLB3.
-    m.frames.push(seed_legacy_v1_wal(
-        &root,
-        m.generation,
-        1,
-        &[Record {
-            sequence: 2,
-            sample: point(3_000_000),
-        }],
-    ));
+    let row = Record {
+        sequence: 2,
+        sample: point(3_000_000),
+    };
+    m.frames
+        .push(block_of(&root, m.generation, 2, 1, vec![row]));
 
-    // Every hash collides, including across domains. Even/odd runs alternate
-    // between files, so both membership and skipped counts matter.
-    block::COLLIDE.set(true);
+    // Even and odd runs alternate between files, so both membership and skipped
+    // counts matter.
     let mut seed = 731u64;
     for file in 3..=4 {
         let mut rows = vec![];
@@ -2616,31 +2520,19 @@ fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
                 });
             }
         }
-        let written = if file == 3 {
-            block::write_v2(
-                &root,
-                EvidenceAccess::Private,
-                1,
-                file,
-                2,
-                B.peak,
-                rows.into_iter().map(Ok),
-            )
-        } else {
-            block::write(
-                &root,
-                EvidenceAccess::Private,
-                1,
-                file,
-                2,
-                B.peak,
-                rows.into_iter().map(Ok),
-            )
-        };
+        let written = block::write(
+            &root,
+            EvidenceAccess::Private,
+            1,
+            file,
+            2,
+            B.peak,
+            rows.into_iter().map(Ok),
+        );
         m.frames.push(written.unwrap().unwrap());
     }
     m.high = 96_002;
-    publish_fixture(&root, &m);
+    install_manifest(&root, &m);
     block::READ_GROUPS.with_borrow_mut(Vec::clear);
     let mut oracle = dir.read();
     oracle.records.retain(|r| r.sample.event_ns <= 10_000_000);
@@ -3631,7 +3523,7 @@ fn wal2_grouped_sync_lock_free_reads_and_power_loss_gap_recovery() {
 }
 
 #[test]
-fn mixed_clb2_clb3_and_wal2_differential_and_footer_cache() {
+fn blocks_and_wal2_agree_with_and_without_the_footer_cache() {
     use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
 
     let dir = Temp::new();
@@ -3652,42 +3544,25 @@ fn mixed_clb2_clb3_and_wal2_differential_and_footer_cache() {
     }
     w.append(b1_rows.into_iter().map(Ok), [], b).unwrap();
     w.compact(b).unwrap();
-    // Add a legacy CLB2 block (format = 2) manually into the manifest with disjoint sequences.
+    // Add another block to the manifest by hand.
     drop(w);
     let mut m = dir.manifest();
-    let mut v2_rows = Vec::new();
+    let mut more_rows = Vec::new();
     for i in 0..20u64 {
         let mut s = sample(
             base + (20 + i) * 1_000_000,
             V::Double(((20 + i) as f64 * 0.25).to_bits()),
         );
         Arc::make_mut(&mut s.series).name = "cpu".into();
-        v2_rows.push(Record {
+        more_rows.push(Record {
             sequence: m.high + 1 + i,
             sample: s,
         });
     }
-    let f_v2 = block::write_v2(
-        &root,
-        EvidenceAccess::Private,
-        m.generation,
-        99,
-        0,
-        b.peak,
-        v2_rows.into_iter().map(Ok),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(f_v2.format, 2);
+    m.frames
+        .push(block_of(&root, m.generation, 99, 0, more_rows));
     m.high += 20;
-    m.frames.push(f_v2);
-    let data = serde_json::to_vec(&m).unwrap();
-    secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
-    secure::atomic_write_private(
-        &root.join("CURRENT"),
-        &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
-    )
-    .unwrap();
+    install_manifest(&root, &m);
 
     // Reopen with grouped sync and append live WAL2 tail!
     let mut w = dir.writer();
@@ -4147,7 +4022,7 @@ fn wal2_wins_timestamp_ties_over_sealed_blocks() {
 fn clb3_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
     use super::codec::clb3;
 
-    let mut ks = clb3::KeysV3::default();
+    let mut ks = clb3::Keys::default();
     let mut sa = Vec::new();
     let mut sb = Vec::new();
     let mut si = Vec::new();
@@ -4171,14 +4046,14 @@ fn clb3_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
     );
 
     // Helper: encode a 1-chunk CLB3 group and slice out `(batches, body_after_keys)`.
-    let encode_body = |rows: Vec<Record>| -> (Vec<clb3::BatchEntry>, clb3::KeysV3, Vec<u8>) {
+    let encode_body = |rows: Vec<Record>| -> (Vec<clb3::BatchEntry>, clb3::Keys, Vec<u8>) {
         let group = clb3::encode_group(&[(0, rows)]);
         let mut cursor = group.as_slice();
         let mut batches = Vec::new();
         clb3::decode_batch_table(&mut cursor, &mut batches).unwrap();
         assert_eq!(codec::get(&mut cursor).unwrap(), 1); // chunk_count = 1
         assert_eq!(codec::get(&mut cursor).unwrap(), 0); // series_id = 0
-        let mut decoded_keys = clb3::KeysV3::default();
+        let mut decoded_keys = clb3::Keys::default();
         let (mut scratch_u0, mut scratch_u1, mut scratch_i) = (Vec::new(), Vec::new(), Vec::new());
         clb3::keys(
             &mut cursor,
@@ -4535,7 +4410,7 @@ fn clb3_selective_skip_rejects_out_of_range_constant_flags() {
     clb3::decode_batch_table(&mut cursor, &mut batches).unwrap();
     assert_eq!(codec::get(&mut cursor).unwrap(), 1);
     assert_eq!(codec::get(&mut cursor).unwrap(), 0);
-    let mut decoded_keys = clb3::KeysV3::default();
+    let mut decoded_keys = clb3::Keys::default();
     let (mut s0, mut s1, mut si) = (Vec::new(), Vec::new(), Vec::new());
     clb3::keys(
         &mut cursor,

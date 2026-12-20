@@ -60,7 +60,7 @@ pub(crate) fn files(listing: layout::Listing) -> Vec<StoreFile> {
 }
 
 /// Store files newest first: store files by generation whether raw or
-/// compressed, then legacy segments by time (the legacy `active.jsonl` is newest).
+/// compressed.
 pub(crate) fn newest_first(listing: layout::Listing) -> Vec<StoreFile> {
     let mut files = files(listing);
     files.sort_by_key(|f| std::cmp::Reverse(f.order));
@@ -623,17 +623,14 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
                 }
                 _ => None,
             });
-        let meta = index.filter(|meta| {
-            (meta.version >= 7 || self.pace.batch(meta.compressed_bytes as usize))
-                && meta.trust_for(path) == MetaTrust::Trusted
-        });
+        let meta = index.filter(|meta| meta.is_trusted_for(path));
         if meta.is_none() {
             self.damaged.insert(number);
         }
         self.whole(number, path, meta.as_ref())
     }
 
-    /// Read a segment without a block index, after checking all of it.
+    /// Read a segment whose blocks are unknown.
     fn segment<T>(&mut self, number: usize, meta: &SegmentMeta) -> ControlFlow<()>
     where
         V: Visit<T>,
@@ -641,14 +638,9 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
     {
         let files = self.files;
         let path = files[number].path.as_path();
-        // A version 7 index costs a look at the end of its payload. An older
-        // one is checked against all of the payload.
-        if meta.version < 7 && !self.pace.batch(meta.compressed_bytes as usize) {
-            return ControlFlow::Continue(());
-        }
         let trust = meta.trust_for(path);
         let trusted = trust == MetaTrust::Trusted;
-        // Never prune pre-upgrade, unknown-version, or integrity-mismatched segments (R10#25, R14#10).
+        // Never skip one whose index is not its own (R10#25, R14#10).
         if trusted && !self.visitor.wants_segment(meta) {
             return ControlFlow::Continue(());
         }
@@ -676,10 +668,7 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             filter.enter((meta.min_ts_ms, meta.max_ts_ms));
         }
         let mut found = Found::new(number);
-        // Every frame of a sealed payload has to be checked, and it has to
-        // end where its seal says.
-        let sealed = trusted.filter(|meta| meta.version >= 7);
-        let read = read_compressed(path, sealed, self.pace, |line| {
+        let read = read_compressed(path, trusted, self.pace, |line| {
             let item = decoding.line(line, true, self.pick, &mut found);
             self.visitor.passed(std::mem::replace(&mut found.passed, 0));
             found.lines += 1;
@@ -708,13 +697,12 @@ fn read_compressed(
     pace: &Pacer,
     mut visit: impl FnMut(&str) -> ControlFlow<()>,
 ) -> io::Result<(bool, ControlFlow<()>)> {
-    let meter = |file| -> Box<dyn Read + '_> { Box::new(compute::metered(file, pace, true)) };
-    let zst: Box<dyn Read + '_> = match sealed {
-        Some(meta) => meta.sealed_text(path, meter)?,
-        None => crate::unverified_text(path, meter)?,
+    let text = match sealed {
+        Some(meta) => meta.sealed_text(path)?,
+        None => crate::col::file::unverified_text(path)?,
     };
     let mut reader =
-        BufReader::with_capacity(SCAN_BUFFER_BYTES, compute::metered(zst, pace, false));
+        BufReader::with_capacity(SCAN_BUFFER_BYTES, compute::metered(text, pace, false));
     let mut buf = Vec::with_capacity(4096);
     let mut intact = true;
     loop {
@@ -869,7 +857,7 @@ mod tests {
     fn parts_of_an_active_file_add_up_to_it() {
         let root = Root::new("scan-parts");
         let dir = root.dir("app");
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::format::make_stream(&dir);
         let mut lines = vec![Definition::service("first").to_line(1)];
         for number in 0..9000 {
             if number % 1700 == 1699 {

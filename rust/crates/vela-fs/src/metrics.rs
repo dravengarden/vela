@@ -344,7 +344,7 @@ pub fn emit_metrics_paced(
     // Metrics live in their own directory, never inside a log stream.
     let out_abs = canonicalize_or_normalize(out);
     for dir in out_abs.ancestors() {
-        if dir.join(crate::POLICY_FILE).exists() || dir.join("active.jsonl").exists() {
+        if dir.join(crate::POLICY_FILE).exists() || crate::check_stream(dir).is_err() {
             return Err(FsError::InvalidJob(format!(
                 "--out {} is inside the log stream {}",
                 out.display(),

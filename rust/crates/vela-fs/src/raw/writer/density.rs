@@ -183,7 +183,7 @@ fn day(day: u64) {
             w.maintain(Budget { now_ns, ..B }).unwrap();
         }
         assert_eq!(w.m.frames.len(), 1);
-        assert_eq!(w.m.frames[0].level, Some(2));
+        assert_eq!(w.m.frames[0].level, 2);
     } else {
         reset(&w);
         let b = Budget {

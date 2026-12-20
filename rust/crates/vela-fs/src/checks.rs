@@ -11,10 +11,6 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use vela_compute::Pacer;
 
-/// Where earlier versions remembered their daily checks. Readers ignore it,
-/// and the owner deletes it when it opens the stream.
-pub(crate) const CHECKS_FILE: &str = "checks.json";
-
 /// How long a half of a segment has to stay alone to be an orphan: sealing and
 /// reclamation leave one half alone only between two file operations.
 const ORPHAN_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -35,6 +31,7 @@ pub struct VerifyReport {
 /// Read all sealed segments of `dir` in full, at the pace of `pace`, and
 /// compare each with its index.
 pub fn verify_dir(dir: &Path, pace: &Pacer) -> Result<VerifyReport, FsError> {
+    crate::format::check_stream(dir)?;
     let mut numbers = std::collections::BTreeSet::new();
     for entry in std::fs::read_dir(dir)? {
         if let Some(layout::StoreName::Segment(n) | layout::StoreName::Index(n)) = entry?
@@ -100,38 +97,30 @@ fn orphans(dir: &Path, numbers: Vec<u64>) -> Vec<u64> {
 
 /// Whether the payload at `path` can stand for the raw copy that it was made
 /// from: its index is trusted, and everything that the index says of the
-/// content holds. Before version 7, the index itself has a hash of the payload.
+/// content holds.
 pub(crate) fn replaces_raw(path: &Path, meta: &SegmentMeta, pace: Option<&Pacer>) -> bool {
-    meta.is_trusted_for(path) && (meta.version < 7 || intact(path, meta, pace))
+    intact(path, meta, pace)
 }
 
 /// Whether the payload at `path` is the one that `meta` describes.
 fn intact(path: &Path, meta: &SegmentMeta, pace: Option<&Pacer>) -> bool {
-    if meta.version < 7 {
-        // An index from before payload hashes has nothing to compare with.
-        return meta.trust_with(path, || {
-            let mut file = crate::TaggedFile::open(path)?;
-            io::copy(&mut Paced(&mut file, pace), &mut io::sink())?;
-            file.finish()
-        }) != MetaTrust::IntegrityMismatch;
-    }
     let read = || -> io::Result<bool> {
         if meta.trust_for(path) != MetaTrust::Trusted {
             return Ok(false);
         }
-        if meta.version >= 8 && !meta.extras_intact(path, pace)? {
+        if !meta.extras_intact(path, pace)? {
             return Ok(false);
         }
-        let text = meta.sealed_text(path, |file| Box::new(Paced(file, pace)))?;
+        let text = meta.sealed_text(path)?;
         // Text of columns is not metered where it is read.
         let text = Paced(Hashed(text, Sha256::new()), pace);
         let mut reader = BufReader::with_capacity(65536, text);
         let (bytes, records) = count(&mut reader)?;
-        let hash = crate::seal::hex(&reader.into_inner().0.1.finalize());
+        let hash = crate::hex(&reader.into_inner().0.1.finalize());
         Ok(bytes == meta.raw_bytes
             && records == meta.record_count
-            && (meta.version < 8
-                || meta.raw_prefix_sha256 == Some(hash) && meta.raw_prefix_len == Some(bytes)))
+            && meta.raw_prefix_sha256 == Some(hash)
+            && meta.raw_prefix_len == Some(bytes))
     };
     read().unwrap_or(false)
 }

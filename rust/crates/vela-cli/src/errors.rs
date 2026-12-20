@@ -409,7 +409,7 @@ fn scan(
             }
         };
         let mut matched = false;
-        let attempt = if source.config.is_none() && source.dirs.is_empty() {
+        let mut attempt = if source.config.is_none() && source.dirs.is_empty() {
             // Opening an empty collection is a successful empty answer.
             Scan {
                 coverage: if source.reasons.is_empty() {
@@ -429,6 +429,11 @@ fn scan(
         };
         scan.sources.extend(attempt.sources);
         scan.reasons.extend(attempt.reasons);
+        // An earlier source, or this one, has records that nobody can see.
+        let unsupported = |reason: &String| reason.contains(vela_fs::UNSUPPORTED);
+        if attempt.coverage != Coverage::Unavailable && scan.reasons.iter().any(unsupported) {
+            attempt.coverage = Coverage::Partial;
+        }
         if matched {
             // Earlier incomplete empty scans may hide primary records.
             // Unavailable or unverified empty sources do not taint a winner.

@@ -1,11 +1,24 @@
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, process::Command, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
 use vela_compute::{Engine, PhysicalPlan, RowSlots, Scalar as S};
 use vela_core::{Coverage, Definition, LogRecord};
 use vela_fs::{
     LogFsStore,
     compute::{optimized_scan, reference_scan},
 };
+/// The raw file of a stream, which is made if there is none.
+fn active(stream: &Path) -> PathBuf {
+    if !stream.join("policy.json").exists() {
+        drop(LogFsStore::open(stream, None).unwrap());
+        fs::remove_file(stream.join("owner.lock")).unwrap();
+    }
+    stream.join("active-00000000000000000001.jsonl")
+}
 struct Temp(PathBuf);
 impl Temp {
     fn new(name: &str) -> Self {
@@ -41,7 +54,7 @@ fn plan(v: Value) -> PhysicalPlan {
 #[test]
 fn discover_and_run() {
     let dir = Temp::new("cli");
-    fs::write(dir.0.join("active.jsonl"),r#"{"received_unix_nano":1000000,"event_name":"seen","body":"secret","attributes":{"legacy.code":"secret","event_name":"secret","foo":"secret","n":3}}
+    fs::write(active(&dir.0),r#"{"received_unix_nano":1000000,"event_name":"seen","body":"secret","attributes":{"legacy.code":"secret","event_name":"secret","foo":"secret","n":3}}
 {"received_unix_nano":2000000,"attributes":{"n":"secret"}}
 "#).unwrap();
     let schema = dir.run(&["schema"], 0);
@@ -94,6 +107,7 @@ fn discover_and_run() {
 #[test]
 fn projection_escapes_and_file_local_definitions() {
     let dir = Temp::new("escape");
+    active(&dir.0);
     for i in 1..=2 {
         let lines = format!(
             "{}\n{}",
@@ -122,7 +136,7 @@ fn projection_escapes_and_file_local_definitions() {
 }
 #[test]
 fn v5_full_payload_tag_and_pruning() {
-    let dir = Temp::new("v5");
+    let dir = Temp::new("other-seal");
     let mut store = LogFsStore::open(&dir.0, None).unwrap();
     let def = Arc::new(Definition::service("test"));
     let record = LogRecord {
@@ -132,7 +146,6 @@ fn v5_full_payload_tag_and_pruning() {
     store.write(&record, Some(&def)).unwrap();
     assert!(store.rotate_now(11).unwrap());
     drop(store);
-    vela_fs::seal_as_version_7(&dir.0).unwrap();
     let (path, _) = vela_fs::list_dir(&dir.0).unwrap().segments.pop().unwrap();
     let make = |t| {
         plan(
@@ -141,12 +154,15 @@ fn v5_full_payload_tag_and_pruning() {
     };
     assert_eq!(dir.compare(&make(20))["selection"]["valid"], 1);
     assert_eq!(dir.compare(&make(30))["selection"]["valid"], 0);
-    // Re-encode identical records at a different level. Decoding still succeeds,
-    // but the v5 payload tag must fail even for an out-of-window segment.
-    let raw = zstd::stream::decode_all(fs::File::open(&path).unwrap()).unwrap();
-    let mut changed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
-    changed.extend(zstd::stream::encode_all(&[][..], 1).unwrap());
-    fs::write(path, changed).unwrap();
+    // The same records of another seal can be read, but the index is not theirs,
+    // which counts even for a segment outside of the window.
+    let other = Temp::new("another-seal");
+    let mut store = LogFsStore::open(&other.0, None).unwrap();
+    store.write(&record, Some(&def)).unwrap();
+    assert!(store.rotate_now(11).unwrap());
+    drop(store);
+    let (changed, _) = vela_fs::list_dir(&other.0).unwrap().segments.pop().unwrap();
+    fs::copy(changed, path).unwrap();
     for t in [20, 30] {
         assert_eq!(dir.compare(&make(t))["coverage"], "partial");
     }
@@ -221,7 +237,7 @@ fn deterministic_bounded_groups() {
 #[test]
 fn structural_event_and_resource_precedence() {
     let dir = Temp::new("metadata");
-    fs::write(dir.0.join("active.jsonl"),r#"{"vela_def":"res","id":1,"resource":{"attributes":{"zone":"a"}},"scope":{"name":"scope"}}
+    fs::write(active(&dir.0),r#"{"vela_def":"res","id":1,"resource":{"attributes":{"zone":"a"}},"scope":{"name":"scope"}}
 {"received_unix_nano":1,"res":1,"event_name":"original","attributes":{"legacy.code":"override","event_name":"shadow","resource.zone":"shadow"}}
 "#).unwrap();
     let p = plan(
@@ -732,25 +748,61 @@ fn catalog_ranges_cohorts_and_parallel_differential() {
             json!(vela_fs::compute::limited_scan(&dir.0, &checked, &pace).unwrap())
         );
     }
-    // The index of version 7 has the catalog as JSON. Nothing else changes.
-    vela_fs::seal_as_version_7(&dir.0).unwrap();
-    assert_eq!(dir.compare(&checked), expected);
-    let idx = dir
-        .0
-        .read_dir()
-        .unwrap()
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().ends_with(".idx.json"))
-        .unwrap()
-        .path();
-    let mut meta: Value = serde_json::from_slice(&fs::read(&idx).unwrap()).unwrap();
-    assert!(meta["catalog"]["fields"]["attributes.v"]["min"].is_number());
-    meta["catalog"]["fields"]["attributes.v"]["max"] = json!(-1);
-    fs::write(&idx, meta.to_string()).unwrap();
-    assert_eq!(dir.compare(&checked), expected);
-    meta.as_object_mut().unwrap().remove("catalog");
-    fs::write(&idx, meta.to_string()).unwrap();
-    assert_eq!(dir.compare(&checked), expected);
+}
+
+#[test]
+fn streams_of_another_format_are_named_and_never_read() {
+    let dir = Temp::new("format");
+    let row = r#"{"ts_ms":1000,"service":"api","level":"error","code":"seen","msg":"m"}"#;
+    let old = dir.0.join("data/logs/old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("active.jsonl"), format!("{row}\n")).unwrap();
+    fs::write(old.join("policy.json"), "{}").unwrap();
+    fs::write(
+        dir.0.join("p.json"),
+        r#"{"version":1,"reduce":{"n":{"op":"count"}}}"#,
+    )
+    .unwrap();
+    let query = json!({"v":1,"range":{"from_ms":0,"to_ms":9000},"operation":{"op":"logs"}});
+    let count = json!({"v":1,"range":{"from_ms":0,"to_ms":9000},
+        "operation":{"op":"plan","plan":{"version":1,"reduce":{"n":{"op":"count"}}}}});
+    let exec = |query: &Value| {
+        let query: vela_core::protocol::QueryV1 = serde_json::from_value(query.clone()).unwrap();
+        let ctx = vela_query::QueryContext {
+            data_dir: Some(dir.0.join("data")),
+            ..Default::default()
+        };
+        json!(vela_query::execute_local_query(&query, &ctx).unwrap())
+    };
+    let check = |coverage: &str, exit: i32| {
+        let data = ["--data-dir", "data"];
+        let plan = [&["plan", "run", "--file", "p.json"][..], &data].concat();
+        for answer in [
+            dir.run(&[&["schema"][..], &data].concat(), exit),
+            dir.run(&plan, exit),
+            exec(&query),
+            exec(&count),
+        ] {
+            assert_eq!(answer["coverage"], coverage, "{answer}");
+            let reasons = answer["reasons"].to_string();
+            assert!(reasons.contains("unsupported format"), "{answer}");
+            assert!(reasons.contains("logs/old"), "{answer}");
+        }
+    };
+    check("unavailable", 1);
+    let before = fs::read(old.join("active.jsonl")).unwrap();
+    fs::write(
+        active(&dir.0.join("data/logs/new")),
+        format!("{row}\n{row}\n"),
+    )
+    .unwrap();
+    check("partial", 3);
+    assert_eq!(
+        exec(&count)["data"]["results"][0]["values"]["n"]["value"],
+        2
+    );
+    assert_eq!(fs::read(old.join("active.jsonl")).unwrap(), before);
+    assert_eq!(fs::read_dir(&old).unwrap().count(), 2);
 }
 
 #[test]
@@ -796,7 +848,7 @@ fn profiles_wall_sources_and_decision_history() {
     for (i, path) in ["a", "b"].iter().enumerate() {
         fs::create_dir(dir.0.join(path)).unwrap();
         fs::write(
-            dir.0.join(path).join("active.jsonl"),
+            active(&dir.0.join(path)),
             format!("{{\"received_unix_nano\":1{i}000001}}\n"),
         )
         .unwrap();
@@ -1013,7 +1065,7 @@ fn pilot_ergonomics_kebab_range_replay_dir_and_schema() {
             100 + i
         );
     }
-    fs::write(logs.join("active.jsonl"), lines).unwrap();
+    fs::write(active(&logs), lines).unwrap();
 
     // 1. Semantic binding names + top-10 structural values across 40 legacy event codes.
     let schema = dir.run(&["schema", "--dir", logs.to_str().unwrap()], 0);
@@ -1162,7 +1214,7 @@ fn pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial() {
 fn source_filters_events_and_schema() {
     let dir = Temp::new("source-filters");
     fs::create_dir(dir.0.join("logs")).unwrap();
-    fs::write(dir.0.join("logs/active.jsonl"),r#"{"ts_ms":1000,"service":"api.service","level":"error","code":"seen","msg":"Timeout","fields":{"ms":42}}
+    fs::write(active(&dir.0.join("logs")),r#"{"ts_ms":1000,"service":"api.service","level":"error","code":"seen","msg":"Timeout","fields":{"ms":42}}
 {"ts_ms":1100,"service":"other","level":"error","code":"seen","msg":"Timeout"}
 {"ts_ms":1200,"service":"api.service","level":"info","code":"seen","msg":"Timeout"}
 {"ts_ms":1300,"service":"api.service","level":"error","code":"seen","msg":"retry"}
@@ -1263,7 +1315,7 @@ fn source_byte_budget_and_truncation() {
     .unwrap();
     fs::write(dir.0.join("plan.toml"), "version=1\n[reduce.n]\nop='count'").unwrap();
     let row = json!({"ts_ms":1,"level":"error","service":"api","msg":"x".repeat(12000)});
-    fs::write(dir.0.join("active.jsonl"), format!("{row}\n").repeat(100)).unwrap();
+    fs::write(active(&dir.0), format!("{row}\n").repeat(100)).unwrap();
     let args = [
         "--sources",
         "sources.json",
@@ -1279,7 +1331,7 @@ fn source_byte_budget_and_truncation() {
     assert_eq!(run["results"][0]["values"]["n"]["value"], 100);
     let schema = dir.run(&[&["schema"][..], &args].concat(), 0);
     assert_eq!(schema["records"], 100);
-    fs::write(dir.0.join("active.jsonl"), format!("{row}\n").repeat(200)).unwrap();
+    fs::write(active(&dir.0), format!("{row}\n").repeat(200)).unwrap();
     let capped = dir.run(&[&["schema"][..], &args].concat(), 3);
     assert_eq!(capped["coverage"], "partial");
     assert_eq!(capped["sources_tried"][0]["truncated"], true);
@@ -1376,7 +1428,7 @@ fn replay_read_only_directory_and_invalid_paths() {
     let stream = dir.0.join("stream");
     fs::create_dir(&stream).unwrap();
     fs::write(
-        stream.join("active.jsonl"),
+        active(&stream),
         r#"{"ts_ms":1,"level":"info","service":"api","msg":"","code":"reading"}
 "#,
     )
@@ -1527,7 +1579,7 @@ fn data_dir_streaming_compute() {
         let path = dir.0.join("data/logs").join(service);
         fs::create_dir(&path).unwrap();
         fs::write(
-            path.join("active.jsonl"),
+            active(&path),
             format!(
                 "{{\"ts_ms\":1,\"service\":\"{service}\",\"level\":\"info\",\"msg\":\"ok\"}}\n"
             )
@@ -1557,7 +1609,7 @@ fn data_dir_query_and_sources() {
     for (name, service) in [("z", "api.service"), ("a", "api")] {
         let path = dir.0.join("data/logs").join(name);
         fs::create_dir(&path).unwrap();
-        fs::write(path.join("active.jsonl"),format!("{{\"ts_ms\":2,\"service\":\"{service}\",\"level\":\"info\",\"msg\":\"{name}\"}}\n{{\"ts_ms\":1,\"service\":\"other\",\"level\":\"info\",\"msg\":\"other\"}}\n")).unwrap();
+        fs::write(active(&path),format!("{{\"ts_ms\":2,\"service\":\"{service}\",\"level\":\"info\",\"msg\":\"{name}\"}}\n{{\"ts_ms\":1,\"service\":\"other\",\"level\":\"info\",\"msg\":\"other\"}}\n")).unwrap();
     }
     let one = dir.run(&[&query[..], &["--limit", "1"]].concat(), 0);
     assert_eq!(one["records"][0]["msg"], "z");
@@ -1588,7 +1640,7 @@ fn data_dir_query_and_sources() {
             );
         }
     }
-    fs::write(dir.0.join("data/logs/z/active.jsonl"), "bad\n").unwrap();
+    fs::write(active(&dir.0.join("data/logs/z")), "bad\n").unwrap();
     for input in [["--data-dir", "data"], ["--sources", "s.json"]] {
         for cmd in [
             &["schema"][..],
@@ -1609,7 +1661,7 @@ fn data_dir_refuses_symlinks() {
     let dir = Temp::new("data-links");
     fs::create_dir_all(dir.0.join("logs/api")).unwrap();
     fs::write(
-        dir.0.join("logs/api/active.jsonl"),
+        active(&dir.0.join("logs/api")),
         "{\"ts_ms\":1,\"service\":\"api\",\"level\":\"info\",\"msg\":\"one\"}\n",
     )
     .unwrap();
@@ -2302,7 +2354,7 @@ fn burn_rate_virtual_clock_matches_replay() {
     assert_eq!(transitions[0].priority, Some(2));
     assert_eq!(transitions[0].episode_key, transitions[1].episode_key);
     fs::create_dir(dir.0.join("stream")).unwrap();
-    fs::write(dir.0.join("stream/active.jsonl"), rows).unwrap();
+    fs::write(active(&dir.0.join("stream")), rows).unwrap();
     let args = [
         "replay",
         "--config",

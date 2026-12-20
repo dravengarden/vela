@@ -640,4 +640,22 @@ fn mixed_sources_fallback_counts_once_and_correlates_only_the_winner() {
         assert_eq!(show["sources_tried"][0], "replica");
         assert_eq!(show["sources_tried"][1], "primary");
     }
+    // So do records in a format that nobody can read.
+    let old = d.0.join("old/logs/api");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("active.jsonl"), format!("{replica}\n")).unwrap();
+    for path_of_old in [&old, old.parent().unwrap()] {
+        let old = json!({"name":"old","kind":"log_fs","priority":0,"path":path_of_old});
+        for (sources, count, coverage, exit) in [
+            (json!([old, local]), 1, "partial", 3),
+            (json!([old]), 0, "unavailable", 1),
+        ] {
+            let config_text = json!({"version":1,"sources":sources}).to_string();
+            std::fs::write(&path, config_text).unwrap();
+            let top = d.run(&["errors", "top", "--sources", config], exit);
+            assert_eq!(top["coverage"], coverage, "{top}");
+            assert_eq!(top["groups"].as_array().unwrap().len(), count);
+            assert!(top["reasons"].to_string().contains("unsupported format"));
+        }
+    }
 }

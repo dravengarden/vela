@@ -288,12 +288,13 @@ impl Dense {
         for &n in all {
             let at = usize_of((n / 64).wrapping_sub(self.base))?;
             let word = self.words.get_mut(at).ok_or_else(invalid)?;
-            again |= u64::from(n == 0);
             let bit = 1 << (n % 64) as u32;
             again |= *word & bit;
             *word |= bit;
         }
-        check(again == 0)
+        // A zero sequence either fell outside the bitmap or set its
+        // first bit. Test that bit once for the entire chunk.
+        check(again == 0 && (self.base != 0 || self.words[0] & 1 == 0))
     }
     /// Check all selected sequences against authenticated, sorted runs.
     /// One word can straddle several gaps. Remove its covered bits in order.
@@ -1550,8 +1551,16 @@ impl Cursor {
         if !self.started || id != self.id {
             check(id == self.id + u64::from(self.started) && id <= self.expected.hi)?;
             self.series = if let Some(selected) = &self.selected {
-                let place = selected.series.binary_search_by_key(&id, |(id, _)| *id);
-                place.ok().map(|i| Arc::clone(&selected.series[i].1.series))
+                // A metric name often selects consecutive dictionary entries.
+                // Verify the ID at the predicted position before using it.
+                let entries = &selected.series;
+                let direct = entries.first().and_then(|(first, _)| {
+                    let i = usize::try_from(id.checked_sub(*first)?).ok()?;
+                    (entries.get(i)?.0 == id).then_some(i)
+                });
+                direct
+                    .or_else(|| entries.binary_search_by_key(&id, |(id, _)| *id).ok())
+                    .map(|i| Arc::clone(&entries[i].1.series))
             } else if let Some(parsed) = &self.cached_footer {
                 Some(parsed.series_at(usize_of(id)?, None)?)
             } else {

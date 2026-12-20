@@ -34,6 +34,16 @@ fn is_content(name: &str) -> bool {
         || name.starts_with("torn-")
 }
 
+/// Whether only another version writes a file of this name. One that was started
+/// with a stream of this format leaves such files in it.
+fn is_foreign(name: &str) -> bool {
+    name == "active.jsonl"
+        || name.starts_with("seg-")
+            && [".jsonl.zst", ".blocks", ".meta.json"]
+                .iter()
+                .any(|end| name.ends_with(end))
+}
+
 /// Refuse a stream of another format. A directory without any generation is a
 /// new stream, or none yet. Only reads.
 pub fn check_stream(dir: &Path) -> Result<(), FsError> {
@@ -43,10 +53,12 @@ pub fn check_stream(dir: &Path) -> Result<(), FsError> {
     };
     let mut has_content = false;
     for entry in entries {
-        if entry?.file_name().to_str().is_some_and(is_content) {
-            has_content = true;
-            break;
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if is_foreign(name) {
+            return Err(FsError::UnsupportedFormat(dir.to_path_buf()));
         }
+        has_content |= is_content(name);
     }
     if !has_content || has_format(dir)? {
         Ok(())
@@ -93,9 +105,9 @@ pub fn unsupported_stores(data_dir: &Path) -> Result<Vec<std::path::PathBuf>, Fs
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            // Opening it tells what else is wrong.
-            if let Err(FsError::UnsupportedFormat(dir)) = check_stream(&entry.path()) {
-                found.push(dir);
+            match check_stream(&entry.path()) {
+                Err(FsError::UnsupportedFormat(dir)) => found.push(dir),
+                checked => checked?,
             }
         }
     }

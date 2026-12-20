@@ -27,8 +27,10 @@ pub(super) fn read(
     versions: [&str; 2],
     from: u64,
     to: u64,
+    issues: &mut Vec<String>,
 ) -> Option<Releases> {
     let snap = jobs::scan(ctx, from, to, "vela_span_duration_seconds")?;
+    issues.extend(jobs::unsupported(&snap));
     let mut previous = BTreeMap::new();
     let mut sides = [Population::default(), Population::default()];
     let mut reasons = BTreeSet::new();

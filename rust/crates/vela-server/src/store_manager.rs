@@ -7250,6 +7250,16 @@ max_bytes = "256KiB"
             assert!(StreamManager::open(&cfg, None).is_err());
             fs::remove_dir_all(store).unwrap();
         }
+        // One of which nobody can tell the format.
+        fs::create_dir_all(logs.join("policy.json")).unwrap();
+        fs::write(logs.join("active-1.jsonl"), "{}\n").unwrap();
+        let mut before = Vec::new();
+        tree(&dir, &mut before);
+        assert!(StreamManager::open(&cfg, None).is_err());
+        let mut after = Vec::new();
+        tree(&dir, &mut after);
+        assert_eq!(after, before);
+        fs::remove_dir_all(&logs).unwrap();
         ingest(&StreamManager::open(&cfg, None).expect("the others are gone"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7484,9 +7494,9 @@ max_bytes = "256KiB"
             "uncertain interval must not be evictable"
         );
 
-        // R16#26 + R17#3: reconcile_dormant_indexless_segments deletes indexless .zst ONLY when
+        // R16#26 + R17#3: reconcile_dormant_indexless_segments deletes indexless segments ONLY when
         // byte-for-byte equivalent to active (or durably covered by pruned.json); non-equivalent
-        // and sole indexless .zst copies are preserved.
+        // and sole indexless copies are preserved.
         let sdir = dir.join("logs/dormant");
         {
             let mut st = vela_fs::LogFsStore::open(&sdir, None).expect("open store");
@@ -7509,18 +7519,15 @@ max_bytes = "256KiB"
                 &raw_copy,
             )
             .unwrap();
-            fs_security::atomic_write_private(
-                &sdir.join("seg-00000000000000000002.jsonl.zst"),
-                b"sole",
-            )
-            .unwrap();
+            fs_security::atomic_write_private(&sdir.join("seg-00000000000000000002.col"), b"sole")
+                .unwrap();
             fs_security::atomic_write_private(
                 &sdir.join("active-00000000000000000003.jsonl"),
                 &raw_copy,
             )
             .unwrap();
             fs_security::atomic_write_private(
-                &sdir.join("seg-00000000000000000003.jsonl.zst"),
+                &sdir.join("seg-00000000000000000003.col"),
                 b"mismatch",
             )
             .unwrap();
@@ -7528,8 +7535,8 @@ max_bytes = "256KiB"
         let lock = vela_fs::try_lock_stream_dir(&sdir).expect("lock");
         assert!(reconcile_dormant_indexless_segments(&sdir, &lock));
         assert!(!sdir.join("seg-00000000000000000001.col").exists());
-        assert!(sdir.join("seg-00000000000000000002.jsonl.zst").exists());
-        assert!(sdir.join("seg-00000000000000000003.jsonl.zst").exists());
+        assert!(sdir.join("seg-00000000000000000002.col").exists());
+        assert!(sdir.join("seg-00000000000000000003.col").exists());
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
     }

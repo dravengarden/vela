@@ -139,7 +139,7 @@ pub(super) fn run(
             .any(|&(lo, hi)| lo < q.range.from_ms || hi >= q.range.to_ms)
         {
             out.reasons.push(reason.into());
-            out.coverage = Coverage::Partial;
+            out.coverage = out.coverage.max(Coverage::Partial);
         }
     }
     let mut data = json!(out);

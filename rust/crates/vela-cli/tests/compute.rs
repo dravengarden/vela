@@ -801,8 +801,81 @@ fn streams_of_another_format_are_named_and_never_read() {
         exec(&count)["data"]["results"][0]["values"]["n"]["value"],
         2
     );
+    // A configured source can be a collection of streams too.
+    let sources = dir.0.join("sources.json");
+    let source = json!({"name":"s","kind":"log_fs","priority":0,"path":dir.0.join("data/logs")});
+    fs::write(
+        &sources,
+        json!({"version":1,"sources":[source]}).to_string(),
+    )
+    .unwrap();
+    let query: vela_core::protocol::QueryV1 = serde_json::from_value(count).unwrap();
+    let ctx = vela_query::QueryContext {
+        sources: Some(sources),
+        ..Default::default()
+    };
+    let answer = json!(vela_query::execute_local_query(&query, &ctx).unwrap());
+    assert_eq!(answer["coverage"], "partial");
+    assert!(answer["reasons"].to_string().contains("logs/old"));
+    assert_eq!(
+        answer["data"]["results"][0]["values"]["n"]["value"], 2,
+        "{answer}"
+    );
     assert_eq!(fs::read(old.join("active.jsonl")).unwrap(), before);
     assert_eq!(fs::read_dir(&old).unwrap().count(), 2);
+}
+
+/// Every operation that uses raw metrics says that it has none of them.
+#[test]
+fn raw_metrics_of_another_format_are_named_by_every_operation() {
+    use sha2::Digest as _;
+    let dir = Temp::new("raw-format");
+    let data = dir.0.join("data");
+    let mut store = LogFsStore::open(data.join("logs/api"), None).unwrap();
+    let def = Arc::new(Definition::service("api"));
+    let record = LogRecord {
+        received_unix_nano: 1_000_000_000,
+        ..LogRecord::default()
+    };
+    store.write(&record, Some(&def)).unwrap();
+    vela_core::LocalSink::flush(&mut store).unwrap();
+    drop(store);
+    let raw = data.join(vela_fs::raw::ROOT);
+    fs::create_dir_all(&raw).unwrap();
+    let manifest = br#"{"version":1}"#;
+    let digest: [u8; 32] = sha2::Sha256::digest(manifest).into();
+    fs::write(raw.join("manifest-1"), manifest).unwrap();
+    fs::write(
+        raw.join("CURRENT"),
+        serde_json::to_vec(&(1, digest)).unwrap(),
+    )
+    .unwrap();
+    let ctx = vela_query::QueryContext {
+        data_dir: Some(data),
+        jobs: vec![
+            serde_json::from_value(json!({"id":"j","service":"api",
+            "expected_interval_ms":1000,"max_stale_ms":1000}))
+            .unwrap(),
+        ],
+        ..Default::default()
+    };
+    for (operation, coverage) in [
+        (json!({"op":"metrics","query":"up"}), "unavailable"),
+        (json!({"op":"job","id":"j"}), "unavailable"),
+        (json!({"op":"status"}), "partial"),
+        (
+            json!({"op":"perf.compare","service":"api","release":"b","against":"a"}),
+            "unavailable",
+        ),
+    ] {
+        let query = json!({"v":1,"range":{"from_ms":0,"to_ms":9000},"operation":operation});
+        let query: vela_core::protocol::QueryV1 = serde_json::from_value(query).unwrap();
+        let answer = json!(vela_query::execute_local_query(&query, &ctx).unwrap());
+        assert_eq!(answer["coverage"], coverage, "{answer}");
+        // A target passes only the first reason on.
+        let first = answer["reasons"][0].as_str().unwrap_or_default();
+        assert!(first.contains("unsupported format"), "{answer}");
+    }
 }
 
 #[test]

@@ -352,6 +352,12 @@ pub fn emit_metrics_paced(
             )));
         }
     }
+    // Before an interval is marked as incomplete for it.
+    for input in inputs {
+        if let Err(err @ FsError::UnsupportedFormat(_)) = crate::check_stream(input) {
+            return Err(err);
+        }
+    }
     fs_security::ensure_private_dir(out)?;
     let lock = fs_security::open_private_file_rw(&out.join(LOCK_FILE), true)?;
     match lock.try_lock() {

@@ -88,6 +88,12 @@ pub(super) fn scan(
     Some(snap)
 }
 
+/// That the store has another format, if so.
+pub(super) fn unsupported(snap: &vela_fs::raw::Snapshot) -> Option<String> {
+    let mut reasons = snap.reasons.iter();
+    reasons.find(|r| r.contains(vela_fs::UNSUPPORTED)).cloned()
+}
+
 fn number(s: &Sample) -> Option<f64> {
     match s.value {
         SampleValue::Int(i) => Some(i as f64),
@@ -101,6 +107,8 @@ pub(super) struct Observations {
     pub probes: BTreeMap<(String, String), (u64, bool)>,
     jobs: BTreeMap<String, Tick>,
     coverage: Option<Coverage>,
+    /// That the store of raw metrics has another format.
+    pub unsupported: Option<String>,
 }
 #[derive(Default)]
 struct Tick {
@@ -131,6 +139,7 @@ impl Observations {
                 out.coverage
                     .map_or(snapshot.coverage, |c| c.max(snapshot.coverage)),
             );
+            out.unsupported = out.unsupported.or_else(|| unsupported(&snapshot));
             for record in snapshot.records {
                 let s = record.sample;
                 let Some(value) = number(&s) else { continue };
@@ -230,7 +239,7 @@ pub(super) fn execute(
         "schedule_lag_ms":last.map(|t|now.saturating_sub(t).saturating_sub(j.expected_interval_ms)),
         "completions_total":tick.and_then(|t|t.completions.as_ref()),"failures_total":tick.and_then(|t|t.failures.as_ref())}),
         obs.coverage(),
-        vec![],
+        obs.unsupported.into_iter().collect(),
         false,
         None,
     )

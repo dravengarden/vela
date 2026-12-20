@@ -236,7 +236,10 @@ impl Query {
                 live.metric_gap(&self.id, end);
                 let (coverage, reason) = match other {
                     Err(e) => (Coverage::Partial, e.code),
-                    Ok(_) => (Coverage::Unavailable, "raw_unavailable"),
+                    Ok((snap, _)) => {
+                        result.reasons.extend(snap.reasons);
+                        (Coverage::Unavailable, "raw_unavailable")
+                    }
                 };
                 result.coverage = coverage;
                 result.reasons.insert(reason.into());

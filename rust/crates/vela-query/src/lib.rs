@@ -995,7 +995,14 @@ fn log_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
                     if source.kind == "log_fs"
                         && let Some(dir) = source.path.map(PathBuf::from).filter(|d| d.is_dir())
                     {
-                        dirs.push(dir);
+                        // A collection of streams, or one.
+                        match vela_fs::visit_log_streams(&dir, None, |d| {
+                            dirs.push(d.to_owned());
+                            Ok(Vec::new())
+                        }) {
+                            Ok(issues) => reasons.extend(issues),
+                            Err(e) => reasons.push(format!("source_error:{}:{e}", source.name)),
+                        }
                     } else {
                         reasons.push(format!("unsupported_or_missing_source:{}", source.name));
                     }
@@ -1438,7 +1445,8 @@ fn exec_local_promql(
                     "sources_tried": [vela_fs::raw::ROOT],
                 }),
                 Coverage::Unavailable,
-                [vec!["raw_unavailable".into()], snap.reasons].concat(),
+                // A target only passes the first one on.
+                [snap.reasons, vec!["raw_unavailable".into()]].concat(),
                 false,
                 Some(DataAuthority::Metered),
             ));
@@ -1684,6 +1692,7 @@ fn exec_local_status(
 
     let window_ms = inc_to.saturating_sub(inc_from) + 1;
     let obs = jobs::Observations::read(ctx, inc_from, inc_to);
+    reasons.extend(obs.unsupported.clone());
     let mut failed = BTreeSet::new();
     for ((svc, _), (ts, ok)) in &obs.probes {
         if service_filter.is_some_and(|f| f != svc) {
@@ -2370,14 +2379,25 @@ fn exec_local_perf_compare(
     inc_from: u64,
     inc_to: u64,
 ) -> LocalExecTuple {
-    let red = perf::read(ctx, service, [release, against], inc_from, inc_to);
-    let (dirs, mut reasons) = if red.is_none() {
-        resolve_trace_dirs(ctx)
-    } else {
-        (vec![], vec![])
-    };
-    let (groups, group_coverage, _, group_truncated, _) =
+    let mut reasons = Vec::new();
+    let versions = [release, against];
+    let red = perf::read(ctx, service, versions, inc_from, inc_to, &mut reasons);
+    let mut dirs = Vec::new();
+    if red.is_none() {
+        let (found, issues) = resolve_trace_dirs(ctx);
+        dirs = found;
+        reasons.extend(issues);
+    }
+    let (groups, mut group_coverage, group_reasons, group_truncated, _) =
         exec_local_errors_compare(ctx, Some(service), release, against, 20, inc_from, inc_to);
+    for reason in group_reasons {
+        if reason.contains(vela_fs::UNSUPPORTED) {
+            group_coverage = group_coverage.max(Coverage::Partial);
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+    }
     let mut incomparable_reasons = Vec::new();
     if red.is_none() && dirs.is_empty() {
         incomparable_reasons.push("missing_trace_streams".to_owned());

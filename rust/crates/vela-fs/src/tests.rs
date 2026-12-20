@@ -379,6 +379,25 @@ fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
         assert_refused(&tmp.0);
     }
 
+    // An older version that was started with a store of this format.
+    for name in [
+        "active.jsonl",
+        "seg-00000000000000000002.jsonl.zst",
+        "seg-00000000000000000002.blocks",
+    ] {
+        let tmp = TempDir::new("foreign");
+        sealed(&tmp.0, 1, &[line.trim().to_owned()]);
+        check_stream(&tmp.0).unwrap();
+        fs::write(tmp.0.join(name), &line).unwrap();
+        assert_refused(&tmp.0);
+        // Metrics of it would be incomplete without a word.
+        let out = tmp.0.with_extension("out");
+        let inputs = [tmp.0.clone()];
+        let emitted = emit_metrics(&inputs, &out, &metric_job("m"), T0, None, None);
+        assert!(matches!(emitted, Err(FsError::UnsupportedFormat(_))));
+        assert!(!out.exists());
+    }
+
     // The name of a segment is not taken from its index.
     let tmp = TempDir::new("hostile");
     let dir = &tmp.0;

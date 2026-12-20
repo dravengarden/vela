@@ -194,6 +194,7 @@ for the same block. Replay and `--verify` read full blocks/generations.
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::constant_text_filters_agree_with_raw_lines`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::a_damaged_identifier_column_reports_the_same_gap_for_equality`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::projection_refuses_bodies_without_their_column`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
 - Verified-by: `test:rust/crates/vela-core/src/record.rs::intact_records_are_those_that_decode`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::damage_in_a_skipped_block_does_not_change_a_complete_answer`

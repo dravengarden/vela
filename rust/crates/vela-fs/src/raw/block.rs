@@ -539,7 +539,9 @@ fn index(
     let mut prev = None;
     let mut bytes = vec![];
     let mut checker = Checker::new();
-    let mut cache_ok = build_cache && postings && u32::try_from(n).is_ok();
+    // A larger dictionary cannot be cached, and its length is not checked yet.
+    let least = size_of::<cache::DictMeta>() + identities::parsed_bytes(0);
+    let mut cache_ok = build_cache && postings && n <= (cache::MAX_ENTRY_BYTES / least) as u64;
     let mut cache_dict_bytes = Vec::new();
     let mut cache_dict = Vec::new();
     let mut string_labels = true;
@@ -1428,10 +1430,11 @@ impl Cursor {
                     Part::Rows(rows)
                 }),
                 _ => {
-                    let is_exp = self
-                        .selected
-                        .as_ref()
-                        .is_some_and(|s| s.exponential.has(self.id));
+                    let is_exp = match (&self.series, &self.selected) {
+                        (Some(series), _) => matches!(series.kind, Kind::Exponential(_)),
+                        (None, Some(s)) => s.exponential.has(self.id),
+                        (None, None) => false,
+                    };
                     clb4::skip(&mut b, n, is_exp)?;
                     None
                 }

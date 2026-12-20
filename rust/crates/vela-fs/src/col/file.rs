@@ -125,6 +125,11 @@ impl Parts {
     pub(crate) fn has(&self, id: ColumnId) -> bool {
         self.columns.binary_search_by_key(&id, |c| c.0).is_ok()
     }
+    /// A directory that lost a column.
+    #[cfg(test)]
+    pub(crate) fn forget(&mut self, part: Part) {
+        self.columns.retain(|column| column.0.0 != part);
+    }
     #[cfg(test)]
     pub(crate) fn holds(&self, kind: super::index::Kind) -> bool {
         self.filters[kind as usize].is_some()

@@ -3,8 +3,8 @@
 
 use super::Data;
 use super::{
-    BTreeMap, BTreeSet, Block, Blocks, Cells, Decoded, Definitions, Footer, IgnoreCase, NO_SERVICE,
-    Part, QuerySpec, Reader, SPAN, definitions, io, search, searchable,
+    BTreeMap, BTreeSet, Block, Blocks, Cells, Column, ColumnId, Decoded, Definitions, Footer,
+    IgnoreCase, NO_SERVICE, Part, QuerySpec, Reader, SPAN, definitions, io, search, searchable,
 };
 use crate::col::file::Selection;
 use crate::{AggregateSpec, GroupKey, Observed};
@@ -57,11 +57,9 @@ impl<T> Projection<'_, T> {
             if matches!(self, Self::Aggregate(..)) || needle.is_empty() || !searchable(footer) {
                 return Ok(Projected::Lines);
             }
-            let columns = reader.columns(footer, number, |(part, name)| match part {
+            let mut columns = reader.columns(footer, number, |(part, name)| match part {
                 Part::Attribute => !footer.names[name as usize].span,
                 Part::BodyPlace
-                | Part::Body
-                | Part::SevereBody
                 | Part::Span
                 | Part::Event
                 | Part::Compact
@@ -69,6 +67,7 @@ impl<T> Projection<'_, T> {
                 | Part::Rest => true,
                 _ => false,
             })?;
+            all_bodies(reader, footer, number, &mut columns)?;
             let block = Block {
                 columns,
                 rows: parts.rows,
@@ -133,7 +132,7 @@ impl<T> Projection<'_, T> {
         let rest = names
             .iter()
             .any(|&name| !parts.has((Part::Attribute, name)));
-        let columns = reader.columns(footer, number, |(part, name)| match part {
+        let mut columns = reader.columns(footer, number, |(part, name)| match part {
             Part::Time => time,
             Part::Severity | Part::SeverityText => {
                 tests.is_none() || spec.min_level.is_some() || matches!(self, Self::Aggregate(..))
@@ -141,11 +140,12 @@ impl<T> Projection<'_, T> {
             Part::Definition | Part::Event | Part::Compact => tests.is_none(),
             Part::Span => fields.contains("span_id"),
             Part::Trace | Part::ServiceId => tests.is_none() && spec.filter.is_some(),
-            Part::BodyPlace | Part::Body | Part::SevereBody => message,
+            Part::BodyPlace => message,
             Part::Attribute => names.contains(&name),
             Part::Rest => rest,
             _ => false,
         })?;
+        all_bodies(reader, footer, number, &mut columns)?;
         let block = Block {
             columns,
             rows: parts.rows,
@@ -174,6 +174,18 @@ impl<T> Projection<'_, T> {
             }),
         })
     }
+}
+
+/// Add the bodies of all rows if their places were read. A body column that
+/// is missing is damage.
+fn all_bodies(
+    reader: &mut Reader,
+    footer: &Footer,
+    number: usize,
+    columns: &mut Vec<(ColumnId, Column)>,
+) -> io::Result<()> {
+    let rows: Vec<_> = (0..footer.blocks[number].1.rows as u32).collect();
+    reader.add_bodies(footer, number, &rows, |_| Ok(()), columns)
 }
 
 impl Block {

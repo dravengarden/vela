@@ -2125,7 +2125,17 @@ fn metric_journal_live_restart_and_recompute() {
     metric_fixture(&dir, base, &stream, None);
     let config = metric_config(&dir);
     for end in [base + 350, base + 1450] {
-        let manager = vela_server::StreamManager::open(&config, None).unwrap();
+        // A process that another test starts holds a copy of the released
+        // lock until it executes its program.
+        let mut opened = vela_server::StreamManager::open(&config, None);
+        for _ in 0..200 {
+            if !matches!(&opened, Err(e) if e.contains("already owned")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            opened = vela_server::StreamManager::open(&config, None);
+        }
+        let manager = opened.unwrap();
         std::thread::sleep(std::time::Duration::from_millis(
             end.saturating_sub(vela_fs::now_epoch_ms()),
         ));

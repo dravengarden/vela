@@ -606,3 +606,51 @@ fn projection_checks_the_columns_that_decide_the_answer() {
         fs::write(&seg, &intact).unwrap();
     }
 }
+
+/// Reading fewer columns must not turn a missing one into an empty one.
+#[test]
+fn projection_refuses_bodies_without_their_column() {
+    use crate::compute::columns::rows::{Projected, Projection};
+    let tmp = TempDir::new("col-no-bodies");
+    let dir = &tmp.0;
+    let mut records = rows_lines((0..600).map(|i| {
+        let mut row = rec(i, T0);
+        row.id = None;
+        row.code = None;
+        row
+    }));
+    for i in 0..100 {
+        records.push(leveled(i, Some(17), Some("ERROR"), Some("failed")));
+    }
+    sealed(dir, 1, &records);
+    let mut blocks = crate::blocks::Blocks::open(dir, 1, None)
+        .unwrap()
+        .blocks
+        .unwrap();
+    let mut reader = blocks.open_columns().unwrap();
+    let contains = QuerySpec {
+        contains: Some("absent".into()),
+        ..everything_spec()
+    };
+    let filter = QuerySpec {
+        filter: Some(vela_core::Filter::parse("msg = \"absent\"").unwrap()),
+        ..everything_spec()
+    };
+    for (part, works) in [
+        (None, true),
+        (Some(Part::SevereBody), false),
+        (Some(Part::Body), false),
+    ] {
+        if let Some(part) = part {
+            let blocks = std::sync::Arc::get_mut(&mut blocks).unwrap();
+            let footer = std::sync::Arc::get_mut(&mut blocks.columns).unwrap();
+            assert!(footer.blocks[0].1.has((part, 0)));
+            footer.blocks[0].1.forget(part);
+        }
+        for spec in [&contains, &filter] {
+            let read = Projection::<()>::Query(spec).read(&blocks, &mut reader, 0, |_| ());
+            let read = read.map(|read| matches!(read, Projected::Selected(_)));
+            assert_eq!(read.ok(), works.then_some(true), "{part:?}");
+        }
+    }
+}

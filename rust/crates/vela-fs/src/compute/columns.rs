@@ -485,7 +485,11 @@ impl Block {
         {
             return false;
         }
-
+        if let Some(Column::Texts(_, texts)) = self.column((Part::SeverityText, 0)) {
+            let all = &texts.distinct;
+            return all.ascii().is_some()
+                || (0..all.len()).all(|i| std::str::from_utf8(all.get(i)).is_ok());
+        }
         true
     }
 
@@ -1290,6 +1294,27 @@ impl<'a> Columnar<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_severity_that_is_not_text_is_left_to_the_lines() {
+        for (text, valid) in [
+            (&b"warn"[..], true),
+            ("é".as_bytes(), true),
+            (b"\xff", false),
+        ] {
+            let mut out = crate::col::pack::Sink::default();
+            crate::col::text::texts(&mut out, &[text, b"error"]);
+            let streams = out.into_streams();
+            let mut input = crate::col::pack::Source::new(&streams).unwrap();
+            let texts = crate::col::text::read_texts(&mut input, 2).unwrap();
+            let block = Block {
+                columns: vec![((Part::SeverityText, 0), Column::Texts(Places::All, texts))],
+                rows: 2,
+                first_ms: 0,
+            };
+            assert_eq!(block.valid(&Definitions::default()), valid);
+        }
+    }
 
     #[test]
     fn groups_are_the_combinations_in_the_order_of_their_first_rows() {

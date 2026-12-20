@@ -5328,3 +5328,95 @@ fn batch_times_match_individual_timestamps_and_reject_bad_runs() {
     overflow.extend_from_slice(&good[5..]);
     assert!(read(&overflow).is_err());
 }
+
+#[test]
+fn unfiltered_parts_pass_over_exponential_histograms_out_of_range() {
+    let tmp = Temp::new();
+    let histogram = |t| {
+        let mut s = sample(
+            t,
+            V::Exponential(Box::new(vela_core::ExpHistogram {
+                count: 4,
+                scale: 1,
+                zero_count: 1,
+                zero_threshold: 0.,
+                sum: 2.,
+                min: 0.,
+                max: 1.,
+                positive: vela_core::Buckets {
+                    offset: 4,
+                    bucket_counts: vec![1, 2],
+                },
+                negative: vela_core::Buckets::default(),
+            })),
+        );
+        let series = Arc::make_mut(&mut s.series);
+        series.kind = Kind::Exponential(Temporality::Delta);
+        // Before the other series, in the same group.
+        series.name = "a".into();
+        s
+    };
+    let samples = [histogram(10), histogram(11), point(100), point(101)];
+    let rows = samples.into_iter().zip(1..);
+    let rows = rows.map(|(sample, sequence)| Record { sequence, sample });
+    let frame = block_of(&tmp.0, 1, 1, 0, rows.collect());
+    let path = tmp.0.join(frame.name());
+    let view = block::View::open(
+        &path,
+        File::open(&path).unwrap(),
+        &frame,
+        false,
+        true,
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    // After an error it would go on without end.
+    let parts: Vec<_> = view.parts(&frame, 50, 150).unwrap().take(2).collect();
+    assert_eq!(parts.len(), 1);
+    assert!(parts.iter().all(Result::is_ok));
+}
+
+#[test]
+fn a_forged_dictionary_length_is_damage_and_not_an_allocation() {
+    let tmp = Temp::new();
+    let rows = [point(10), point(11)].into_iter().zip(1..);
+    let rows = rows.map(|(sample, sequence)| Record { sequence, sample });
+    let mut f = block_of(&tmp.0, 1, 1, 0, rows.collect());
+    let path = tmp.0.join(f.name());
+    let original = fs::read(&path).unwrap();
+    let trailer = original.len() - 24;
+    let offset = u64::from_le_bytes(original[trailer..trailer + 8].try_into().unwrap()) as usize;
+    let data = zstd::bulk::decompress(&original[offset..trailer], MAX_FRAME).unwrap();
+    let mut rest = data.as_slice();
+    let mut bounds = [0; 5].map(|_: u64| codec::get(&mut rest).unwrap());
+    codec::get(&mut rest).unwrap();
+    f.count = 1 << 30;
+    f.last = f.first + f.count - 1;
+    for bound in &mut bounds {
+        if *bound == 2 {
+            *bound = f.count;
+        }
+    }
+    let mut footer = vec![];
+    for x in bounds.into_iter().chain([f.count]) {
+        codec::put(x, &mut footer);
+    }
+    footer.extend(rest);
+    let mut bytes = original[..offset].to_vec();
+    let z = zstd::bulk::compress(&footer, 1).unwrap();
+    bytes.extend(&z);
+    for x in [offset, z.len(), footer.len()] {
+        bytes.extend((x as u64).to_le_bytes());
+    }
+    f.len = bytes.len() as u64;
+    f.digest = Sha256::new()
+        .chain_update(&bytes[..8])
+        .chain_update(&bytes[offset..])
+        .finalize()
+        .into();
+    fs::write(&path, bytes).unwrap();
+    let file = File::open(&path).unwrap();
+    let view = block::View::open(&path, file, &f, false, true, None, |_, _| {});
+    assert_eq!(view.err().unwrap().kind(), io::ErrorKind::InvalidData);
+}

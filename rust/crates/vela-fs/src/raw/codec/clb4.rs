@@ -40,6 +40,8 @@ pub(in crate::raw) struct BatchEntry {
 #[derive(Default)]
 pub(in crate::raw) struct Keys {
     pub sequence: Vec<u64>,
+    /// Strict event order survives any shift, but ties need fresh sequence checks.
+    ordered: bool,
     pub event: Vec<u64>,
     /// In place of event for strictly increasing numeric columns.
     pub stride: Option<Stride>,
@@ -258,28 +260,15 @@ fn encode_const_or_dod_u64(vals: &[u64], out: &mut Vec<u8>) {
     }
 }
 
-fn decode_const_or_dod_u64(
-    b: &mut &[u8],
-    n: usize,
-    need: bool,
-    out: &mut Vec<u64>,
-) -> io::Result<()> {
+fn decode_const_or_dod_u64(b: &mut &[u8], n: usize, out: &mut Vec<u64>) -> io::Result<()> {
     match byte(b)? {
         0 => {
             let v = get(b)?;
-            if need {
-                out.clear();
-                out.resize(n, v);
-            }
+            out.clear();
+            out.resize(n, v);
             Ok(())
         }
-        1 => {
-            if need {
-                decode_dod_u64(b, n, out)
-            } else {
-                skip_numbers(b, n)
-            }
-        }
+        1 => decode_dod_u64(b, n, out),
         _ => Err(invalid()),
     }
 }
@@ -744,8 +733,36 @@ pub(in crate::raw) fn decode_batch_table(
     let mut recvs = Vec::with_capacity(count);
     let mut events = Vec::with_capacity(count);
     decode_dod_u64(b, count, &mut seqs)?;
+    let scaled = byte(b)?;
+    if scaled > 1 {
+        return Err(invalid());
+    }
     decode_dod_u64(b, count, &mut recvs)?;
-    decode_dod_u64(b, count, &mut events)?;
+    if scaled == 1 {
+        for x in &mut recvs {
+            *x = x.checked_mul(1_000_000).ok_or_else(invalid)?;
+        }
+    }
+    let runs = usize::try_from(get(b)?).map_err(|_| invalid())?;
+    if runs == 0 {
+        decode_dod_u64(b, count, &mut events)?;
+    } else {
+        if runs > count {
+            return Err(invalid());
+        }
+        let mut times = Vec::new();
+        decode_stride_u64(b, runs, &mut times)?;
+        for time in times {
+            let n = usize::try_from(get(b)?).map_err(|_| invalid())?;
+            if n == 0 || n > count - events.len() {
+                return Err(invalid());
+            }
+            events.resize(events.len() + n, time);
+        }
+        if events.len() != count {
+            return Err(invalid());
+        }
+    }
     out.reserve(count);
     for i in 0..count {
         out.push(BatchEntry {
@@ -767,6 +784,7 @@ pub(in crate::raw) fn encode_group(chunks: &[(u64, Vec<Record>)]) -> Vec<u8> {
     //    series' fixed-interval `event_ns` in O(1) stride bytes.
     let mut pair_counts: Map<(u64, u64), (u32, u64)> = Map::default();
     let mut recv_counts: Map<u64, (u32, u64, u64)> = Map::default();
+    let mut single = true;
     for (_, rows) in chunks {
         for run in rows.chunk_by(|a, b| a.sample.received_ns == b.sample.received_ns) {
             let first = &run[0];
@@ -778,24 +796,27 @@ pub(in crate::raw) fn encode_group(chunks: &[(u64, Vec<Record>)]) -> Vec<u8> {
             *count += run.len() as u32;
             for r in run {
                 *seq = (*seq).min(r.sequence);
+                single &= *event == r.sample.event_ns;
                 *event = (*event).min(r.sample.event_ns);
             }
         }
     }
     // Once the number of distinct pairs exceeds the threshold, no
     // subsequent row can change the choice of table.
-    'pairs: for (_, rows) in chunks {
-        for r in rows {
-            let key = (r.sample.received_ns, r.sample.event_ns);
-            let (count, seq) = pair_counts.entry(key).or_insert((0, r.sequence));
-            *count += 1;
-            *seq = (*seq).min(r.sequence);
-            if pair_counts.len() > recv_counts.len().saturating_mul(2) {
-                break 'pairs;
+    if !single {
+        'pairs: for (_, rows) in chunks {
+            for r in rows {
+                let key = (r.sample.received_ns, r.sample.event_ns);
+                let (count, seq) = pair_counts.entry(key).or_insert((0, r.sequence));
+                *count += 1;
+                *seq = (*seq).min(r.sequence);
+                if pair_counts.len() > recv_counts.len().saturating_mul(2) {
+                    break 'pairs;
+                }
             }
         }
     }
-    let use_recv_only = pair_counts.len() > recv_counts.len().saturating_mul(2);
+    let use_recv_only = single || pair_counts.len() > recv_counts.len().saturating_mul(2);
     let mut batches: Vec<BatchEntry> = if use_recv_only {
         recv_counts
             .into_iter()
@@ -840,11 +861,32 @@ pub(in crate::raw) fn encode_group(chunks: &[(u64, Vec<Record>)]) -> Vec<u8> {
     put(batches.len() as u64, &mut out);
     if !batches.is_empty() {
         let seqs: Vec<u64> = batches.iter().map(|e| e.seq_base).collect();
-        let recvs: Vec<u64> = batches.iter().map(|e| e.received_ns).collect();
+        let mut recvs: Vec<u64> = batches.iter().map(|e| e.received_ns).collect();
         let events: Vec<u64> = batches.iter().map(|e| e.common_event_ns).collect();
         encode_dod_u64(&seqs, &mut out);
+        // Preserve nanoseconds if any receive time needs them.
+        let scaled = recvs.iter().all(|x| x.is_multiple_of(1_000_000));
+        out.push(u8::from(scaled));
+        if scaled {
+            for x in &mut recvs {
+                *x /= 1_000_000;
+            }
+        }
         encode_dod_u64(&recvs, &mut out);
-        encode_dod_u64(&events, &mut out);
+        // A scrape across many targets often repeats the same timestamp.
+        let runs = events.chunk_by(|a, b| a == b);
+        let count = runs.clone().count();
+        if count <= events.len() / 2 {
+            put(count as u64, &mut out);
+            let times: Vec<_> = runs.clone().map(|run| run[0]).collect();
+            encode_stride_u64(&times, &mut out);
+            for run in runs {
+                put(run.len() as u64, &mut out);
+            }
+        } else {
+            put(0, &mut out);
+            encode_dod_u64(&events, &mut out);
+        }
     }
 
     // Write chunk count and each encoded chunk.
@@ -852,8 +894,11 @@ pub(in crate::raw) fn encode_group(chunks: &[(u64, Vec<Record>)]) -> Vec<u8> {
     let mut scratch_a = Vec::new();
     let mut scratch_b = Vec::new();
     let mut scratch_c = Vec::new();
+    let mut previous: &[Record] = &[];
     for (series_id, rows) in chunks {
         encode_chunk(
+            previous,
+            single,
             *series_id,
             rows,
             &batches,
@@ -864,6 +909,7 @@ pub(in crate::raw) fn encode_group(chunks: &[(u64, Vec<Record>)]) -> Vec<u8> {
             &mut scratch_c,
             &mut out,
         );
+        previous = rows;
     }
     out
 }
@@ -907,8 +953,27 @@ fn batch_runs(
     Some(())
 }
 
+/// In an ordered export each series often occupies the same slot in
+/// every scrape. Compare all three columns before sharing the clocks.
+fn shift(previous: &[Record], rows: &[Record]) -> Option<u64> {
+    if previous.len() != rows.len() || rows.len() < 2 {
+        return None;
+    }
+    let delta = rows[0].sequence.wrapping_sub(previous[0].sequence);
+    rows.iter()
+        .zip(previous)
+        .all(|(r, p)| {
+            r.sequence.wrapping_sub(p.sequence) == delta
+                && r.sample.received_ns == p.sample.received_ns
+                && r.sample.event_ns == p.sample.event_ns
+        })
+        .then_some(delta)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_chunk(
+    previous: &[Record],
+    single: bool,
     series_id: u64,
     rows: &[Record],
     batches: &[BatchEntry],
@@ -927,10 +992,16 @@ fn encode_chunk(
     //   2 => shared-batch with signed DoD event_ns offset
     //   3 => shared-batch (received_ns + seq_base) with direct stride/DoD event_ns
     //   4 => runs with a common sequence step and direct stride/DoD event_ns
+    //   5 => both clocks of the previous chunk, with a sequence offset
     //   0 => direct DoD fallback
     let mut use_mode = 0u8;
     let start = out.len();
-    if exact_batch.is_empty()
+    if let Some(delta) = shift(previous, rows) {
+        use_mode = 5;
+        out.push(5);
+        put(zig(delta.cast_signed()), out);
+    } else if !single
+        && exact_batch.is_empty()
         && !batches.is_empty()
         && rows.len() >= 4
         && batch_runs(rows, batches, recv_batch, out).is_some()
@@ -943,12 +1014,17 @@ fn encode_chunk(
         out.truncate(start);
     }
     if use_mode == 0 && !batches.is_empty() {
-        let mut all_exact = !exact_batch.is_empty();
+        let mut all_exact = single || !exact_batch.is_empty();
         if all_exact {
             buf_u64_a.clear();
             buf_u64_b.clear();
             for r in rows {
-                if let Some(&bid) = exact_batch.get(&(r.sample.received_ns, r.sample.event_ns))
+                let batch = if single {
+                    recv_batch.get(&r.sample.received_ns)
+                } else {
+                    exact_batch.get(&(r.sample.received_ns, r.sample.event_ns))
+                };
+                if let Some(&bid) = batch
                     && let Some(slot) = r.sequence.checked_sub(batches[bid as usize].seq_base)
                 {
                     buf_u64_a.push(u64::from(bid));
@@ -1344,16 +1420,13 @@ fn decode_batch_runs(
     b: &mut &[u8],
     batches: &[BatchEntry],
     n: usize,
-    need_received: bool,
     keys: &mut Keys,
 ) -> io::Result<()> {
     let step = get(b)?;
     keys.sequence.clear();
     keys.sequence.reserve(n);
     keys.received.clear();
-    if need_received {
-        keys.received.reserve(n);
-    }
+    keys.received.reserve(n);
     let (mut bid, mut slot) = (0u64, 0u64);
     while keys.sequence.len() < n {
         bid = bid.wrapping_add(unzig(get(b)?).cast_unsigned());
@@ -1370,21 +1443,20 @@ fn decode_batch_runs(
         first.checked_add(span).ok_or_else(invalid)?;
         keys.sequence
             .extend((0..len as u64).map(|i| first + i * step));
-        if need_received {
-            keys.received.resize(keys.sequence.len(), entry.received_ns);
-        }
+        keys.received.resize(keys.sequence.len(), entry.received_ns);
     }
     Ok(())
 }
 
-/// Decode chunk keys (`sequence`, `event`, and optionally `received`).
+/// Keep both clocks: the next chunk may share them even if this one
+/// was skipped. Expand deferred timestamps when full records need them.
 /// Leaves `b` positioned at `col_flags`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::raw) fn keys(
     b: &mut &[u8],
     batches: &[BatchEntry],
     remaining: u64,
-    need_received: bool,
+    expand_event: bool,
     keys: &mut Keys,
     scratch_a: &mut Vec<u64>,
     scratch_b: &mut Vec<u64>,
@@ -1394,18 +1466,31 @@ pub(in crate::raw) fn keys(
     if n == 0 || n > MAX_CHUNK_ROWS || n as u64 > remaining {
         return Err(invalid());
     }
+    let mode = byte(b)?;
+    if mode == 5 {
+        if keys.sequence.len() != n {
+            return Err(invalid());
+        }
+        let delta = unzig(get(b)?).cast_unsigned();
+        for seq in &mut keys.sequence {
+            *seq = seq.wrapping_add(delta);
+        }
+        if expand_event && let Some(stride) = keys.stride.take() {
+            keys.event = stride.times(0..n);
+        }
+        return Ok(keys.ordered);
+    }
     keys.stride = None;
     let mut ordered = false;
-    let mode = byte(b)?;
     match mode {
         0 => {
             decode_dod_u64(b, n, &mut keys.sequence)?;
             decode_dod_u64(b, n, &mut keys.event)?;
-            decode_const_or_dod_u64(b, n, need_received, &mut keys.received)?;
+            decode_const_or_dod_u64(b, n, &mut keys.received)?;
         }
         1..=4 => {
             if mode == 4 {
-                decode_batch_runs(b, batches, n, need_received, keys)?;
+                decode_batch_runs(b, batches, n, keys)?;
             } else {
                 decode_stride_u64(b, n, scratch_a)?;
                 decode_stride_u64(b, n, scratch_b)?;
@@ -1413,7 +1498,7 @@ pub(in crate::raw) fn keys(
             if mode == 2 {
                 decode_dod_i64(b, n, scratch_i64)?;
             } else if mode >= 3 {
-                if !need_received
+                if !expand_event
                     && let Some((&1, mut rest)) = b.split_first()
                     && let Some(stride) =
                         Stride::new(get(&mut rest)?, unzig(get(&mut rest)?).cast_unsigned(), n)
@@ -1426,53 +1511,40 @@ pub(in crate::raw) fn keys(
                     ordered = decode_stride_u64(b, n, &mut keys.event)?;
                 }
             }
-            if mode == 4 {
-                return Ok(ordered);
-            }
-            keys.sequence.clear();
-            keys.sequence.reserve(n);
-            if mode == 3 && !need_received {
-                for (&bid, &slot) in scratch_a.iter().zip(scratch_b.iter()) {
-                    let index = usize::try_from(bid).map_err(|_| invalid())?;
-                    let entry = batches.get(index).ok_or_else(invalid)?;
-                    keys.sequence
-                        .push(entry.seq_base.checked_add(slot).ok_or_else(invalid)?);
+            if mode != 4 {
+                keys.sequence.clear();
+                keys.sequence.reserve(n);
+                if mode != 3 {
+                    keys.event.clear();
+                    keys.event.reserve(n);
                 }
-                return Ok(ordered);
-            }
-            if mode != 3 {
-                keys.event.clear();
-                keys.event.reserve(n);
-            }
-            if need_received {
                 keys.received.clear();
                 keys.received.reserve(n);
-            }
-            for i in 0..n {
-                let bid = usize::try_from(scratch_a[i]).map_err(|_| invalid())?;
-                let entry = *batches.get(bid).ok_or_else(invalid)?;
-                let seq = entry
-                    .seq_base
-                    .checked_add(scratch_b[i])
-                    .ok_or_else(invalid)?;
-                keys.sequence.push(seq);
-                if mode == 1 {
-                    keys.event.push(entry.common_event_ns);
-                } else if mode == 2 {
-                    keys.event.push(
-                        entry
-                            .common_event_ns
-                            .wrapping_add(scratch_i64[i].cast_unsigned()),
-                    );
-                }
-                if need_received {
+                for i in 0..n {
+                    let bid = usize::try_from(scratch_a[i]).map_err(|_| invalid())?;
+                    let entry = *batches.get(bid).ok_or_else(invalid)?;
+                    let seq = entry
+                        .seq_base
+                        .checked_add(scratch_b[i])
+                        .ok_or_else(invalid)?;
+                    keys.sequence.push(seq);
+                    if mode == 1 {
+                        keys.event.push(entry.common_event_ns);
+                    } else if mode == 2 {
+                        keys.event.push(
+                            entry
+                                .common_event_ns
+                                .wrapping_add(scratch_i64[i].cast_unsigned()),
+                        );
+                    }
                     keys.received.push(entry.received_ns);
                 }
             }
         }
         _ => return Err(invalid()),
     }
-    Ok(ordered)
+    keys.ordered = ordered || keys.event.windows(2).all(|w| w[0] < w[1]);
+    Ok(keys.ordered)
 }
 
 fn parse_col_flags(b: &mut &[u8]) -> io::Result<(u8, u8, u8)> {
@@ -1919,7 +1991,7 @@ pub(in crate::raw) fn distributions(
     Ok(true)
 }
 
-/// Decode full `Vec<Record>` from a `CLB4` chunk after `keys(..., need_received = true)`.
+/// Decode full `Vec<Record>` from a `CLB4` chunk after `keys(..., expand_event = true)`.
 pub(in crate::raw) fn records(
     b: &mut &[u8],
     keys: &Keys,

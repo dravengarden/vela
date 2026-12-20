@@ -5169,3 +5169,162 @@ fn cached_runs_match_random_sequences_and_do_not_replace_dictionary_checks() {
         }
     }
 }
+
+#[test]
+fn shared_clocks_match_full_keys_on_irregular_scrapes() {
+    use codec::clb4;
+    let mut state = 89u64;
+    let mut random = |n| {
+        state = crate::col::fuse::splitmix64(state);
+        state % n
+    };
+    for round in 0..128 {
+        let n = 10 + random(120);
+        let mut event = 10;
+        let mut rows = vec![];
+        for i in 0..n {
+            event += if round % 5 == 0 && i % 3 == 1 {
+                0
+            } else if round % 2 == 0 {
+                7
+            } else {
+                1 + random(50)
+            };
+            let mut s = point(event);
+            s.received_ns = if round % 3 == 0 { i / 10 } else { i };
+            rows.push(Record {
+                sequence: 1000 + i * 1000,
+                sample: s,
+            });
+        }
+        let mut chunks = vec![];
+        for (id, offset) in [400, 1, 200, 99].into_iter().enumerate() {
+            let mut next = rows.clone();
+            for r in &mut next {
+                r.sequence += offset;
+            }
+            let i = random(n) as usize;
+            if id == 3 {
+                match round % 3 {
+                    0 => next[i].sequence += 1,
+                    1 => next[i].sample.event_ns += 1,
+                    _ => next[i].sample.received_ns += 1,
+                }
+            }
+            chunks.push((id as u64, next));
+        }
+        let data = clb4::encode_group(&chunks);
+        let mut b = data.as_slice();
+        let mut batches = vec![];
+        clb4::decode_batch_table(&mut b, &mut batches).unwrap();
+        assert_eq!(codec::get(&mut b).unwrap(), 4);
+        let mut keys = clb4::Keys::default();
+        for (id, expected) in &chunks {
+            assert_eq!(codec::get(&mut b).unwrap(), *id);
+            let mut header = b;
+            assert_eq!(codec::get(&mut header).unwrap(), n);
+            assert_eq!(header[0] == 5, matches!(id, 1 | 2));
+            let need = *id > 0;
+            let ordered = clb4::keys(
+                &mut b,
+                &batches,
+                n,
+                need,
+                &mut keys,
+                &mut vec![],
+                &mut vec![],
+                &mut vec![],
+            )
+            .unwrap();
+            // Ties must still take the full (event, sequence) order check.
+            let times = expected.iter().map(|r| r.sample.event_ns);
+            assert_eq!(ordered, times.is_sorted_by(|a, b| a < b));
+            if need {
+                let actual = clb4::records(&mut b, &keys, &rows[0].sample.series).unwrap();
+                for (r, e) in actual.iter().zip(expected) {
+                    assert_eq!((r.sequence, &r.sample), (e.sequence, &e.sample));
+                }
+                assert_eq!(actual.len(), expected.len());
+            } else {
+                clb4::skip(&mut b, n as usize, false).unwrap();
+            }
+        }
+        assert!(b.is_empty());
+    }
+    // A reference needs a predecessor of exactly this length in the
+    // same group, followed by a complete, canonical signed offset.
+    for (len, mut bytes) in [
+        (0, &[1, 5, 0][..]),
+        (2, &[1, 5, 0]),
+        (1, &[1, 5]),
+        (1, &[1, 5, 128, 0]),
+    ] {
+        let mut keys = clb4::Keys::default();
+        keys.sequence.resize(len, 1);
+        assert!(
+            clb4::keys(
+                &mut bytes,
+                &[],
+                1,
+                false,
+                &mut keys,
+                &mut vec![],
+                &mut vec![],
+                &mut vec![]
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn batch_times_match_individual_timestamps_and_reject_bad_runs() {
+    use codec::clb4;
+    let mut state = 93;
+    for round in 0..90 {
+        let mut rows = vec![];
+        let mut expected = vec![];
+        let mut event = 5;
+        for i in 0..100u64 {
+            state = crate::col::fuse::splitmix64(state);
+            if round % 3 == 0 || i.is_multiple_of(2 + state % 8) {
+                event += 1 + state % 150;
+            }
+            let mut sample = point(event);
+            sample.received_ns = i * 1_000_000 + if round % 2 == 0 { 0 } else { state % 1000 };
+            expected.push((2 * i + 1, sample.received_ns, event));
+            rows.push(Record {
+                sequence: 2 * i + 1,
+                sample,
+            });
+        }
+        let mut other = rows.clone();
+        for r in &mut other {
+            r.sequence += 1;
+        }
+        let group = clb4::encode_group(&[(0, rows), (1, other)]);
+        let mut batches = vec![];
+        clb4::decode_batch_table(&mut group.as_slice(), &mut batches).unwrap();
+        let actual: Vec<_> = batches
+            .iter()
+            .map(|b| (b.seq_base, b.received_ns, b.common_event_ns))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    // Two batches, aligned receive times and one run of two equal events.
+    let good = [2, 1, 2, 1, 1, 2, 1, 0, 4, 2];
+    let read = |mut b: &[u8]| clb4::decode_batch_table(&mut b, &mut vec![]);
+    read(&good).unwrap();
+    for (at, bad) in [(3, 2), (6, 3), (7, 3), (9, 0), (9, 1), (9, 3)] {
+        let mut other = good;
+        other[at] = bad;
+        assert!(read(&other).is_err());
+    }
+    for end in 0..good.len() {
+        assert!(read(&good[..end]).is_err());
+    }
+    let mut overflow = good[..4].to_vec();
+    codec::put(u64::MAX, &mut overflow);
+    overflow.extend_from_slice(&good[5..]);
+    assert!(read(&overflow).is_err());
+}

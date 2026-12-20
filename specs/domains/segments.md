@@ -23,6 +23,18 @@ Use little-endian fixed integers, shortest unsigned LEB128 `V`, ZigZag `i64` as 
    - `Tag 3` **Bit-level Gorilla/Chimp XOR** packing leading/trailing zero runs for arbitrary non-decimal IEEE-754 doubles (preserving exact NaN payloads and `-0.0`);
    - `Tag 4` Histograms (preserving explicit/exponential schemas, bounds, zero thresholds, and exact bucket counts, with delta-encoded monotonic counts where smaller).
 
+The batch table starts with a `V` count up to 65,536. Zero ends the
+table. Otherwise read a column of sequence bases, one receive unit byte
+(`0` nanoseconds, `1` milliseconds), and a column of receive times.
+Each column starts with `V`, then one `S` second difference per remaining
+entry, starting at zero first difference and wrapping modulo 2^64.
+Reject overflow converting milliseconds to nanoseconds. For event times
+read a `V` run count. Zero means another full second-difference column.
+Otherwise read one event per run with the mode `3` event codec below,
+then a positive `V` length per run. Neither the number of runs nor any
+length may exceed the batch count. The lengths must sum to that count.
+The next `V` gives the positive number of chunks.
+
 Metadata mode `4` stores runs of observations from the same batch. Read a
 `V` sequence step followed by triples (`S` batch ID delta, `S` first slot
 delta, `V` positive run length) until the lengths sum to the chunk row
@@ -35,6 +47,17 @@ with `V` first and one `S` second difference per remaining row starting
 with a zero first difference. Event arithmetic wraps modulo 2^64. All
 modes have the same order, uniqueness and membership checks.
 
+Metadata mode `5` stores just one `S` sequence offset after the mode
+byte. Require a preceding chunk in the same group with the same positive
+row count. For each row copy both event and receive times from that row
+of the preceding chunk and add the offset to its sequence modulo 2^64.
+A chain of references uses the immediately preceding reconstructed keys.
+Check sequence membership and duplicates as for direct keys. Equal event
+times still require strictly increasing sequences, including across chunks
+of one series. No reference crosses a group boundary.
+
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::batch_times_match_individual_timestamps_and_reject_bad_runs`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::shared_clocks_match_full_keys_on_irregular_scrapes`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::batch_runs_match_original_records_and_selective_keys`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::batch_runs_reject_invalid_extents_and_sequence_overflow`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_mixed_store_and_pinned_reclamation`

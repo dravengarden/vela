@@ -253,7 +253,9 @@ for field encodings and codec tags.
 
 Each `CLB4` group starts with a delta-varint shared batch table
 `[(seq_base, received_ns, common_event_ns)]`, followed by 1,024–4,096 sample
-columnar chunks with optional runs of equally spaced sequences within a batch,
+columnar chunks. Adjacent chunks with identical event and receive times
+can share those columns when their sequences differ by a constant offset.
+Other codecs include runs of equally spaced sequences within a batch,
 constant-flag fast paths, 2nd-order Int/Decimal DoD,
 bit-level Gorilla/Chimp XOR, and compact explicit/exponential histograms. The
 manifest SHA-256 covers the header, compressed footer and trailer. Each

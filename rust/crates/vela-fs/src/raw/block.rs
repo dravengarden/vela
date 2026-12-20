@@ -1309,6 +1309,7 @@ impl Cursor {
         )?;
         self.group.run(usize_of(g.decoded)?)?;
         let mut b = self.group.data.as_slice();
+        self.keys.sequence.clear();
         clb4::decode_batch_table(&mut b, &mut self.batches)?;
         self.chunks = get(&mut b)?;
         check(self.chunks > 0 && self.chunks <= g.count)?;
@@ -1534,7 +1535,7 @@ impl Cursor {
     }
     /// Decode and check the keys of the next chunk. The caller then has to
     /// read the rest of it. Returns false at the end.
-    fn advance_keys(&mut self, force_received: bool) -> io::Result<bool> {
+    fn advance_keys(&mut self, full_records: bool) -> io::Result<bool> {
         if self.done {
             return Ok(false);
         }
@@ -1578,13 +1579,12 @@ impl Cursor {
         }
         let room = self.expected.count.checked_sub(self.actual.count);
         let mut b = &self.group.data[self.pos..];
-        let need_received =
-            force_received || self.series.as_ref().is_some_and(|s| !Numbers::fit(s));
+        let expand_event = full_records || self.series.as_ref().is_some_and(|s| !Numbers::fit(s));
         let ordered = clb4::keys(
             &mut b,
             &self.batches,
             room.ok_or_else(invalid)?,
-            need_received,
+            expand_event,
             &mut self.keys,
             &mut self.scratch_a,
             &mut self.scratch_b,

@@ -343,6 +343,9 @@ fn unpack_u64_blocks(
 ) -> io::Result<()> {
     let mut left = n;
     while left > 0 {
+        if needed == 0 {
+            return skip_u64_blocks(b, left);
+        }
         let count = left.min(PACK_BLOCK);
         let width = byte(b)?;
         if width > 64 {
@@ -354,9 +357,6 @@ fn unpack_u64_blocks(
         let bytes = *b;
         // Validate even padding and blocks past the end of the window.
         skip_bitpacked_checked(b, count, u32::from(width))?;
-        if take == 0 {
-            continue;
-        }
         if width == 0 {
             for _ in 0..take {
                 emit(0);
@@ -369,7 +369,22 @@ fn unpack_u64_blocks(
             // Each field fits in a word, including up to seven leading bits.
             // Anchor the last word at the end of the block for short tails.
             let mask = (1u64 << width) - 1;
-            for i in 0..take {
+            // Eight narrow differences occupy exactly width bytes. Read
+            // them together, stopping before an incomplete word or window.
+            let mut next = 0;
+            if width <= 8 {
+                let mut offset = 0;
+                while next + 8 <= take && offset + 8 <= len {
+                    let mut word = u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
+                    for _ in 0..8 {
+                        emit(word & mask);
+                        word >>= width;
+                    }
+                    next += 8;
+                    offset += usize::from(width);
+                }
+            }
+            for i in next..take {
                 let bit = i * usize::from(width);
                 let offset = (bit / 8).min(len - 8);
                 let word = u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
@@ -413,15 +428,18 @@ fn decode_decimal_tag2(
     match sub_mode {
         0 => {
             let (mut x, mut delta) = (0i64, 0i64);
-            for i in 0..n {
+            for i in 0..end {
                 delta = delta.wrapping_add(unzig(get(b)?));
                 x = x.wrapping_add(delta);
                 emit(i, (x as f64 / factor).to_bits());
             }
+            skip_numbers(b, n - end)?;
         }
         1 => {
             let mut x = unzig(get(b)?);
-            emit(0, (x as f64 / factor).to_bits());
+            if end > 0 {
+                emit(0, (x as f64 / factor).to_bits());
+            }
             if n > 1 {
                 let mut i = 1usize;
                 unpack_u64_blocks(b, n - 1, end.saturating_sub(1), |u| {
@@ -433,11 +451,15 @@ fn decode_decimal_tag2(
         }
         2 => {
             let mut x = unzig(get(b)?);
-            emit(0, (x as f64 / factor).to_bits());
+            if end > 0 {
+                emit(0, (x as f64 / factor).to_bits());
+            }
             if n > 1 {
                 let mut delta = unzig(get(b)?);
                 x = x.wrapping_add(delta);
-                emit(1, (x as f64 / factor).to_bits());
+                if end > 1 {
+                    emit(1, (x as f64 / factor).to_bits());
+                }
                 if n > 2 {
                     let mut i = 2usize;
                     unpack_u64_blocks(b, n - 2, end.saturating_sub(2), |u| {
@@ -1526,20 +1548,21 @@ pub(in crate::raw) fn numbers(
                 return Err(invalid());
             }
             let (mut x, mut delta) = (0i64, 0i64);
-            for i in 0..n {
+            for i in 0..range.end {
                 delta = delta.wrapping_add(unzig(get(b)?));
                 x = x.wrapping_add(delta);
-                if range.contains(&i) {
+                if i >= range.start {
                     values.push(Reading::Int(x));
                 }
             }
+            skip_numbers(b, n - range.end)?;
         }
         2 => {
             if any_stale() {
                 return Err(invalid());
             }
             decode_decimal_tag2(b, n, range.end, |i, bits| {
-                if range.contains(&i) {
+                if i >= range.start {
                     values.push(Reading::Double(bits));
                 }
             })?;
@@ -1937,6 +1960,41 @@ mod tests {
             }
         }
         assert!(unpack_u64_blocks(&mut &[1, 0x80][..], 1, 0, |_| ()).is_err());
+    }
+
+    #[test]
+    fn decimal_prefixes_end_at_the_requested_sample_and_check_the_tail() {
+        for mode in 0..=2 {
+            let n = 139;
+            let mut bytes = vec![(mode as u8) << 4 | 2];
+            let mut expected = Vec::new();
+            let mut packed = Vec::new();
+            let (mut previous, mut delta) = (0i64, 0i64);
+            for i in 0..n {
+                let value = i64::try_from(i % 19).unwrap() * 7 - 15;
+                let change = value - previous;
+                let encoded = zig(if mode == 1 { change } else { change - delta });
+                if mode == 0 || i < mode {
+                    put(encoded, &mut bytes);
+                } else {
+                    packed.push(encoded);
+                }
+                expected.push((value as f64 / 100.).to_bits());
+                previous = value;
+                // Packed second differences start after a first difference.
+                delta = if mode == 2 && i == 0 { 0 } else { change };
+            }
+            pack_u64_blocks(&packed, &mut bytes);
+            for end in 0..=n {
+                let mut raw = bytes.as_slice();
+                let mut got = Vec::new();
+                decode_decimal_tag2(&mut raw, n, end, |_, v| got.push(v)).unwrap();
+                assert_eq!(got, expected[..end]);
+                assert!(raw.is_empty());
+            }
+            bytes.pop();
+            assert!(decode_decimal_tag2(&mut bytes.as_slice(), n, 1, |_, _| ()).is_err());
+        }
     }
 
     #[test]

@@ -540,8 +540,8 @@ fn index(
     let mut bytes = vec![];
     let mut checker = Checker::new();
     // A larger dictionary cannot be cached, and its length is not checked yet.
-    let least = size_of::<cache::DictMeta>() + identities::parsed_bytes(0);
-    let mut cache_ok = build_cache && postings && n <= (cache::MAX_ENTRY_BYTES / least) as u64;
+    let per_entry = size_of::<cache::DictMeta>() + identities::parsed_bytes(0);
+    let mut cache_ok = build_cache && postings && n <= (cache::MAX_ENTRY_BYTES / per_entry) as u64;
     let mut cache_dict_bytes = Vec::new();
     let mut cache_dict = Vec::new();
     let mut string_labels = true;

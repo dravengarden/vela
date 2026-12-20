@@ -4,12 +4,43 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
-use vela_core::raw::{Kind, Labels, Sample, SampleValue, Series};
-use vela_core::{Coverage, Definition, LocalSink, LogRecord, QuerySpec};
+use vela_core::raw::{Kind, Labels, Sample, SampleValue, Series, Temporality};
+use vela_core::{Coverage, Definition, ExplicitHistogram, LocalSink, LogRecord, QuerySpec};
 use vela_fs::{EvidenceAccess, LogFsStore, raw};
 
 const START: u64 = 1_800_000_000_000_000_000;
-const END: u64 = START + 1000;
+const SECOND: u64 = 1_000_000_000;
+const END: u64 = START + 64 * SECOND;
+const METRICS: [&str; 4] = [
+    "avg_over_time(depth[20s])",
+    "rate(hits_total[20s])",
+    "histogram_count(latency)",
+    "histogram_quantile(0.5, latency)",
+];
+
+fn pace() -> vela_compute::Pacer {
+    let limits = vela_compute::Limits {
+        profile: Some("performance".into()),
+        max_threads: Some(2),
+        ..Default::default()
+    };
+    vela_compute::Pacer::new(limits.resolve().unwrap(), false)
+}
+
+fn metric_answer(root: &Path, expr: &str) -> Option<Vec<u8>> {
+    let plan = vela_promql::compile(expr).unwrap();
+    let grid = vela_compute::metric::Grid {
+        from_ms: (START + 24 * SECOND) / 1_000_000,
+        to_ms: END / 1_000_000,
+        step_ms: 4000,
+    };
+    let pace = pace();
+    let (snap, series, _) = raw::metric_series(root, &plan, grid, &pace, false).ok()?;
+    let mut data = snap.evidence();
+    data.load_series(&plan, series, &pace).ok()?;
+    let result = plan.run(grid, &data, &pace).ok()?;
+    (result.coverage == Coverage::Complete).then(|| serde_json::to_vec(&result.steps).unwrap())
+}
 
 fn fixture(root: &Path) -> Vec<u8> {
     let mut logs = LogFsStore::open(root.join("logs"), None).unwrap();
@@ -27,8 +58,13 @@ fn fixture(root: &Path) -> Vec<u8> {
     logs.flush().unwrap();
     logs.rotate_now(vela_fs::now_epoch_ms()).unwrap();
 
-    let mut writer =
-        raw::Writer::open(root, EvidenceAccess::Private, raw::Limits::default(), START).unwrap();
+    let mut writer = raw::Writer::open(
+        root,
+        EvidenceAccess::Private,
+        raw::Limits::default(),
+        START - 3600 * SECOND,
+    )
+    .unwrap();
     let budget = raw::Budget {
         peak: 1 << 20,
         cap: 1 << 20,
@@ -49,20 +85,48 @@ fn fixture(root: &Path) -> Vec<u8> {
         labels: Labels::new(),
         kind: Kind::Gauge,
     });
-    for batch in 0..2 {
-        let samples = (1..=32).map(|i| {
-            Ok::<_, raw::Loss>(Sample {
-                series: series.clone(),
-                event_ns: START + batch * 32 + i,
-                start_ns: 0,
-                received_ns: END,
-                explicit_time: true,
-                flags: 0,
-                value: SampleValue::Double((i as f64).to_bits()),
-            })
-        });
+    let counter = Arc::new(Series {
+        name: "hits_total".into(),
+        kind: Kind::Sum {
+            temporality: Temporality::Cumulative,
+            monotonic: true,
+        },
+        ..(*series).clone()
+    });
+    let histogram = Arc::new(Series {
+        name: "latency".into(),
+        kind: Kind::Explicit(Temporality::Cumulative),
+        ..(*series).clone()
+    });
+    for batch in 0..4 {
+        let mut samples = vec![];
+        for i in batch * 16 + 1..=batch * 16 + 16 {
+            let h = ExplicitHistogram {
+                count: 3 * i,
+                bounds: vec![1., 2.],
+                bucket_counts: vec![i, i, i],
+                sum: Some(4.5 * i as f64),
+                min: Some(0.5),
+                max: Some(2.5),
+            };
+            for (s, value) in [
+                (&series, SampleValue::Double(((i % 13) as f64).to_bits())),
+                (&counter, SampleValue::Int(i64::try_from(i % 37).unwrap())),
+                (&histogram, SampleValue::Explicit(Box::new(h))),
+            ] {
+                samples.push(Ok::<_, raw::Loss>(Sample {
+                    series: s.clone(),
+                    event_ns: START + i * SECOND,
+                    start_ns: START,
+                    received_ns: END,
+                    explicit_time: true,
+                    flags: 0,
+                    value,
+                }));
+            }
+        }
         writer.append(samples, [], budget).unwrap();
-        if batch == 0 {
+        if batch < 3 {
             writer.compact(budget).unwrap();
         }
     }
@@ -171,7 +235,17 @@ fn sweep(root: &Path, seed: u64, rounds: usize) {
         let dir = root.join(if logs { "logs" } else { raw::ROOT });
         let clean = answer(root, logs).expect("clean coverage");
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&clean).unwrap();
-        assert_eq!(rows.len(), if logs { 32 } else { 64 });
+        assert_eq!(rows.len(), if logs { 32 } else { 192 });
+        let mut queries = vec![];
+        if !logs {
+            for expr in METRICS {
+                let expected =
+                    metric_answer(root, expr).unwrap_or_else(|| panic!("incomplete clean {expr}"));
+                let steps: serde_json::Value = serde_json::from_slice(&expected).unwrap();
+                assert!(!steps[0]["rows"].as_array().unwrap().is_empty(), "{expr}");
+                queries.push((expr, expected));
+            }
+        }
         for name in names {
             let mut paths: Vec<_> = fs::read_dir(&dir)
                 .unwrap()
@@ -180,6 +254,9 @@ fn sweep(root: &Path, seed: u64, rounds: usize) {
                 .filter(|p| p.file_name().unwrap().to_string_lossy().contains(name))
                 .collect();
             paths.sort();
+            if *name == "block-" {
+                assert!(paths.len() >= 3);
+            }
             assert!(!paths.is_empty(), "missing {name} in {}", dir.display());
             for path in paths {
                 let original = fs::read(&path).unwrap();
@@ -187,6 +264,15 @@ fn sweep(root: &Path, seed: u64, rounds: usize) {
                     for op in 0..5 {
                         let damaged = rng.mutate(&original, op);
                         fs::write(&path, damaged).unwrap();
+                        for (expr, expected) in &queries {
+                            if let Some(result) = metric_answer(root, expr) {
+                                assert!(
+                                    result == *expected,
+                                    "changed complete {expr} seed={seed} file={} round={round} op={op}",
+                                    path.display()
+                                );
+                            }
+                        }
                         if let Some(result) = answer(root, logs) {
                             assert!(
                                 result == clean,

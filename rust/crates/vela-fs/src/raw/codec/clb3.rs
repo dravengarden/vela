@@ -41,6 +41,8 @@ pub(in crate::raw) struct BatchEntry {
 pub(in crate::raw) struct Keys {
     pub sequence: Vec<u64>,
     pub event: Vec<u64>,
+    /// In place of event for strictly increasing numeric columns.
+    pub stride: Option<Stride>,
     pub received: Vec<u64>,
 }
 
@@ -188,6 +190,40 @@ fn encode_stride_u64(vals: &[u64], out: &mut Vec<u8>) {
     encode_dod_u64(vals, out);
 }
 
+/// Monotone without wraparound. Only selected timestamps need expansion.
+#[derive(Clone, Copy)]
+pub(in crate::raw) struct Stride {
+    pub first: u64,
+    pub last: u64,
+    step: u64,
+}
+impl Stride {
+    fn new(first: u64, step: u64, n: usize) -> Option<Self> {
+        if step == 0 {
+            return None;
+        }
+        let last = first.checked_add(step.checked_mul(n as u64 - 1)?)?;
+        Some(Self { first, last, step })
+    }
+
+    pub fn range(self, n: usize, from: u64, to: u64) -> (usize, usize) {
+        if from > self.last || to < self.first {
+            return (0, 0);
+        }
+        let lo = from.saturating_sub(self.first).div_ceil(self.step) as usize;
+        let hi = if to >= self.last {
+            n
+        } else {
+            ((to - self.first) / self.step) as usize + 1
+        };
+        (lo, hi)
+    }
+
+    pub fn times(self, range: std::ops::Range<usize>) -> Vec<u64> {
+        range.map(|i| self.first + self.step * i as u64).collect()
+    }
+}
+
 /// True proves strict order without scanning the expanded timestamps.
 fn decode_stride_u64(b: &mut &[u8], n: usize, out: &mut Vec<u64>) -> io::Result<bool> {
     out.clear();
@@ -201,11 +237,7 @@ fn decode_stride_u64(b: &mut &[u8], n: usize, out: &mut Vec<u64>) -> io::Result<
             let first = get(b)?;
             let step = unzig(get(b)?).cast_unsigned();
             out.extend((0..n as u64).map(|i| first.wrapping_add(step.wrapping_mul(i))));
-            Ok(step != 0
-                && step
-                    .checked_mul(n as u64 - 1)
-                    .and_then(|span| first.checked_add(span))
-                    .is_some())
+            Ok(Stride::new(first, step, n).is_some())
         }
         2 => {
             decode_dod_u64(b, n, out)?;
@@ -1265,6 +1297,7 @@ pub(in crate::raw) fn keys(
     if n == 0 || n > MAX_CHUNK_ROWS || n as u64 > remaining {
         return Err(invalid());
     }
+    keys.stride = None;
     let mut ordered = false;
     let mode = byte(b)?;
     match mode {
@@ -1279,7 +1312,18 @@ pub(in crate::raw) fn keys(
             if mode == 2 {
                 decode_dod_i64(b, n, scratch_i64)?;
             } else if mode == 3 {
-                ordered = decode_stride_u64(b, n, &mut keys.event)?;
+                if !need_received
+                    && let Some((&1, mut rest)) = b.split_first()
+                    && let Some(stride) =
+                        Stride::new(get(&mut rest)?, unzig(get(&mut rest)?).cast_unsigned(), n)
+                {
+                    *b = rest;
+                    keys.event.clear();
+                    keys.stride = Some(stride);
+                    ordered = true;
+                } else {
+                    ordered = decode_stride_u64(b, n, &mut keys.event)?;
+                }
             }
             keys.sequence.clear();
             keys.sequence.reserve(n);
@@ -1994,6 +2038,23 @@ mod tests {
             }
             bytes.pop();
             assert!(decode_decimal_tag2(&mut bytes.as_slice(), n, 1, |_, _| ()).is_err());
+        }
+    }
+
+    #[test]
+    fn deferred_timestamps_match_partitioning_the_full_column() {
+        for first in [0, 9, u64::MAX - 60] {
+            for step in [1, 3, 10] {
+                let stride = Stride::new(first, step, 7).unwrap();
+                let times: Vec<_> = (0..7).map(|i| first + step * i).collect();
+                for from in first.saturating_sub(1)..=stride.last.saturating_add(1) {
+                    for to in from..=stride.last.saturating_add(1) {
+                        let (lo, hi) = stride.range(7, from, to);
+                        let wanted = times.iter().copied().filter(|t| (from..=to).contains(t));
+                        assert!(stride.times(lo..hi).into_iter().eq(wanted));
+                    }
+                }
+            }
         }
     }
 

@@ -154,14 +154,17 @@ impl Group {
         let (Some(first), Some(last)) = (times.first(), times.last()) else {
             return;
         };
+        self.include(id, *first, *last, times.len());
+    }
+    fn include(&mut self, id: u64, first: u64, last: u64, count: usize) {
         if self.count == 0 {
             self.lo = id;
             self.min = u64::MAX;
         }
         self.hi = id;
-        self.count += times.len() as u64;
-        self.min = self.min.min(*first);
-        self.max = self.max.max(*last);
+        self.count += count as u64;
+        self.min = self.min.min(first);
+        self.max = self.max.max(last);
     }
     fn write(&self, w: &mut impl Write) -> io::Result<()> {
         for x in [self.offset, self.len, self.decoded] {
@@ -1350,17 +1353,23 @@ impl Cursor {
         while self.advance_keys(false)? {
             let mut b = &self.group.data[self.pos..];
             let (sequence, event) = (&self.keys.sequence, &self.keys.event);
-            let n = event.len();
-            // The keys are in order.
-            let lo = if event[0] >= from {
-                0
+            let n = sequence.len();
+            let (lo, hi) = if self.series.is_none() {
+                (0, 0)
+            } else if let Some(stride) = self.keys.stride {
+                stride.range(n, from, to)
             } else {
-                event.partition_point(|t| *t < from)
-            };
-            let hi = if event[n - 1] <= to {
-                n
-            } else {
-                event.partition_point(|t| *t <= to)
+                let lo = if event[0] >= from {
+                    0
+                } else {
+                    event.partition_point(|t| *t < from)
+                };
+                let hi = if event[n - 1] <= to {
+                    n
+                } else {
+                    event.partition_point(|t| *t <= to)
+                };
+                (lo, hi)
             };
             let part = match &self.series {
                 Some(series) if lo < hi => Some(if Numbers::fit(series) {
@@ -1369,7 +1378,10 @@ impl Cursor {
                         sequences: [lo, hi - 1].map(|i| sequence[i]),
                         numbers: Numbers {
                             series: Arc::clone(series),
-                            at_ns: event[lo..hi].to_vec(),
+                            at_ns: self.keys.stride.map_or_else(
+                                || event[lo..hi].to_vec(),
+                                |stride| stride.times(lo..hi),
+                            ),
                             start_ns,
                             values,
                         },
@@ -1567,13 +1579,15 @@ impl Cursor {
         self.pos = self.group.data.len() - b.len();
         self.chunks -= 1;
         let (sequence, event) = (&self.keys.sequence, &self.keys.event);
-        let keys = || event.iter().copied().zip(sequence.iter().copied());
-        let first = keys().next().ok_or_else(invalid)?;
-        check(
-            self.last.is_none_or(|last| last < first)
-                && (ordered || keys().is_sorted_by(|a, b| a < b)),
-        )?;
-        self.last = keys().next_back();
+        let (first, last) = if let Some(stride) = self.keys.stride {
+            (stride.first, stride.last)
+        } else {
+            let keys = event.iter().copied().zip(sequence.iter().copied());
+            check(ordered || keys.is_sorted_by(|a, b| a < b))?;
+            (event[0], event[event.len() - 1])
+        };
+        check(self.last.is_none_or(|prev| prev < (first, sequence[0])))?;
+        self.last = Some((last, sequence[sequence.len() - 1]));
         if let Some((_, runs)) = &self.selection
             && !runs.is_empty()
         {
@@ -1587,7 +1601,7 @@ impl Cursor {
                 }
             }
         }
-        self.actual.add(self.id, event);
+        self.actual.include(self.id, first, last, sequence.len());
         match &mut self.seen {
             Seen::Dense(seen) => seen.insert(sequence)?,
             Seen::Pages(seen) => {

@@ -18,6 +18,12 @@ pub(super) fn get(bytes: &mut &[u8]) -> io::Result<u64> {
         *bytes = rest;
         return Ok(u64::from(*b));
     }
+    // Batch slot jumps and dictionary lengths usually take two bytes.
+    // The second byte must terminate the number and be nonzero.
+    if let [lo, hi @ 1..128, rest @ ..] = *bytes {
+        *bytes = rest;
+        return Ok(u64::from(*lo & 127) | (u64::from(*hi) << 7));
+    }
     get_long(bytes)
 }
 fn get_long(bytes: &mut &[u8]) -> io::Result<u64> {

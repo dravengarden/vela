@@ -577,6 +577,45 @@ mod tests {
     }
 
     #[test]
+    fn repeated_columns_with_overlapping_times_are_sorted() {
+        let series: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|name| {
+                let mut series = crate::raw::tests::point(1).series;
+                Arc::make_mut(&mut series).name = (*name).into();
+                series
+            })
+            .collect();
+        // The second block has late samples of one series.
+        let blocks = [[[10, 30], [10, 30]], [[40, 50], [20, 50]]];
+        let mut parts = vec![];
+        for (block, times) in blocks.iter().enumerate() {
+            for (s, times) in series.iter().zip(times) {
+                let mut numbers = Numbers::new(Arc::clone(s), 2);
+                for &at in times {
+                    numbers.push(at, 0, Reading::Int(at.cast_signed()));
+                }
+                let first = block as u64 * 10 + 1;
+                parts.push(Part::Numbers {
+                    sequences: [first, first + 1],
+                    numbers,
+                });
+            }
+        }
+        let parts = Segments(parts);
+        assert_eq!(parts.aligned_width(), None);
+        let times: Vec<_> = parts
+            .series(4)
+            .into_iter()
+            .map(|data| match data {
+                SeriesData::Numbers(n) => n.at_ns,
+                _ => panic!("expected numbers"),
+            })
+            .collect();
+        assert_eq!(times, [[10, 30, 40, 50], [10, 20, 30, 50]]);
+    }
+
+    #[test]
     fn ordered_columns_require_distinct_names_even_with_separate_pointers() {
         let column = |name: &str, at| {
             let mut series = crate::raw::tests::point(at).series;

@@ -1032,17 +1032,24 @@ mod tests {
     #[test]
     fn short_codes_match_wide_numbers() {
         let mut seed = 1;
+        let mut two_planes = 0;
         for width in 1..=16 {
             let size = 1_usize << width;
+            // Most codes are small, as those of real dictionaries are. The
+            // stream has byte planes only if they compress.
             let codes: Vec<_> = (0..4096)
-                .map(|_| {
+                .map(|i| {
                     seed = crate::col::fuse::splitmix64(seed);
-                    seed % size as u64
+                    let all = if i % 8 == 1 { size as u64 } else { 2 };
+                    if i == 0 { 0 } else { (seed >> 8) % all }
                 })
                 .collect();
             let mut out = Sink::default();
             numbers(&mut out, &codes, None);
             let streams = out.into_streams();
+            if width > 8 {
+                two_planes += u32::from(Source::new(&streams).unwrap().has_small_planes());
+            }
             let read = |size| {
                 let mut input = Source::new(&streams)?;
                 let result = read_codes(&mut input, codes.len(), size)?;
@@ -1058,6 +1065,7 @@ mod tests {
                     .eq(codes.iter().copied())
             );
         }
+        assert!(two_planes > 4, "{two_planes}");
     }
 
     #[test]

@@ -39,6 +39,30 @@ The Go, TypeScript, and Python ingest tests run against a debug build of the
 CLI. Individual gates: `just check-rust`, `just check-ts`, `just check-go`,
 `just check-python`.
 
+### Correctness campaigns
+
+Run all three checks for ten minutes with the Prometheus binary in the bench shell:
+
+```bash
+nix develop .#bench -c just correctness 501 10
+```
+
+The arguments are the initial seed and minutes (defaults 501 and 10). Each
+cycle prints its seed. Pass that seed and 0 minutes to replay one cycle.
+The workload is seeded, but kernel scheduling and the precise point of a
+process kill vary. Set `VELA` to an absolute binary path to test another
+build with the same storage format. The raw sample reader and damage tests
+always build from this checkout.
+
+- Crash tests use temporary stores, loopback OTLP connections and SIGKILL.
+  Both strict and grouped sync must preserve every acknowledged record in
+  the page cache. This does not simulate power loss.
+- Range queries compare point labels, evaluation times and values against
+  Prometheus. Counter tests check each engine against its own endpoint rules.
+- Ordinary Cargo tests include a short damage sweep. To run more mutations
+  alone, use `VELA_DAMAGE_SEED=501 VELA_DAMAGE_ROUNDS=20 nix develop -c cargo test --manifest-path rust/Cargo.toml --test robust_damage`.
+  A watchdog bounds each sweep and Linux also limits address space.
+
 ## Repository layout
 
 ```text

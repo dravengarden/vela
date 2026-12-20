@@ -156,6 +156,20 @@
         program = "${vela}/bin/vela";
         meta.mainProgram = "vela";
       };
+      # Native storage and golden-file CI needs only the pinned Rust tools.
+      devShells.aarch64-linux.default =
+        let
+          arm = import nixpkgs {
+            system = "aarch64-linux";
+            overlays = [ rust-overlay.overlays.default ];
+          };
+        in
+        arm.mkShell {
+          packages = [
+            (arm.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+            arm.pkg-config
+          ];
+        };
       devShells.${system} = rec {
         default = pkgs.mkShell {
           packages = [

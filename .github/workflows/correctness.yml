@@ -1,0 +1,28 @@
+name: Correctness
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Initial seed (defaults to the workflow run ID)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  correctness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Crash recovery, PromQL and damaged inputs
+        env:
+          SEED: ${{ inputs.seed || github.run_id }}
+        run: nix develop .#bench -c just correctness "$SEED" 30

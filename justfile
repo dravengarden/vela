@@ -126,3 +126,16 @@ bench-sota scratch *args:
 # Re-evaluate the gate for an existing results.json (no baselines needed).
 bench-sota-compare results *args:
     python3 bench/sota/sota.py compare {{results}} {{args}}
+
+# Long crash, PromQL and reader checks in the bench shell. Zero minutes runs once.
+correctness seed="501" minutes="10":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+    export VELA="${VELA:-$(just cli-path)}"
+    export GOMAXPROCS=2
+    run=(python3 -B tests/correctness/run.py {{quote(seed)}} {{quote(minutes)}})
+    if ! command -v prometheus >/dev/null; then
+        exec nix develop .#bench -c "${run[@]}"
+    fi
+    exec "${run[@]}"

@@ -141,12 +141,37 @@ fn nested(out: &mut Sink, all: &[&[u8]], depth: u8) {
         if saved * 8 > all.len() * width as usize {
             out.byte(DICTIONARY);
             out.number(distinct.len() as u64);
-            nested(out, &distinct, depth + 1);
+            // They were just deduplicated. Only their places can repeat.
+            unique(out, &distinct, depth + 1);
             numbers(out, &codes, None);
             return;
         }
     }
     unique(out, all, depth);
+}
+
+/// Write at the end of a zero-padded buffer and return the first digit.
+pub(super) fn decimal_digits(digits: &mut [u8; 20], number: u64) -> usize {
+    const DECIMAL_PAIRS: [[u8; 2]; 100] = {
+        let mut pairs = [[0; 2]; 100];
+        let mut i = 0;
+        while i < 100 {
+            pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+            i += 1;
+        }
+        pairs
+    };
+    let (mut start, mut rest) = (20, number);
+    while rest >= 10 {
+        start -= 2;
+        digits[start..start + 2].copy_from_slice(&DECIMAL_PAIRS[(rest % 100) as usize]);
+        rest /= 100;
+    }
+    if rest > 0 || start == 20 {
+        start -= 1;
+        digits[start] = b'0' + rest as u8;
+    }
+    start
 }
 
 fn decimal(text: &[u8]) -> Option<u64> {
@@ -428,12 +453,7 @@ fn read_nested(input: &mut Source<'_>, count: usize, depth: u8) -> io::Result<Te
             input.charge(count.checked_mul(20).ok_or_else(damaged)?)?;
             for (at, number) in all.into_iter().enumerate() {
                 let mut digits = [b'0'; 20];
-                let (mut start, mut rest) = (20, number);
-                while rest > 0 || start == 20 {
-                    start -= 1;
-                    digits[start] = b'0' + (rest % 10) as u8;
-                    rest /= 10;
-                }
+                let mut start = decimal_digits(&mut digits, number);
                 if let Some(lens) = &lens {
                     let from = 20_u64.checked_sub(lens[at]).ok_or_else(damaged)? as usize;
                     if from > start {
@@ -636,6 +656,11 @@ pub(super) fn excludes(input: &mut Source<'_>, count: usize, wanted: &[&str]) ->
             let Some(key) = packed_key(digits) else {
                 continue 'constant;
             };
+            // A missing piece rules out the whole string. An unaligned hit
+            // or a hit in an unused dictionary entry still needs the row test.
+            if memchr::memmem::find(field.bytes, &key).is_none() {
+                continue 'constant;
+            }
             keys.push((field, key));
         }
         if (0..count).any(|row| keys.iter().all(|(field, key)| field.get(row) == *key)) {
@@ -643,6 +668,14 @@ pub(super) fn excludes(input: &mut Source<'_>, count: usize, wanted: &[&str]) ->
         }
     }
     Ok(true)
+}
+
+fn append(out: &mut Vec<u8>, text: &[u8]) -> io::Result<()> {
+    if out.len() + text.len() > MAX_DECODED {
+        return Err(damaged());
+    }
+    out.extend_from_slice(text);
+    Ok(())
 }
 
 fn read_template(
@@ -676,7 +709,7 @@ fn read_template(
     }
     let mut columns = Vec::with_capacity(size);
     let mut shared_len = 0_usize;
-    for (shape, &uses) in shapes.iter().zip(&uses) {
+    for (shape, &uses) in shapes.iter_mut().zip(&uses) {
         let width = memchr::memchr_iter(PLACE, shape).count();
         if width > MAX_PLACES {
             return Err(damaged());
@@ -685,8 +718,12 @@ fn read_template(
             shared_len += uses * width;
             Vec::new()
         } else {
-            (0..width)
-                .map(|_| read_nested(input, uses, depth + 1))
+            // Split a frequent shape once. Keep each suffix alongside the
+            // column whose value precedes it.
+            let mut pieces = shape.split(|&b| b == PLACE);
+            *shape = pieces.next().unwrap_or_default();
+            pieces
+                .map(|suffix| Ok((read_nested(input, uses, depth + 1)?, suffix)))
                 .collect::<io::Result<Vec<_>>>()?
         };
         columns.push(own);
@@ -707,24 +744,22 @@ fn read_template(
         let code = code as usize;
         let row = next[code];
         next[code] += 1;
+        if uses[code] >= OWN_PLACES {
+            append(&mut out.bytes, shapes[code])?;
+            for (field, suffix) in &columns[code] {
+                append(&mut out.bytes, field.get(row))?;
+                append(&mut out.bytes, suffix)?;
+            }
+            out.end()?;
+            continue;
+        }
         for (place, text) in shapes[code].split(|&b| b == PLACE).enumerate() {
-            if let Some(place) = place.checked_sub(1) {
-                let text = if let Some(column) = columns[code].get(place) {
-                    column.get(row)
-                } else {
-                    let at = next_shared[code];
-                    next_shared[code] += 1;
-                    shared.get(at)
-                };
-                if out.bytes.len() + text.len() > MAX_DECODED {
-                    return Err(damaged());
-                }
-                out.bytes.extend(text);
+            if place > 0 {
+                let at = next_shared[code];
+                next_shared[code] += 1;
+                append(&mut out.bytes, shared.get(at))?;
             }
-            if out.bytes.len() + text.len() > MAX_DECODED {
-                return Err(damaged());
-            }
-            out.bytes.extend(text);
+            append(&mut out.bytes, text)?;
         }
         out.end()?;
     }

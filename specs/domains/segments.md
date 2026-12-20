@@ -102,6 +102,8 @@ those after the last selected row.
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::keys_over_budget_are_marked_and_never_pruned`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_are_dropped_before_the_index_is_omitted`
 - Verified-by: `test:rust/crates/vela-fs/src/col/shred.rs::any_lines_come_back_as_they_were`
+- Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::texts_round_trip_in_every_form`
+- Verified-by: `test:rust/crates/vela-fs/src/col/pack.rs::numbers_round_trip`
 - Verified-by: `test:rust/crates/vela-fs/src/col/text.rs::packed_comparisons_require_a_complete_valid_column`
 - Verified-by: `test:rust/crates/vela-fs/src/col/shred.rs::sparse_attributes_check_even_the_unselected_gaps_and_codes`
 - Verified-by: `test:rust/crates/vela-fs/src/col/pack.rs::a_numeric_prefix_still_checks_the_full_planes`

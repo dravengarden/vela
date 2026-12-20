@@ -171,17 +171,9 @@ impl Value<'_> {
     }
 }
 
-fn write_number(out: &mut Vec<u8>, mut number: u64) {
-    let mut digits = [0_u8; 20];
-    let mut start = digits.len();
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (number % 10) as u8;
-        number /= 10;
-        if number == 0 {
-            break;
-        }
-    }
+fn write_number(out: &mut Vec<u8>, number: u64) {
+    let mut digits = [b'0'; 20];
+    let start = super::text::decimal_digits(&mut digits, number);
     out.extend(&digits[start..]);
 }
 fn write_int(out: &mut Vec<u8>, number: i64) {
@@ -1581,6 +1573,8 @@ pub(crate) fn find(columns: &[(ColumnId, Column)], id: ColumnId) -> Option<&Colu
 
 /// All columns of a block.
 pub(crate) struct Lines<'a> {
+    /// Index each structural column once for all the records.
+    positions: [usize; Part::Attribute as usize],
     columns: Vec<(ColumnId, Column)>,
     names: &'a [Name],
     /// Attributes in the order of a line: name, whether of the span object,
@@ -1593,9 +1587,12 @@ pub(crate) struct Lines<'a> {
 impl<'a> Lines<'a> {
     pub(crate) fn new(columns: Vec<(ColumnId, Column)>, names: &'a [Name]) -> io::Result<Self> {
         let mut order = Vec::new();
+        let mut positions = [usize::MAX; Part::Attribute as usize];
         for (at, (id, column)) in columns.iter().enumerate() {
             if id.0 == Part::Attribute {
                 order.push((id.1, Ok(at)));
+            } else {
+                positions[id.0 as usize] = at;
             }
             if let Column::Rest(rest) = column {
                 let ranges = rest.names.iter();
@@ -1615,6 +1612,7 @@ impl<'a> Lines<'a> {
             }
         });
         Ok(Self {
+            positions,
             used: vec![0; order.len()],
             columns,
             names,
@@ -1623,7 +1621,9 @@ impl<'a> Lines<'a> {
     }
 
     fn column(&self, part: Part) -> Option<&Column> {
-        find(&self.columns, (part, 0))
+        self.columns
+            .get(self.positions[part as usize])
+            .map(|(_, column)| column)
     }
     fn number(&self, part: Part, row: usize) -> Option<u64> {
         match self.column(part)? {

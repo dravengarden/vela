@@ -186,6 +186,13 @@ impl Trial {
 /// Store `numbers`. The reader has to know how many there are, and `base`.
 pub(crate) fn numbers(out: &mut Sink, numbers: &[u64], base: Option<&[u64]>) {
     let mut best = Trial::new(0, numbers.to_vec());
+    // No transform can improve on a constant.
+    if best.width == 0 {
+        out.byte(0);
+        out.number(best.least);
+        out.byte(0);
+        return;
+    }
     let mut offer = |trial: Trial| {
         if trial.cost < best.cost {
             best = trial;

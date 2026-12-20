@@ -31,15 +31,12 @@ value, or via a physical column dict/zone-map ONLY when proven the sole
 exhaustive reachable source of that logical path in the block (or when all
 reachable sources are jointly checked); disable negative ID probes whenever
 `has_noncanonical_id` or application `span_id` fallback applies. Scan candidates normally on
-positives, short/unsupported needles, omitted/unknown filters, legacy
-v5–v7, and raw generations, preserving corruption reporting, suffix order,
+positives, short/unsupported needles, omitted/unknown filters and raw generations, preserving corruption reporting, suffix order,
 coverage, and compute-limit charges.
 
-- Verified-by: manual:Compare optimized and forced scans across VLC1, v5-v7, and raw generations for mixed alphanumeric infixes, CLP variable matches, nested/logical paths, noncanonical/attribute IDs, JSON escapes, Unicode, and BinaryFuse8 false positives.
+- Verified-by: manual:Compare optimized and forced scans across VLC1 and raw generations for mixed alphanumeric infixes, CLP variable matches, nested/logical paths, noncanonical/attribute IDs, JSON escapes, Unicode, and BinaryFuse8 false positives.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::service_filter_matches_the_same_records_before_and_after_compression`
 - Verified-by: `test:rust/crates/vela-core/src/lib.rs::rfc3339_and_service_matching_work`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_search_matches_full_scan_with_v5_missing_filters_and_raw`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_suffix_retains_conservative_truncation_and_equal_time_order`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::attribute_equality_matches_full_scan_with_and_without_value_filters`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::absent_attribute_values_prune_every_block`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::plans_on_columns_equal_plans_on_lines`

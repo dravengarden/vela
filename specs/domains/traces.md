@@ -151,7 +151,7 @@ serialization.
 
 When `signals.traces.red_metrics.enabled` is true, aggregate valid incoming
 OTLP spans asynchronously before `errors_slow` policy drops into
-`raw-metrics-v1` CLB2 metrics under canonical synthetic identity
+`raw-metrics-v1` metrics under canonical synthetic identity
 `resource = { "service.name": <service> }` and
 `scope = { "name": "vela.span_red", "version": "1" }`. Emit monotonic
 `Cumulative` `Sum` (`i64`) `vela_span_calls_total` and `Cumulative` explicit
@@ -181,7 +181,7 @@ the raw-metrics loss ledger without altering `/v1/traces` HTTP acknowledgment.
 Provide lock-free offline subcommands `vela errors top`,
 `vela errors show <group>`, and
 `vela errors compare --release <A> --against <B>` operating directly over
-LogFs streams (and optional CLB2 RED series when available) without creating a
+LogFs streams (and optional RED series when available) without creating a
 persistent issue-tracker state machine. Enforce bounded admission (`1,024`
 distinct groups in deterministic scan order, `32` distinct releases per group),
 continue counting admitted groups after the cap, and emit `omitted_groups`,

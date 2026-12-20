@@ -58,6 +58,8 @@ and reason. Earlier successful empty answers that were partial or
 truncated degrade the selected answer to at least partial. If every
 successful answer is empty, use the weakest coverage among those answers;
 if none answers, report unavailable.
+An answer of a later source stays incomplete, with the reason, if an earlier one
+has a store of an unsupported format. This also holds for `vela errors`.
 
 - Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_prefers_records_over_an_empty_complete_source`
 - Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`

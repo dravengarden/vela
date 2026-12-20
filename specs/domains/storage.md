@@ -18,28 +18,43 @@ owner running or absent and do not lock the stream.
 
 ### req-y4m7c2: Generation lifecycle
 
-Each stream has `policy.json` and numbered `active-<n>.jsonl` raw
+Each stream has `policy.json`, whose member `format` is 2, and numbered `active-<n>.jsonl` raw
 generations (zero-padded generation numbers), with committed-length
 sidecars (`.len`). Rotation on size, age or idleness (no record for
 `seal_idle_seconds`, default 60, `0` disables, in a generation of at least
 64 KiB; only between batches) seals a generation, reserving full peak bytes
-and publishing immutable columnar `seg-<n>.col` (`VLC1`) and its version 8
+and publishing immutable columnar `seg-<n>.col` (`VLC1`) and its version 9
 `.idx.json` commit marker (preserving `EvidenceAccess`/ACLs via no-follow
 writers, syncing payload, index, and parent directory in order) before
 retiring raw input; retain raw on failure. `vela serve`'s `StreamManager`
 periodically invokes idle sealing on open log and trace streams so idle
 generations seal without waiting for offline `vela maintain`. Generation
 identity comes from filenames rather than trusting the index's file field.
-Readers select one verified representation per generation (`seg-<n>.col`,
-legacy `seg-<n>.jsonl.zst`, or active raw), never multiple; when raw and
+Readers select one verified representation per generation (`seg-<n>.col`
+or active raw), never multiple; when raw and
 `.col` coexist after a crash, retire or supersede raw only after full chunk
 `CRC32C` and `raw_prefix_sha256` replacement validation (`req-6p2t8d`).
 Indexless `.col` payloads without a proven committed raw copy or durable
-pruning are preserved as unreadable with their generation reserved. Older
-`.jsonl.zst` layouts (v5–v7) remain fully readable.
+pruning are preserved as unreadable with their generation reserved.
+
+A stream that has any generation, index or `.blocks` file, or an `active.jsonl`,
+needs a valid `policy.json` with `format: 2`. Without one, it is of another
+format, also if `policy.json` is missing or damaged. A directory without such
+files is a new stream, also after an interrupted creation: its owner replaces
+`policy.json` atomically and syncs it and its directory before the first
+generation. Configured policies always keep the member `format`.
+
+Check the format with reads alone, before node identity, access, locks, policy
+or recovery change anything. Every owner, also `vela maintain`, refuses a stream
+of another format with an error that names it, and changes nothing in it. `vela
+serve` checks all streams and the raw metrics of its data directory before it
+opens any, and does not start if one is refused. A reader takes no record from
+such a stream. If other streams of the source answer, coverage is incomplete
+with the reason `unsupported format`, and if none does, the source is
+unavailable with it.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted`
+- Verified-by: manual:Open streams and raw metrics of every older form, each alone and beside new ones, also with a pending seal. No byte changes, the server does not start and names them all, and answers are incomplete with the reason.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::idle_generations_are_sealed`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::recovery_completes_every_interrupted_seal`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::raw_is_only_retired_for_an_equal_and_intact_payload`
@@ -85,41 +100,37 @@ recreation to prevent reused offsets from confirming lost writes.
 
 ### req-3h6v9k: Segment indexes
 
-New columnar segment indexes use version 8 (`format: "vlc1"`). Metadata
+Segment indexes have version 9 (`format: "vlc1"`). Metadata
 contains generation filename, min/max effective timestamps, record/byte
 counts, joint `(service, level, count)` summaries, ID/code presence,
 `seal_id`, payload length, `raw_prefix_sha256`, `raw_prefix_len`,
-`footer_sha256`, and a metadata checksum. Trust a version 8 index only when
+`footer_sha256`, and a metadata checksum. Trust an index only when
 its checksum matches, `seg-<n>.col` has the indexed generation name and
 exact length, and reading the 16-byte header, 64-byte trailer, and
 compressed footer from one open file confirms matching `seal_id`,
 `generation`, `flags`, exact footer bounds, and `SHA-256(header ||
 compressed_footer || trailer) == footer_sha256`; establishing trust reads
-zero data chunks. Cache verified immutable v8 footers and v7 block indexes
+zero data chunks. Cache verified immutable footers
 in a bounded process-wide LRU (`<= min(64 MiB, remaining available process
 memory headroom)` after writer/queue/index/request reserves per `req-rm5h9d`,
 `<= 16 MiB` per entry, charging retained and pinned in-flight bytes until
 release, evicting or bypassing when headroom is insufficient). Validate all
-sidecar identities on cache hit (both `.blocks` and `.idx.json` for v7; `(path, len, seal_id,
-footer_sha256, dev, ino, mtime, ctime)` for v8) and evict on unlink/prune.
+identities on cache hit (`(path, len, seal_id, footer_sha256, dev, ino,
+mtime, ctime)`) and evict on unlink/prune.
 Validate stream directories per directory, refresh `.len`/`pruned.json`
 independently, and retry discovery up to 3 times on races before reporting
 a gap.
 
-Retain version 7, v6, and v5 decoding and trust checks intact. Indexes may
-eliminate impossible matches only when trusted; invalid or incomplete
+A segment or an index of another version is unreadable, and its generation
+stays reserved. Indexes may eliminate impossible matches only when trusted; invalid or incomplete
 filters must never silently exclude matches. Integrity mismatches in any
 read chunk or frame are reported as unreadable.
 
-- Verified-by: manual:Mix v5, v6, v7 and v8 (`VLC1`), exceed filter budgets, corrupt header, metadata, trailer, footer and column chunks independently, and copy a same-length payload of another seal.
+- Verified-by: manual:Exceed filter budgets, corrupt header, metadata, trailer, footer and column chunks independently, and copy a same-length payload of another seal.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_overflow_never_publishes_partial_search_sets`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_corruption_is_reported_even_on_negative_probes`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_same_length_payload_of_another_seal_is_not_trusted`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::frames_without_a_content_checksum_are_unreadable`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_segments_keep_their_payload_tag_check`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::trust_reads_no_chunk_and_verification_reads_all`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::an_index_is_kept_until_one_of_its_files_changes`
 
@@ -162,21 +173,19 @@ durability trade-off.
 
 ### req-p2b004: Compact raw metric block wire format
 
-Within `raw-metrics-v1/`, keep manifest `version: 1` and existing names. Optional frame `format` defaults to 1 (legacy block or WAL); immutable blocks use `2` (`CLB2`) or `3` (`CLB3`), and active binary WAL segments use `WAL2` framing. Require offset zero and `level` in `0..=2` for format 2/3 blocks. Reject unknown formats or inconsistent magic. Keep v1 frame limits; `len` is exact file length and `decoded` sums raw group and footer sizes. Check all arithmetic before seeking, allocating or converting to host sizes.
+Within `raw-metrics-v1/`, the manifest has `version: 2`. Refuse a manifest of another version before reading or changing anything else. Immutable blocks have the frame `format` `3` (`CLB3`), and active WAL segments use `WAL2` framing. Reject a manifest with a frame of any other format. Require offset zero and `level` in `0..=2`. Reject inconsistent magic. Keep the frame limits; `len` is exact file length and `decoded` sums raw group and footer sizes. Check all arithmetic before seeking, allocating or converting to host sizes.
 
 Use little-endian fixed integers, shortest unsigned LEB128 `V`, ZigZag `i64` as `S`, `V`-prefixed variable bytes/lists, UTF-8 strings, one-byte tags/booleans, 32-byte SHA-256 digests, and raw IEEE binary64 bits. Reject overflow, noncanonical encodings, unknown tags, trailing data and inconsistent lengths.
 
-1. **Envelope & trailer**: Write 8-byte header (`CLB2` or `CLB3`, level byte, three zero bytes), contiguous zstd-compressed groups (each one independent zstd frame, `<= 1 MiB` window), compressed footer, and fixed 24-byte trailer (`footer_offset`, `compressed_bytes`, `decoded_bytes`). Manifest `digest` is SHA-256 over header, compressed footer, and trailer; pin exact `first`, `last`, `min_ns`, `max_ns`, and unique `count` in the checksummed manifest.
-2. **Footer, postings & directory**: Preserve `CLB2` footer order (five extrema as `V`, sorted distinct `Series` dictionary assigning dense `u32` IDs, SHA-256 domain-tagged label postings with delta-varint IDs, contiguous group directory with per-group SHA-256 and ID/time extrema, and sorted disjoint sequence runs).
-3. **`CLB2` groups**: Retain full read compatibility for existing `CLB2` groups (64–256 KiB decoded, per-chunk `sequence`/`event_ns`/`received_ns`/`start_ns` DoD, packed flags, and tags 0..=4).
-4. **`CLB3` SOTA columnar groups**: Target 256 KiB decoded groups (split at row boundaries before 512 KiB, allowing single oversized rows within 32 MiB) and 1,024–4,096 sample chunks per series. Each group begins with a delta-varint **shared batch table** `[(seq_base, received_ns, common_event_ns)]` capturing ingest batch headers shared across series. Each chunk encodes `V` series ID, `V` positive row count, metadata mode (referencing shared batch `(batch_id, slot)` + `event_ns` offset with 0-offset fast path, or direct DoD fallback for unbatched rows — reconstructing exact `sequence`, `event_ns`, and `received_ns` bit-for-bit), constant-flag fast paths for `start_ns`, `explicit_time`, and `flags`, and one value codec tag:
+1. **Envelope & trailer**: Write 8-byte header (`CLB3`, level byte, three zero bytes), contiguous zstd-compressed groups (each one independent zstd frame, `<= 1 MiB` window), compressed footer, and fixed 24-byte trailer (`footer_offset`, `compressed_bytes`, `decoded_bytes`). Manifest `digest` is SHA-256 over header, compressed footer, and trailer; pin exact `first`, `last`, `min_ns`, `max_ns`, and unique `count` in the checksummed manifest.
+2. **Footer, postings & directory**: Write the footer in this order: (five extrema as `V`, sorted distinct `Series` dictionary assigning dense `u32` IDs, SHA-256 domain-tagged label postings with delta-varint IDs, contiguous group directory with per-group SHA-256 and ID/time extrema, and sorted disjoint sequence runs).
+3. **Columnar groups**: Target 256 KiB decoded groups (split at row boundaries before 512 KiB, allowing single oversized rows within 32 MiB) and 1,024–4,096 sample chunks per series. Each group begins with a delta-varint **shared batch table** `[(seq_base, received_ns, common_event_ns)]` capturing ingest batch headers shared across series. Each chunk encodes `V` series ID, `V` positive row count, metadata mode (referencing shared batch `(batch_id, slot)` + `event_ns` offset with 0-offset fast path, or direct DoD fallback for unbatched rows — reconstructing exact `sequence`, `event_ns`, and `received_ns` bit-for-bit), constant-flag fast paths for `start_ns`, `explicit_time`, and `flags`, and one value codec tag:
    - `Tag 0` Constant (`Stale`, `Int`, or bit-identical `Double`);
    - `Tag 1` Integer 2nd-order DoD (wrapping `i64` second differences);
    - `Tag 2` **Decimal 2nd-order DoD** (`scale = 10^k` for `k in 0..=9` using 2nd-order ZigZag differences on scaled `i64`, selected only when `(n as f64 / factor).to_bits() == bits` holds bit-for-bit for every row including `-0.0`);
    - `Tag 3` **Bit-level Gorilla/Chimp XOR** packing leading/trailing zero runs for arbitrary non-decimal IEEE-754 doubles (preserving exact NaN payloads and `-0.0`);
    - `Tag 4` Histograms (preserving explicit/exponential schemas, bounds, zero thresholds, and exact bucket counts, with delta-encoded monotonic counts where smaller).
 
-- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_mixed_store_and_pinned_reclamation`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_histogram_payloads_preserve_nan_and_signed_zero`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::exact_columns_flags_predictors_and_decimal`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::corrupt_group_trailer_header_and_reauthenticated_footer`
@@ -185,7 +194,7 @@ Use little-endian fixed integers, shortest unsigned LEB128 `V`, ZigZag `i64` as 
 ### req-bk7x2m: Columnar segment format (`VLC1`) and block indexing
 
 Seal new generations into single-file immutable columnar segments
-`seg-<n>.col` (`VLC1`, version 1) using little-endian fixed ints, shortest
+`seg-<n>.col` (`VLC1`, version 2) using little-endian fixed ints, shortest
 LEB128 varints, and explicit codec tags, partitioned into row-group blocks
 (target 4,096–8,192 rows, `<= 16 MiB` decoded per block, allowing short
 final, byte-limited, single oversized record up to `MAX_RECORD_LINE_BYTES`,
@@ -212,23 +221,41 @@ Store per-block joint `(service_id, level, count)` tuples, conservative
 `Option<f64>` `max_duration_ms`, bounded complete logical-path presence
 metadata (with `key_directory_overflow` disabling absence pruning),
 `over_budget_keys`, and `has_noncanonical_id` flags. Build versioned
-pure-Rust `BinaryFuse8` (`v1`: `seed: u64`, `segment_length/count/count_length: u32`,
-`V`-prefixed fingerprints, `domain || len_u32 || bytes` SHA-256 + SplitMix64
-3-wise Graf & Lemire probe, post-build self-check, golden vectors; omit on
-failure) using the shared `v2` ASCII-folded alphanumeric (`[0-9a-z]`)
+pure-Rust `BinaryFuse8` (`v2`: `seed: u64`, `segment_length/count/count_length: u32`,
+`V`-prefixed fingerprints, the keys below + SplitMix64 3-wise Graf &
+Lemire probe, post-build self-check, golden vectors; omit on failure) using the shared `v2` ASCII-folded alphanumeric (`[0-9a-z]`)
 trigram+word tokenizer for text, domain-tagged canonical/string IDs, and
 reachable `(path, value)` pairs (dropping highest-cardinality keys first
 under size caps). Propagate any omitted/over-budget block key to segment-level
 unknown state so neither segment nor block filters ever false-negative prune.
-Retain full read compatibility for legacy v7 `seg-<n>.jsonl.zst` +
-`seg-<n>.blocks`.
+
+Let `mix(a, b)` be the XOR of both halves of the 128-bit product `a * b`, and
+`P0 = 0xa0761d6478bd642f`, `P1 = 0xe7037ed1a0b428db`, `P2 = 0x8ebc6af09c88c6e3`.
+`hash(seed, bytes)` starts with `h = seed ^ P0`. While more than 16 bytes
+follow position `i`, which starts at 0, set `h = mix(u64(i) ^ P1, u64(i + 8) ^ h)`
+and advance `i` by 16. Let `n` be the length, and `(a, b)` be: `(u64(n - 16), u64(n - 8))`
+from 16 bytes on; `(u64(0), u64(n - 8))` from 8 on; `(u32(0), u32(n - 4))` from 4
+on; else `(byte(0) << 16 | byte(n / 2) << 8 | byte(n - 1), 0)`, or zeros without
+bytes. The result is `mix(P1 ^ n, mix(a ^ P1, b ^ h) ^ P2)`. Words are
+little-endian. The key of an id, code, word or trigram is `hash(domain, bytes)`,
+and that of a pair is `hash(hash(4, path), value)`, where the domains are 0 for trace
+ids, 1 for span ids, 2 for trigrams, 3 for words and 5 for codes. Tables of keys in
+memory hash them again with a random state. Leave out the
+tokens of a value only if its bytes are equal to those of an earlier one whose
+tokens were added: a number or a nested value can have the same bytes, but no search
+finds it. Do not remember a value that has the key of another one.
+
+Store bodies in two columns: those of records with `severity_number >= 17`, and
+all others. A column of its own has for each row whether it has no body, or in
+which of the two it is; an explicit null is a body. Leave out a column without
+any row. A reader finds a body only by this column, whatever the level of the
+record is, and reads a column of bodies only if a row that it needs is in it.
+Give the dictionary codes of both one common meaning before grouping by them.
 
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::every_block_decodes_alone_with_its_own_definitions`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::a_search_text_can_start_and_end_within_words`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::no_damage_to_the_index_changes_an_answer_or_panics`
-- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::an_index_of_another_payload_is_not_used`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::without_room_a_segment_is_sealed_without_an_index`
-- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::the_seal_trailer_is_skipped_by_decoders`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_never_exclude_a_matching_block`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::nested_and_typed_values_are_reachable_by_equality`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::keys_over_budget_are_marked_and_never_pruned`
@@ -262,14 +289,14 @@ for the same block. Replay and `--verify` read full blocks/generations.
 
 ### req-bv6c3w: On-demand verification and explicit compaction
 
-`vela maintain --verify` reads every sealed segment (`VLC1` `seg-<n>.col`
-and legacy `seg-<n>.jsonl.zst`) in full within the background read limit
+`vela maintain --verify` reads every sealed segment (`VLC1` `seg-<n>.col`)
+in full within the background read limit
 and checks it against its index: seal binding, `VLC1` header/footer/trailer
 SHA-256, every column chunk / frame content checksum, decoded lengths, and
 exact record count. It needs no owner lock, runs while the owner is live,
 reports each damaged generation, exits non-zero on damage without mutating
 disk state, and is mutually exclusive with `--force-compact`. `vela serve`
-does not reread sealed segments, and readers ignore legacy `checks.json`.
+does not reread sealed segments.
 
 `vela maintain --force-compact` requires `--config` (or persisted validated
 policy) for authoritative global/metric disk caps, resident limits, block

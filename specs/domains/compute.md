@@ -70,16 +70,14 @@ trees for unreferenced fields:
   equivalent reductions once per record.
 - Optimized execution must match reference execution on results, ordering,
   truncation, and coverage (`optimized_scan == reference_scan`), reporting
-  every damaged read chunk/frame while trusting v7/v8 indexes without
+  every damaged read chunk/frame while trusting indexes without
   reading data chunks/frames.
 
 - Verified-by: `test:rust/crates/vela-cel/tests/alloc.rs::both_tiers_are_allocation_free`
 - Verified-by: `test:rust/crates/vela-cli/tests/live_alloc.rs::warmed_live_dispatch_does_not_allocate`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::projection_escapes_and_file_local_definitions`
-- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::v5_full_payload_tag_and_pruning`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
 - Verified-by: `test:rust/crates/vela-fs/src/prefilter.rs::skipped_lines_never_match`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::plans_on_columns_equal_plans_on_lines`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::streams_give_the_same_with_any_number_of_threads`
 

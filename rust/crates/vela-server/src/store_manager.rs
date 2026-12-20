@@ -8214,12 +8214,12 @@ max_bytes = "256KiB"
         let manifest: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
         assert!(
             manifest.get("active_wal").is_none() || manifest["active_wal"].is_null(),
-            "close_writers must seal active WAL2 into CLB3 even when legacy metrics/ is absent: {manifest}"
+            "close_writers must seal active WAL2 into CLB4 even when legacy metrics/ is absent: {manifest}"
         );
         let frames = manifest["frames"].as_array().unwrap();
         assert!(
-            frames.iter().any(|f| f["format"] == 3),
-            "expected sealed CLB3 block in manifest: {manifest}"
+            frames.iter().any(|f| f["format"] == 4),
+            "expected sealed CLB4 block in manifest: {manifest}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

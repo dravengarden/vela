@@ -1,4 +1,4 @@
-//! CLB3 SOTA columnar metric groups: shared group-level batch table,
+//! CLB4 SOTA columnar metric groups: shared group-level batch table,
 //! constant-flag fast paths, 2nd-order Decimal/Int `DoD`, bit-level Gorilla/Chimp XOR,
 //! and compact delta-encoded explicit histograms.
 use super::{Record, Sample, V, binary, compatible, get, invalid, io, put, unzig, zig};
@@ -757,7 +757,7 @@ pub(in crate::raw) fn decode_batch_table(
     Ok(())
 }
 
-/// Encode a complete `CLB3` group from buffered `(series_id, rows)` chunks.
+/// Encode a complete `CLB4` group from buffered `(series_id, rows)` chunks.
 /// Builds a shared group-level batch table for repeated `(received_ns, event_ns)` headers
 /// and encodes each chunk with the smallest lossless representation.
 pub(in crate::raw) fn encode_group(chunks: &[(u64, Vec<Record>)]) -> Vec<u8> {
@@ -768,26 +768,33 @@ pub(in crate::raw) fn encode_group(chunks: &[(u64, Vec<Record>)]) -> Vec<u8> {
     let mut pair_counts: Map<(u64, u64), (u32, u64)> = Map::default();
     let mut recv_counts: Map<u64, (u32, u64, u64)> = Map::default();
     for (_, rows) in chunks {
-        for r in rows {
-            let key = (r.sample.received_ns, r.sample.event_ns);
-            pair_counts
-                .entry(key)
-                .and_modify(|(c, min_seq)| {
-                    *c = c.saturating_add(1);
-                    *min_seq = (*min_seq).min(r.sequence);
-                })
-                .or_insert((1, r.sequence));
-            recv_counts
-                .entry(r.sample.received_ns)
-                .and_modify(|(c, min_seq, min_ev)| {
-                    *c = c.saturating_add(1);
-                    *min_seq = (*min_seq).min(r.sequence);
-                    *min_ev = (*min_ev).min(r.sample.event_ns);
-                })
-                .or_insert((1, r.sequence, r.sample.event_ns));
+        for run in rows.chunk_by(|a, b| a.sample.received_ns == b.sample.received_ns) {
+            let first = &run[0];
+            let (count, seq, event) = recv_counts.entry(first.sample.received_ns).or_insert((
+                0,
+                first.sequence,
+                first.sample.event_ns,
+            ));
+            *count += run.len() as u32;
+            for r in run {
+                *seq = (*seq).min(r.sequence);
+                *event = (*event).min(r.sample.event_ns);
+            }
         }
     }
-
+    // Once the number of distinct pairs exceeds the threshold, no
+    // subsequent row can change the choice of table.
+    'pairs: for (_, rows) in chunks {
+        for r in rows {
+            let key = (r.sample.received_ns, r.sample.event_ns);
+            let (count, seq) = pair_counts.entry(key).or_insert((0, r.sequence));
+            *count += 1;
+            *seq = (*seq).min(r.sequence);
+            if pair_counts.len() > recv_counts.len().saturating_mul(2) {
+                break 'pairs;
+            }
+        }
+    }
     let use_recv_only = pair_counts.len() > recv_counts.len().saturating_mul(2);
     let mut batches: Vec<BatchEntry> = if use_recv_only {
         recv_counts
@@ -861,6 +868,45 @@ pub(in crate::raw) fn encode_group(chunks: &[(u64, Vec<Record>)]) -> Vec<u8> {
     out
 }
 
+/// A request often sends several consecutive observations of each series,
+/// sometimes interleaving them at a fixed stride. Store one slot per run.
+fn batch_runs(
+    rows: &[Record],
+    batches: &[BatchEntry],
+    ids: &Map<u64, u32>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let start = out.len();
+    let same = |a: &Record, b: &Record| a.sample.received_ns == b.sample.received_ns;
+    let pair = rows.windows(2).find(|w| same(&w[0], &w[1]))?;
+    let step = pair[1].sequence.checked_sub(pair[0].sequence)?;
+    let mut prev = [0u64; 2];
+    out.push(4);
+    put(step, out);
+    for run in rows.chunk_by(same) {
+        let bid = *ids.get(&run[0].sample.received_ns)?;
+        let slot = run[0]
+            .sequence
+            .checked_sub(batches[bid as usize].seq_base)?;
+        if !run
+            .windows(2)
+            .all(|w| w[1].sequence.checked_sub(w[0].sequence) == Some(step))
+        {
+            return None;
+        }
+        for (last, x) in prev.iter_mut().zip([u64::from(bid), slot]) {
+            put(zig(x.wrapping_sub(*last).cast_signed()), out);
+            *last = x;
+        }
+        put(run.len() as u64, out);
+        // Leave short runs to the column codecs.
+        if out.len() - start >= rows.len() {
+            return None;
+        }
+    }
+    Some(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_chunk(
     series_id: u64,
@@ -880,9 +926,23 @@ fn encode_chunk(
     //   1 => shared-batch with 0 event_ns offset (fastest & smallest for 1-scrape batches)
     //   2 => shared-batch with signed DoD event_ns offset
     //   3 => shared-batch (received_ns + seq_base) with direct stride/DoD event_ns
+    //   4 => runs with a common sequence step and direct stride/DoD event_ns
     //   0 => direct DoD fallback
     let mut use_mode = 0u8;
-    if !batches.is_empty() {
+    let start = out.len();
+    if exact_batch.is_empty()
+        && !batches.is_empty()
+        && rows.len() >= 4
+        && batch_runs(rows, batches, recv_batch, out).is_some()
+    {
+        use_mode = 4;
+        buf_u64_a.clear();
+        buf_u64_a.extend(rows.iter().map(|r| r.sample.event_ns));
+        encode_stride_u64(buf_u64_a, out);
+    } else {
+        out.truncate(start);
+    }
+    if use_mode == 0 && !batches.is_empty() {
         let mut all_exact = !exact_batch.is_empty();
         if all_exact {
             buf_u64_a.clear();
@@ -947,7 +1007,7 @@ fn encode_chunk(
         }
     }
 
-    if use_mode != 2 && use_mode != 3 {
+    if use_mode < 2 {
         out.push(use_mode);
         if use_mode == 1 {
             encode_stride_u64(buf_u64_a, out);
@@ -1278,7 +1338,44 @@ fn encode_explicit_hist_delta(rows: &[Record]) -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// Direct streaming / vectorized CLB3 decoders.
+// Direct streaming / vectorized CLB4 decoders.
+
+fn decode_batch_runs(
+    b: &mut &[u8],
+    batches: &[BatchEntry],
+    n: usize,
+    need_received: bool,
+    keys: &mut Keys,
+) -> io::Result<()> {
+    let step = get(b)?;
+    keys.sequence.clear();
+    keys.sequence.reserve(n);
+    keys.received.clear();
+    if need_received {
+        keys.received.reserve(n);
+    }
+    let (mut bid, mut slot) = (0u64, 0u64);
+    while keys.sequence.len() < n {
+        bid = bid.wrapping_add(unzig(get(b)?).cast_unsigned());
+        slot = slot.wrapping_add(unzig(get(b)?).cast_unsigned());
+        let len = usize::try_from(get(b)?).map_err(|_| invalid())?;
+        if len == 0 || len > n - keys.sequence.len() {
+            return Err(invalid());
+        }
+        let entry = batches
+            .get(usize::try_from(bid).map_err(|_| invalid())?)
+            .ok_or_else(invalid)?;
+        let first = entry.seq_base.checked_add(slot).ok_or_else(invalid)?;
+        let span = step.checked_mul(len as u64 - 1).ok_or_else(invalid)?;
+        first.checked_add(span).ok_or_else(invalid)?;
+        keys.sequence
+            .extend((0..len as u64).map(|i| first + i * step));
+        if need_received {
+            keys.received.resize(keys.sequence.len(), entry.received_ns);
+        }
+    }
+    Ok(())
+}
 
 /// Decode chunk keys (`sequence`, `event`, and optionally `received`).
 /// Leaves `b` positioned at `col_flags`.
@@ -1306,12 +1403,16 @@ pub(in crate::raw) fn keys(
             decode_dod_u64(b, n, &mut keys.event)?;
             decode_const_or_dod_u64(b, n, need_received, &mut keys.received)?;
         }
-        1..=3 => {
-            decode_stride_u64(b, n, scratch_a)?; // batch_ids
-            decode_stride_u64(b, n, scratch_b)?; // slots
+        1..=4 => {
+            if mode == 4 {
+                decode_batch_runs(b, batches, n, need_received, keys)?;
+            } else {
+                decode_stride_u64(b, n, scratch_a)?;
+                decode_stride_u64(b, n, scratch_b)?;
+            }
             if mode == 2 {
                 decode_dod_i64(b, n, scratch_i64)?;
-            } else if mode == 3 {
+            } else if mode >= 3 {
                 if !need_received
                     && let Some((&1, mut rest)) = b.split_first()
                     && let Some(stride) =
@@ -1324,6 +1425,9 @@ pub(in crate::raw) fn keys(
                 } else {
                     ordered = decode_stride_u64(b, n, &mut keys.event)?;
                 }
+            }
+            if mode == 4 {
+                return Ok(ordered);
             }
             keys.sequence.clear();
             keys.sequence.reserve(n);
@@ -1410,7 +1514,7 @@ fn skip_list(b: &mut &[u8]) -> io::Result<()> {
     skip_numbers(b, n)
 }
 
-/// Skip the remainder of a `CLB3` chunk after `keys()`.
+/// Skip the remainder of a `CLB4` chunk after `keys()`.
 pub(in crate::raw) fn skip(b: &mut &[u8], n: usize, exponential: bool) -> io::Result<()> {
     let (start_mode, exp_mode, flags_mode) = parse_col_flags(b)?;
     match start_mode {
@@ -1527,7 +1631,7 @@ pub(in crate::raw) fn skip(b: &mut &[u8], n: usize, exponential: bool) -> io::Re
     }
 }
 
-/// Direct vectorized decoding of numeric `CLB3` chunks into `(Starts, Vec<Reading>)`.
+/// Direct vectorized decoding of numeric `CLB4` chunks into `(Starts, Vec<Reading>)`.
 pub(in crate::raw) fn numbers(
     b: &mut &[u8],
     n: usize,
@@ -1629,7 +1733,7 @@ pub(in crate::raw) fn numbers(
     Ok((start, values))
 }
 
-/// Direct vectorized decoding of explicit histogram `CLB3` chunks into `Distributions`.
+/// Direct vectorized decoding of explicit histogram `CLB4` chunks into `Distributions`.
 pub(in crate::raw) fn distributions(
     b: &mut &[u8],
     event: &[u64],
@@ -1815,7 +1919,7 @@ pub(in crate::raw) fn distributions(
     Ok(true)
 }
 
-/// Decode full `Vec<Record>` from a `CLB3` chunk after `keys(..., need_received = true)`.
+/// Decode full `Vec<Record>` from a `CLB4` chunk after `keys(..., need_received = true)`.
 pub(in crate::raw) fn records(
     b: &mut &[u8],
     keys: &Keys,

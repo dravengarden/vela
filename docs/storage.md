@@ -230,7 +230,7 @@ frame integrity and pin a consistent snapshot without an owner lock.
 
 ### Blocks and indexes
 
-The manifest has version 2. `format: 3` (`CLB3`) is the only kind of block, and
+The manifest has version 2. `format: 4` (`CLB4`) is the only kind of block, and
 `WAL2` the only kind of active segment. Blocks
 are complete immutable columnar files at offset zero, with level (`0..=2`),
 exact length, decoded size, sequence and event extrema, sample count and
@@ -246,14 +246,15 @@ for field encodings and codec tags.
 
 | Region in file order | Contents |
 | --- | --- |
-| Header | Four ASCII bytes `CLB3`, level byte, three zero bytes |
+| Header | Four ASCII bytes `CLB4`, level byte, three zero bytes |
 | Chunk groups | Independent zstd frames targeting 256 KiB decoded (zstd level 3), ordered by series ID, event time and sequence |
 | Footer | Independent zstd frame with bounds, canonical series dictionary, inverted postings, group directory and maximal sequence runs |
 | Trailer | Three little-endian u64 values for footer offset, compressed size and decoded size |
 
-Each `CLB3` group starts with a delta-varint shared batch table
+Each `CLB4` group starts with a delta-varint shared batch table
 `[(seq_base, received_ns, common_event_ns)]`, followed by 1,024–4,096 sample
-columnar chunks with constant-flag fast paths, 2nd-order Int/Decimal DoD,
+columnar chunks with optional runs of equally spaced sequences within a batch,
+constant-flag fast paths, 2nd-order Int/Decimal DoD,
 bit-level Gorilla/Chimp XOR, and compact explicit/exponential histograms. The
 manifest SHA-256 covers the header, compressed footer and trailer. Each
 directory entry authenticates its compressed group separately. Resident

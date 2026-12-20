@@ -1,6 +1,6 @@
 //! One publication per slice. Extra passes are unpublished runs.
 use super::{Budget, Frame, Manifest, Record, Writer, boundary, fs, invalid, io};
-use crate::raw::{block, codec::clb3, fold};
+use crate::raw::{block, codec::clb4, fold};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, hash_map::Entry},
@@ -331,7 +331,7 @@ impl Stage {
         let pages = (f.last / 4096 - f.first / 4096 + 1).min(8192).min(f.count);
         // A seal has a small window, and often less than one full group.
         let cursor = if f.level == 0 {
-            let rows = (f.count as usize).min(clb3::MAX_CHUNK_ROWS) * size_of::<Record>();
+            let rows = (f.count as usize).min(clb4::MAX_CHUNK_ROWS) * size_of::<Record>();
             (block::SEAL_WINDOW + (512 << 10) + rows).saturating_add(2 * f.decoded.min(512 << 10))
         } else {
             2 << 20

@@ -1,7 +1,7 @@
 //! Each chunk has one identity, numeric type and histogram schema. Integers
 //! use modular arithmetic so even transitions between signed extremes invert.
 pub(super) mod binary;
-pub(super) mod clb3;
+pub(super) mod clb4;
 use super::{BTreeSet, Hash, Record, Sample, hash, invalid, io};
 use vela_core::raw::{SampleValue as V, Series};
 

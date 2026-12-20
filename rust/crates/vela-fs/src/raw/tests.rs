@@ -1444,7 +1444,9 @@ fn golden_mixed_store_and_pinned_reclamation() {
     m.frames.push(last);
     let mut golden = Sha256::new();
     for f in &m.frames {
-        golden.update(fs::read(root.join(f.name())).unwrap());
+        let block = fs::read(root.join(f.name())).unwrap();
+        assert_eq!(&block[..4], b"CLB4");
+        golden.update(block);
     }
     install_manifest(&root, &m);
     assert_eq!(d.read().coverage, Coverage::Complete);
@@ -1488,7 +1490,7 @@ fn golden_mixed_store_and_pinned_reclamation() {
     );
     assert_eq!(
         format!("{:x}", golden.finalize()),
-        "e8e77852d94edff953b3f6ffc8abc7d22c288ef07c22d36f7e4c2b3e52a3d2da"
+        "90fdb8215084521269b1955d588d23ee1ff3ea3caaec2b42d95054f30f924848"
     );
 }
 
@@ -1576,6 +1578,21 @@ fn corrupt_group_trailer_header_and_reauthenticated_footer() {
         let mut manifest = dir.manifest();
         manifest.frames[0] = forged.clone();
         install_manifest(&root, &manifest);
+        if i == first_hash {
+            // Runs are valid, but the posting commitment no longer matches.
+            for _ in 0..2 {
+                block::View::open(
+                    &path,
+                    File::open(&path).unwrap(),
+                    &forged,
+                    false,
+                    false,
+                    None,
+                    |_, _| {},
+                )
+                .unwrap();
+            }
+        }
         damaged("excluded");
         assert!(
             forged
@@ -1588,20 +1605,20 @@ fn corrupt_group_trailer_header_and_reauthenticated_footer() {
 
 /// The records of a group, of which every chunk has this series.
 fn decode_group(data: &[u8], series: &Arc<Series>) -> io::Result<Vec<Record>> {
-    use codec::clb3;
+    use codec::clb4;
     let mut b = data;
     let mut batches = vec![];
-    clb3::decode_batch_table(&mut b, &mut batches)?;
-    let mut keys = clb3::Keys::default();
+    clb4::decode_batch_table(&mut b, &mut batches)?;
+    let mut keys = clb4::Keys::default();
     let mut out = vec![];
     for _ in 0..codec::get(&mut b)? {
         codec::get(&mut b)?;
         let (mut x, mut y, mut z) = (vec![], vec![], vec![]);
         let left = 1 << 20;
-        clb3::keys(
+        clb4::keys(
             &mut b, &batches, left, true, &mut keys, &mut x, &mut y, &mut z,
         )?;
-        out.append(&mut clb3::records(&mut b, &keys, series)?);
+        out.append(&mut clb4::records(&mut b, &keys, series)?);
     }
     assert!(b.is_empty());
     Ok(out)
@@ -1641,7 +1658,7 @@ fn exact_columns_flags_predictors_and_decimal() {
         // Alone and as the second one of a group.
         let mut first = rows[0].clone();
         first.sequence = 7;
-        let group = codec::clb3::encode_group(&[(0, vec![first.clone()]), (1, rows.clone())]);
+        let group = codec::clb4::encode_group(&[(0, vec![first.clone()]), (1, rows.clone())]);
         let decoded = decode_group(&group, &rows[0].sample.series).unwrap();
         assert_eq!(
             serde_json::to_vec(&[&[first], &rows[..]].concat()).unwrap(),
@@ -2032,11 +2049,12 @@ fn manifest_rejects_invalid_format_level_and_offsets() {
     drop(w);
     let root = dir.0.join(ROOT);
     let orig = dir.manifest();
-    let damages: [fn(&mut serde_json::Value); 10] = [
+    let damages: [fn(&mut serde_json::Value); 11] = [
         |f| f["format"] = 0.into(),
         |f| f["format"] = 1.into(),
         |f| f["format"] = 2.into(),
-        |f| f["format"] = 4.into(),
+        |f| f["format"] = 3.into(),
+        |f| f["format"] = 5.into(),
         |f| drop(f.as_object_mut().unwrap().remove("format")),
         |f| f["level"] = 3.into(),
         |f| f["level"] = serde_json::Value::Null,
@@ -3292,7 +3310,7 @@ fn metric_planner_narrows_wal_and_admits_multi_thousand_series_range_queries() {
 }
 
 #[test]
-fn clb3_codecs_roundtrip_bit_exact_including_signed_zero_nan_decimal_gorilla_and_histograms() {
+fn clb4_codecs_roundtrip_bit_exact_including_signed_zero_nan_decimal_gorilla_and_histograms() {
     let dir = Temp::new();
     let mut w = dir.writer();
     let base_ns = 1_700_000_000_000_000_000u64;
@@ -3423,7 +3441,7 @@ fn clb3_codecs_roundtrip_bit_exact_including_signed_zero_nan_decimal_gorilla_and
     w.compact(b_big).unwrap();
     let m = dir.manifest();
     assert!(!m.frames.is_empty());
-    assert!(m.frames.iter().all(|f| f.block && f.format == 3));
+    assert!(m.frames.iter().all(|f| f.block && f.format == 4));
     drop(w);
 
     let snap = read_raw(&dir.0, 0, u64::MAX);
@@ -3499,7 +3517,7 @@ fn wal2_grouped_sync_lock_free_reads_and_power_loss_gap_recovery() {
         assert!(len > 36);
     }
 
-    // Reopen recovers valid prefix (batch 1), ignores torn batch 2, seals to CLB3,
+    // Reopen recovers valid prefix (batch 1), ignores torn batch 2, seals to CLB4,
     // and records durable `power_loss_gap`!
     let w2 = dir.writer();
     assert_eq!(w2.position().map(|p| p.sequence), Some(2));
@@ -3517,7 +3535,7 @@ fn wal2_grouped_sync_lock_free_reads_and_power_loss_gap_recovery() {
         dir.manifest()
             .frames
             .iter()
-            .all(|f| f.block && f.format == 3)
+            .all(|f| f.block && f.format == 4)
     );
     assert!(dir.manifest().active_wal.is_none());
 }
@@ -3529,7 +3547,7 @@ fn blocks_and_wal2_agree_with_and_without_the_footer_cache() {
     let dir = Temp::new();
     let root = dir.0.join(ROOT);
     let mut w = dir.writer();
-    // Write initial CLB3 block via strict path.
+    // Write initial CLB4 block via strict path.
     let base = 1_000_000_000u64;
     let b = Budget {
         now_ns: base + 10_000_000_000,
@@ -3608,7 +3626,7 @@ fn blocks_and_wal2_agree_with_and_without_the_footer_cache() {
         c1.bytes_read
     );
 
-    // Clean shutdown seals WAL2 into CLB3 cleanly with zero power_loss_gap!
+    // Clean shutdown seals WAL2 into CLB4 cleanly with zero power_loss_gap!
     w.flush_on_shutdown(b).unwrap();
     drop(w);
     let final_snap = read_raw(&dir.0, 0, u64::MAX);
@@ -3921,7 +3939,7 @@ fn warm_footer_cache_skips_excluded_exponential_histogram_in_selected_group() {
     let mut gauge = sample(base, V::Double(42.0f64.to_bits()));
     Arc::make_mut(&mut gauge.series).name = "zzz_sibling_gauge".into();
 
-    // Put both series in the exact same CLB3 group.
+    // Put both series in the exact same CLB4 group.
     w.append([Ok(exp), Ok(gauge)], [], b).unwrap();
     w.compact(b).unwrap();
     drop(w);
@@ -4019,20 +4037,20 @@ fn wal2_wins_timestamp_ties_over_sealed_blocks() {
 }
 
 #[test]
-fn clb3_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
-    use super::codec::clb3;
+fn clb4_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
+    use super::codec::clb4;
 
-    let mut ks = clb3::Keys::default();
+    let mut ks = clb4::Keys::default();
     let mut sa = Vec::new();
     let mut sb = Vec::new();
     let mut si = Vec::new();
 
     // 1. Oversized chunk row count (> MAX_CHUNK_ROWS) must fail in `keys()` before allocation.
     let mut bad_keys = Vec::new();
-    codec::put((clb3::MAX_CHUNK_ROWS + 1) as u64, &mut bad_keys);
+    codec::put((clb4::MAX_CHUNK_ROWS + 1) as u64, &mut bad_keys);
     bad_keys.push(0); // mode = direct
     assert!(
-        clb3::keys(
+        clb4::keys(
             &mut bad_keys.as_slice(),
             &[],
             u64::MAX,
@@ -4045,17 +4063,17 @@ fn clb3_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
         .is_err()
     );
 
-    // Helper: encode a 1-chunk CLB3 group and slice out `(batches, body_after_keys)`.
-    let encode_body = |rows: Vec<Record>| -> (Vec<clb3::BatchEntry>, clb3::Keys, Vec<u8>) {
-        let group = clb3::encode_group(&[(0, rows)]);
+    // Helper: encode a 1-chunk CLB4 group and slice out `(batches, body_after_keys)`.
+    let encode_body = |rows: Vec<Record>| -> (Vec<clb4::BatchEntry>, clb4::Keys, Vec<u8>) {
+        let group = clb4::encode_group(&[(0, rows)]);
         let mut cursor = group.as_slice();
         let mut batches = Vec::new();
-        clb3::decode_batch_table(&mut cursor, &mut batches).unwrap();
+        clb4::decode_batch_table(&mut cursor, &mut batches).unwrap();
         assert_eq!(codec::get(&mut cursor).unwrap(), 1); // chunk_count = 1
         assert_eq!(codec::get(&mut cursor).unwrap(), 0); // series_id = 0
-        let mut decoded_keys = clb3::Keys::default();
+        let mut decoded_keys = clb4::Keys::default();
         let (mut scratch_u0, mut scratch_u1, mut scratch_i) = (Vec::new(), Vec::new(), Vec::new());
-        clb3::keys(
+        clb4::keys(
             &mut cursor,
             &batches,
             u64::MAX,
@@ -4069,7 +4087,7 @@ fn clb3_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
         (batches, decoded_keys, cursor.to_vec())
     };
 
-    // 2. Non-zero trailing padding bit in explicit_time bitmap rejected by `clb3::skip` and `records`.
+    // 2. Non-zero trailing padding bit in explicit_time bitmap rejected by `clb4::skip` and `records`.
     let mut r0 = Record {
         sequence: 1,
         sample: sample(100, V::Int(10)),
@@ -4087,15 +4105,15 @@ fn clb3_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
     assert_eq!((body[0] >> 2) & 0x03, 2);
     let mut bad_pad = body.clone();
     bad_pad[2] |= 0b1000_0000;
-    assert!(clb3::skip(&mut bad_pad.as_slice(), 2, false).is_err());
-    assert!(clb3::records(&mut bad_pad.as_slice(), &k, &series).is_err());
+    assert!(clb4::skip(&mut bad_pad.as_slice(), 2, false).is_err());
+    assert!(clb4::records(&mut bad_pad.as_slice(), &k, &series).is_err());
 
-    // 3. Overlong non-canonical LEB128 varint in Tag 1 (Int DoD) rejected by `clb3::skip`.
+    // 3. Overlong non-canonical LEB128 varint in Tag 1 (Int DoD) rejected by `clb4::skip`.
     let mut bad_leb = body.clone();
     let last_idx = bad_leb.len() - 1;
     bad_leb[last_idx] = 0x80;
     bad_leb.push(0x00);
-    assert!(clb3::skip(&mut bad_leb.as_slice(), 2, false).is_err());
+    assert!(clb4::skip(&mut bad_leb.as_slice(), 2, false).is_err());
 
     // 4. Gorilla Tag 3 changed-value marker (`1`) with zero XOR rejected by both `records` and `skip`.
     let f_rows = vec![
@@ -4116,8 +4134,8 @@ fn clb3_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
     // lead=0 (5 bits), len_m1=0 (6 bits -> 1 bit), payload=0 (1 bit -> xor == 0!).
     let mut bad_gorilla = f_body[..2 + 1 + 8].to_vec();
     bad_gorilla.extend_from_slice(&[0xC0, 0x00]);
-    assert!(clb3::records(&mut bad_gorilla.as_slice(), &fk, &series).is_err());
-    assert!(clb3::skip(&mut bad_gorilla.as_slice(), 2, false).is_err());
+    assert!(clb4::records(&mut bad_gorilla.as_slice(), &fk, &series).is_err());
+    assert!(clb4::skip(&mut bad_gorilla.as_slice(), 2, false).is_err());
 }
 
 #[test]
@@ -4180,7 +4198,7 @@ fn storage_full_unclean_recovery_rotates_epoch_and_blocks_old_wal2_append() {
     fs::write(&wal_path, &raw_bytes).unwrap();
 
     // Reopen with a tight disk_cap: enough for manifest + CURRENT update (~600B),
-    // NOT enough for staging a new CLB3 recovery block + manifest!
+    // NOT enough for staging a new CLB4 recovery block + manifest!
     let tight_cap = cur_bytes + 700;
     let mut w2 = Writer::open_with_budget(
         &dir.0,
@@ -4389,8 +4407,8 @@ fn small_cap_seal_and_retry_propagates_non_resource_errors_and_reloads() {
 }
 
 #[test]
-fn clb3_selective_skip_rejects_out_of_range_constant_flags() {
-    use super::codec::clb3;
+fn clb4_selective_skip_rejects_out_of_range_constant_flags() {
+    use super::codec::clb4;
 
     // 1. Direct codec check: constant flags_mode=1 with u32::MAX + 1 (4294967296).
     let mut r0 = Record {
@@ -4404,15 +4422,15 @@ fn clb3_selective_skip_rejects_out_of_range_constant_flags() {
     r0.sample.flags = 7;
     r1.sample.flags = 7;
     let series = r0.sample.series.clone();
-    let group = clb3::encode_group(&[(0, vec![r0, r1])]);
+    let group = clb4::encode_group(&[(0, vec![r0, r1])]);
     let mut cursor = group.as_slice();
     let mut batches = Vec::new();
-    clb3::decode_batch_table(&mut cursor, &mut batches).unwrap();
+    clb4::decode_batch_table(&mut cursor, &mut batches).unwrap();
     assert_eq!(codec::get(&mut cursor).unwrap(), 1);
     assert_eq!(codec::get(&mut cursor).unwrap(), 0);
-    let mut decoded_keys = clb3::Keys::default();
+    let mut decoded_keys = clb4::Keys::default();
     let (mut s0, mut s1, mut si) = (Vec::new(), Vec::new(), Vec::new());
-    clb3::keys(
+    clb4::keys(
         &mut cursor,
         &batches,
         u64::MAX,
@@ -4431,8 +4449,8 @@ fn clb3_selective_skip_rejects_out_of_range_constant_flags() {
     bad_body.extend_from_slice(&cursor[..2]);
     codec::put(u64::from(u32::MAX) + 1, &mut bad_body); // 4294967296
     bad_body.extend_from_slice(&cursor[3..]);
-    assert!(clb3::skip(&mut bad_body.as_slice(), 2, false).is_err());
-    assert!(clb3::records(&mut bad_body.as_slice(), &decoded_keys, &series).is_err());
+    assert!(clb4::skip(&mut bad_body.as_slice(), 2, false).is_err());
+    assert!(clb4::records(&mut bad_body.as_slice(), &decoded_keys, &series).is_err());
 }
 
 #[test]
@@ -5007,5 +5025,147 @@ fn copies_of_a_series_take_memory_once() {
         append(&mut w, vec![copy(1000)]);
         takes_once(&w, 1001);
         assert_eq!(dir.read().records.len(), 1001);
+    }
+}
+
+#[test]
+fn batch_runs_match_original_records_and_selective_keys() {
+    use codec::clb4;
+    let mut state = 17u64;
+    let mut random = |n| {
+        state = crate::col::fuse::splitmix64(state);
+        state % n
+    };
+    for round in 0..128 {
+        let step = 1 + random(500);
+        let mut rows = vec![];
+        let mut t = 0;
+        for j in 0..(2 + random(10)) {
+            let first = 1 + (12 - j) * 100_000 + random(1000);
+            for i in 0..(12 + random(40)) {
+                t += if round % 2 == 0 { 5 } else { 1 + random(20) };
+                let mut s = sample(t, V::Int(random(1000).cast_signed()));
+                // A batch can recur at a different slot after another one.
+                s.received_ns = j % 2;
+                let jitter = u64::from(round % 3 == 0 && j == 0 && i == 2);
+                rows.push(Record {
+                    sequence: first + i * step + jitter,
+                    sample: s,
+                });
+            }
+        }
+        let data = clb4::encode_group(&[(0, rows.clone())]);
+        let mut b = data.as_slice();
+        let mut batches = vec![];
+        clb4::decode_batch_table(&mut b, &mut batches).unwrap();
+        assert_eq!(codec::get(&mut b).unwrap(), 1);
+        assert_eq!(codec::get(&mut b).unwrap(), 0);
+        let mut header = b;
+        assert_eq!(codec::get(&mut header).unwrap(), rows.len() as u64);
+        assert_eq!(header[0] == 4, round % 3 != 0);
+        let mut keys = clb4::Keys::default();
+        clb4::keys(
+            &mut b,
+            &batches,
+            rows.len() as u64,
+            false,
+            &mut keys,
+            &mut vec![],
+            &mut vec![],
+            &mut vec![],
+        )
+        .unwrap();
+        let times = keys.stride.map_or(keys.event, |s| s.times(0..rows.len()));
+        for (i, r) in rows.iter().enumerate() {
+            assert_eq!(
+                (keys.sequence[i], times[i]),
+                (r.sequence, r.sample.event_ns)
+            );
+        }
+        let decoded = decode_group(&data, &rows[0].sample.series).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&decoded).unwrap(),
+            serde_json::to_vec(&rows).unwrap()
+        );
+    }
+}
+
+#[test]
+fn batch_runs_reject_invalid_extents_and_sequence_overflow() {
+    use codec::clb4;
+    let batches = [clb4::BatchEntry {
+        seq_base: u64::MAX - 1,
+        received_ns: 0,
+        common_event_ns: 0,
+    }];
+    // n=2, mode 4, step=1, batch delta=0, slot delta=0, length=2, constant event.
+    let good = [2, 4, 1, 0, 0, 2, 0, 0];
+    for need in [false, true] {
+        let read = |mut b: &[u8]| {
+            clb4::keys(
+                &mut b,
+                &batches,
+                2,
+                need,
+                &mut clb4::Keys::default(),
+                &mut vec![],
+                &mut vec![],
+                &mut vec![],
+            )
+        };
+        read(&good).unwrap();
+        for (at, bad) in [(2, 2), (3, 2), (4, 2), (4, 4), (5, 0), (5, 3)] {
+            let mut bytes = good;
+            bytes[at] = bad;
+            assert!(read(&bytes).is_err());
+        }
+        for len in 0..good.len() {
+            assert!(read(&good[..len]).is_err());
+        }
+    }
+}
+
+#[test]
+fn cached_runs_match_random_sequences_and_do_not_replace_dictionary_checks() {
+    let tmp = Temp::new();
+    let mut state = 53u64;
+    for file in 1..=20 {
+        let mut seq = 1;
+        let mut expected = vec![];
+        let rows = (0..200)
+            .map(|t| {
+                state = crate::col::fuse::splitmix64(state);
+                seq += 1 + state % 5;
+                expected.push(seq);
+                Record {
+                    sequence: seq,
+                    sample: point(t),
+                }
+            })
+            .collect();
+        let frame = block_of(&tmp.0, 1, file, 0, rows);
+        let path = tmp.0.join(frame.name());
+        for intersects in [false, false, true, false, true] {
+            let mut found = vec![];
+            let view = block::View::open(
+                &path,
+                File::open(&path).unwrap(),
+                &frame,
+                false,
+                intersects,
+                None,
+                |a, b| found.extend(a..=b),
+            )
+            .unwrap();
+            assert_eq!(found, expected);
+            if intersects {
+                let decoded: Vec<_> = view
+                    .parts(&frame, 0, 199)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                assert_eq!(decoded.len(), 1);
+            }
+        }
     }
 }

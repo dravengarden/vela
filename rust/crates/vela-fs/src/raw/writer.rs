@@ -1923,7 +1923,7 @@ impl Writer {
         Ok(true)
     }
 
-    /// Clean shutdown hook: seal any pending `WAL2` into compact `CLB3` blocks within
+    /// Clean shutdown hook: seal any pending `WAL2` into compact `CLB4` blocks within
     /// `b`'s disk budget, falling back to preserving the synced `WAL2` if sealing
     /// does not fit inside `b`.
     ///

@@ -1,4 +1,4 @@
-//! Bounded concurrent LRU cache of verified immutable `CLB3` footers
+//! Bounded concurrent LRU cache of verified immutable `CLB4` footers
 //! keyed by `(path, len, manifest_digest, dev, ino, mtime, ctime)`.
 use super::{Found, Group, Hash, Places, Selected, parsed_bytes, series};
 use crate::raw::{

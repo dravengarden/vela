@@ -1,4 +1,4 @@
-//! Immutable CLB3 blocks. Group data is independent of the footer stream.
+//! Immutable CLB4 blocks. Group data is independent of the footer stream.
 pub(super) mod cache;
 mod canonical;
 mod identities;
@@ -6,7 +6,7 @@ mod spill;
 use super::selector::{Candidate, Filter};
 use super::{
     Digest, File, Frame, Hash, MAX_FRAME, Path, Record, Sha256,
-    codec::{clb3, compatible, get, put},
+    codec::{clb4, compatible, get, put},
     fold, hash, inflate, invalid, io, pread, secure,
     writer::boundary,
 };
@@ -27,7 +27,7 @@ use vela_compute::metric::{Distributions, Numbers};
 use vela_core::raw::{Kind, Series};
 
 /// Of a frame.
-pub(super) const FORMAT: u8 = 3;
+pub(super) const FORMAT: u8 = 4;
 
 fn check(ok: bool) -> io::Result<()> {
     if ok { Ok(()) } else { Err(invalid()) }
@@ -195,7 +195,7 @@ fn bounds(f: &Frame) -> [u64; 5] {
     [f.first, f.last, f.min_ns, f.max_ns, f.count]
 }
 fn header(level: u8) -> [u8; 8] {
-    [b'C', b'L', b'B', b'3', level, 0, 0, 0]
+    [b'C', b'L', b'B', b'4', level, 0, 0, 0]
 }
 
 // Sparse pages avoid allocating the entire first..last interval on backfill.
@@ -655,7 +655,7 @@ fn index(
                 && g.len <= zstd::zstd_safe::compress_bound(MAX_FRAME) as u64
                 && g.decoded > 0
                 && g.decoded <= MAX_FRAME as u64
-                && (g.decoded <= clb3::MAX_GROUP as u64 || g.count == 1)
+                && (g.decoded <= clb4::MAX_GROUP as u64 || g.count == 1)
                 && g.lo >= hi
                 && g.lo <= hi + u64::from(rows != 0)
                 && g.lo <= g.hi
@@ -692,8 +692,13 @@ fn index(
     )?;
     let mut digest = Sha256::new();
     let (mut end, mut total) = (0u64, 0u64);
+    // A runs-only pass skips dictionary checks. Cache its verified directory
+    // and spans separately from any use that requires a dictionary.
+    cache_ok |= build_cache && !postings;
+    let span_count = r.varint()?;
+    cache_ok &= span_count <= (cache::MAX_ENTRY_BYTES / size_of::<(u64, u64)>()) as u64;
     let mut cache_spans = Vec::new();
-    for i in 0..r.varint()? {
+    for i in 0..span_count {
         let gap = r.varint()?;
         let len = r.varint()?;
         check(len > 0 && if i == 0 { gap == f.first - 1 } else { gap > 0 })?;
@@ -825,8 +830,8 @@ pub(super) struct Cursor {
     pos: usize,
     chunks: u64,
     rows: std::vec::IntoIter<Record>,
-    keys: clb3::Keys,
-    batches: Vec<clb3::BatchEntry>,
+    keys: clb4::Keys,
+    batches: Vec<clb4::BatchEntry>,
     scratch_a: Vec<u64>,
     scratch_b: Vec<u64>,
     scratch_i64: Vec<i64>,
@@ -881,7 +886,9 @@ impl Index {
         check(file.metadata()?.len() == f.len && f.len >= 32)?;
         let cache_key = if let Some(path) = path {
             let key = cache::FooterKey::from_file(path, file, f.len, f.digest)?;
-            if let Some(parsed) = cache::get(&key) {
+            if let Some(parsed) = cache::get(&key)
+                && (matches!(depth, Check::Runs) || !parsed.dict.is_empty())
+            {
                 check(parsed.frame == cache::FrameMeta::from(f))?;
                 for &(a, b) in &parsed.spans {
                     span(a, b)?;
@@ -932,9 +939,7 @@ impl Index {
             }
             h.update(trailer);
             check(Hash::from(h.finalize()) == f.digest)?;
-            let build_cache = cache_key.is_some()
-                && matches!(depth, Check::All(_))
-                && size <= cache::MAX_ENTRY_BYTES as u64;
+            let build_cache = cache_key.is_some() && size <= cache::MAX_ENTRY_BYTES as u64;
             let directory = if whole {
                 let bytes = content.compressed.as_slice();
                 check(zstd::zstd_safe::find_frame_compressed_size(bytes) == Ok(bytes.len()))?;
@@ -1245,12 +1250,12 @@ impl Cursor {
             pos: 0,
             chunks: 0,
             rows: vec![].into_iter(),
-            keys: clb3::Keys::default(),
+            keys: clb4::Keys::default(),
             batches: vec![],
             scratch_a: vec![],
             scratch_b: vec![],
             scratch_i64: vec![],
-            cached_footer,
+            cached_footer: cached_footer.filter(|p| !p.dict.is_empty()),
             started: false,
             series: None,
             name: vec![],
@@ -1304,7 +1309,7 @@ impl Cursor {
         )?;
         self.group.run(usize_of(g.decoded)?)?;
         let mut b = self.group.data.as_slice();
-        clb3::decode_batch_table(&mut b, &mut self.batches)?;
+        clb4::decode_batch_table(&mut b, &mut self.batches)?;
         self.chunks = get(&mut b)?;
         check(self.chunks > 0 && self.chunks <= g.count)?;
         self.pos = self.group.data.len() - b.len();
@@ -1374,7 +1379,7 @@ impl Cursor {
             };
             let part = match &self.series {
                 Some(series) if lo < hi => Some(if Numbers::fit(series) {
-                    let (start_ns, values) = clb3::numbers(&mut b, n, lo..hi)?;
+                    let (start_ns, values) = clb4::numbers(&mut b, n, lo..hi)?;
                     Part::Numbers {
                         sequences: [lo, hi - 1].map(|i| sequence[i]),
                         numbers: Numbers {
@@ -1393,7 +1398,7 @@ impl Cursor {
                         distributions,
                     }
                 } else {
-                    let mut rows = clb3::records(&mut b, &self.keys, series)?;
+                    let mut rows = clb4::records(&mut b, &self.keys, series)?;
                     rows.truncate(hi);
                     rows.drain(..lo);
                     Part::Rows(rows)
@@ -1403,7 +1408,7 @@ impl Cursor {
                         .selected
                         .as_ref()
                         .is_some_and(|s| s.exponential.has(self.id));
-                    clb3::skip(&mut b, n, is_exp)?;
+                    clb4::skip(&mut b, n, is_exp)?;
                     None
                 }
             };
@@ -1428,7 +1433,7 @@ impl Cursor {
             return Ok(None);
         }
         let (mut rest, mut found) = (*b, None);
-        if clb3::distributions(&mut rest, &self.keys.event, range, series, &mut found)? {
+        if clb4::distributions(&mut rest, &self.keys.event, range, series, &mut found)? {
             *b = rest;
             return Ok(found);
         }
@@ -1523,7 +1528,7 @@ impl Cursor {
         }
         let mut b = &self.group.data[self.pos..];
         let series = self.series.as_ref().ok_or_else(invalid)?;
-        let rows = clb3::records(&mut b, &self.keys, series)?;
+        let rows = clb4::records(&mut b, &self.keys, series)?;
         self.pos = self.group.data.len() - b.len();
         Ok(Some(rows))
     }
@@ -1575,7 +1580,7 @@ impl Cursor {
         let mut b = &self.group.data[self.pos..];
         let need_received =
             force_received || self.series.as_ref().is_some_and(|s| !Numbers::fit(s));
-        let ordered = clb3::keys(
+        let ordered = clb4::keys(
             &mut b,
             &self.batches,
             room.ok_or_else(invalid)?,
@@ -1816,8 +1821,8 @@ impl Builder<'_> {
         if pending.is_empty() {
             return Ok(());
         }
-        let data = clb3::encode_group(&pending);
-        if data.len() > clb3::MAX_GROUP {
+        let data = clb4::encode_group(&pending);
+        if data.len() > clb4::MAX_GROUP {
             if pending.len() > 1 {
                 let right = pending.split_off(pending.len() / 2);
                 self.flush_chunks(pending)?;
@@ -1880,14 +1885,14 @@ impl Builder<'_> {
             .sum::<usize>()
             + 32;
         if !self.pending.is_empty()
-            && (self.pending_est + est > clb3::MAX_GROUP || self.pending_rows + rows.len() > 65_536)
+            && (self.pending_est + est > clb4::MAX_GROUP || self.pending_rows + rows.len() > 65_536)
         {
             self.flush()?;
         }
         self.pending_est += est;
         self.pending_rows += rows.len();
         self.pending.push((id, rows));
-        if self.pending_est >= clb3::TARGET_GROUP || self.pending_rows >= 32_768 {
+        if self.pending_est >= clb4::TARGET_GROUP || self.pending_rows >= 32_768 {
             self.flush()?;
         }
         Ok(())
@@ -2105,7 +2110,7 @@ pub(super) async fn stream(
             }
             last_series = Some(s.clone());
         }
-        if chunk.len() >= clb3::MAX_CHUNK_ROWS
+        if chunk.len() >= clb4::MAX_CHUNK_ROWS
             || chunk
                 .first()
                 .is_some_and(|p| !compatible(&p.sample.value, &r.sample.value))

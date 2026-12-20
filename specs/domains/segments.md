@@ -10,11 +10,11 @@ description: Wire formats of columnar segments and raw metric blocks, and the se
 
 ### req-p2b004: Compact raw metric block wire format
 
-Within `raw-metrics-v1/`, the manifest has `version: 2`. Refuse a manifest of another version before reading or changing anything else. Immutable blocks have the frame `format` `3` (`CLB3`), and active WAL segments use `WAL2` framing. Reject a manifest with a frame of any other format. Require offset zero and `level` in `0..=2`. Reject inconsistent magic. Keep the frame limits; `len` is exact file length and `decoded` sums raw group and footer sizes. Check all arithmetic before seeking, allocating or converting to host sizes.
+Within `raw-metrics-v1/`, the manifest has `version: 2`. Refuse a manifest of another version before reading or changing anything else. Immutable blocks have the frame `format` `4` (`CLB4`), and active WAL segments use `WAL2` framing. Reject a manifest with a frame of any other format. Require offset zero and `level` in `0..=2`. Reject inconsistent magic. Keep the frame limits; `len` is exact file length and `decoded` sums raw group and footer sizes. Check all arithmetic before seeking, allocating or converting to host sizes.
 
 Use little-endian fixed integers, shortest unsigned LEB128 `V`, ZigZag `i64` as `S`, `V`-prefixed variable bytes/lists, UTF-8 strings, one-byte tags/booleans, 32-byte SHA-256 digests, and raw IEEE binary64 bits. Reject overflow, noncanonical encodings, unknown tags, trailing data and inconsistent lengths.
 
-1. **Envelope & trailer**: Write 8-byte header (`CLB3`, level byte, three zero bytes), contiguous zstd-compressed groups (each one independent zstd frame, `<= 1 MiB` window), compressed footer, and fixed 24-byte trailer (`footer_offset`, `compressed_bytes`, `decoded_bytes`). Manifest `digest` is SHA-256 over header, compressed footer, and trailer; pin exact `first`, `last`, `min_ns`, `max_ns`, and unique `count` in the checksummed manifest.
+1. **Envelope & trailer**: Write 8-byte header (`CLB4`, level byte, three zero bytes), contiguous zstd-compressed groups (each one independent zstd frame, `<= 1 MiB` window), compressed footer, and fixed 24-byte trailer (`footer_offset`, `compressed_bytes`, `decoded_bytes`). Manifest `digest` is SHA-256 over header, compressed footer, and trailer; pin exact `first`, `last`, `min_ns`, `max_ns`, and unique `count` in the checksummed manifest.
 2. **Footer, postings & directory**: Write the footer in this order: (five extrema as `V`, sorted distinct `Series` dictionary assigning dense `u32` IDs, SHA-256 domain-tagged label postings with delta-varint IDs, contiguous group directory with per-group SHA-256 and ID/time extrema, and sorted disjoint sequence runs).
 3. **Columnar groups**: Target 256 KiB decoded groups (split at row boundaries before 512 KiB, allowing single oversized rows within 32 MiB) and 1,024–4,096 sample chunks per series. Each group begins with a delta-varint **shared batch table** `[(seq_base, received_ns, common_event_ns)]` capturing ingest batch headers shared across series. Each chunk encodes `V` series ID, `V` positive row count, metadata mode (referencing shared batch `(batch_id, slot)` + `event_ns` offset with 0-offset fast path, or direct DoD fallback for unbatched rows — reconstructing exact `sequence`, `event_ns`, and `received_ns` bit-for-bit), constant-flag fast paths for `start_ns`, `explicit_time`, and `flags`, and one value codec tag:
    - `Tag 0` Constant (`Stale`, `Int`, or bit-identical `Double`);
@@ -23,6 +23,21 @@ Use little-endian fixed integers, shortest unsigned LEB128 `V`, ZigZag `i64` as 
    - `Tag 3` **Bit-level Gorilla/Chimp XOR** packing leading/trailing zero runs for arbitrary non-decimal IEEE-754 doubles (preserving exact NaN payloads and `-0.0`);
    - `Tag 4` Histograms (preserving explicit/exponential schemas, bounds, zero thresholds, and exact bucket counts, with delta-encoded monotonic counts where smaller).
 
+Metadata mode `4` stores runs of observations from the same batch. Read a
+`V` sequence step followed by triples (`S` batch ID delta, `S` first slot
+delta, `V` positive run length) until the lengths sum to the chunk row
+count. Both deltas start from zero and accumulate modulo 2^64. Require
+each resulting ID to index the batch table. Row `i` from zero in a run
+has the batch receive time and sequence `seq_base + first_slot + i * step`
+without overflow. The event column follows as in mode `3`: byte `0` and
+one `V` for a constant, byte `1` with `V` first and `S` step, or byte `2`
+with `V` first and one `S` second difference per remaining row starting
+with a zero first difference. Event arithmetic wraps modulo 2^64. All
+modes have the same order, uniqueness and membership checks.
+
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::batch_runs_match_original_records_and_selective_keys`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::batch_runs_reject_invalid_extents_and_sequence_overflow`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_mixed_store_and_pinned_reclamation`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_histogram_payloads_preserve_nan_and_signed_zero`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::exact_columns_flags_predictors_and_decimal`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::corrupt_group_trailer_header_and_reauthenticated_footer`

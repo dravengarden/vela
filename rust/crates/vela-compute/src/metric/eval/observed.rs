@@ -484,16 +484,15 @@ impl Samples<'_> {
             && op.of_increases()
         {
             let lo = if op == Rollup::Irate { hi - 2 } else { lo };
-            // A single window covering the whole column can fold directly,
-            // without allocating a table of differences for other steps.
+            // A window ending at the last observation can fold directly,
+            // without allocating differences for unused lookbehind.
             if op == Rollup::Rate
-                && lo == 0
                 && hi == all.times.len()
                 && let Source::Numbers(n) = all.source
                 && matches!(n.start_ns, Starts::Same(_))
             {
                 let mut sum = 0.;
-                if common_steps(&n.values, |i, delta, _| {
+                if common_steps(&n.values[lo..hi], |i, delta, _| {
                     if i != 0 {
                         sum += delta;
                     }
@@ -647,6 +646,27 @@ mod tests {
             }
         }
         assert!(compared > 10_000);
+    }
+
+    #[test]
+    fn final_counter_windows_ignore_unused_predecessors() {
+        let mut state = 47;
+        let mut n = Numbers::new(samples(false, 1)[0].series.clone(), 128);
+        n.push(1, 0, Reading::Int(i64::MAX));
+        for i in 2..=128 {
+            let value = random(&mut state, 1000) as f64 / 17.;
+            n.push(i, 0, Reading::Double(value.to_bits()));
+        }
+        let data = SeriesData::Numbers(n);
+        let all = Observed::columns(&data);
+        for lo in 0..127 {
+            let window = Samples::Window(&all, lo, 128);
+            let bits = |r: Estimate<Point>| r.map(|p| p.value.to_bits());
+            assert_eq!(
+                bits(window.rollup(Rollup::Rate, &[], 129)),
+                bits(rollup(Rollup::Rate, &window.points(), &[], 129))
+            );
+        }
     }
 
     #[test]

@@ -71,6 +71,9 @@ pub(super) struct Interner {
     pub(super) bytes: u64,
 }
 impl Interner {
+    pub(super) fn reserve(&mut self, count: usize) {
+        self.sets.reserve(count);
+    }
     /// A copy for another thread, which need not derive the same again.
     pub(super) fn copy(&self) -> Self {
         let copy = |known: &Vec<Option<Labels>>| {

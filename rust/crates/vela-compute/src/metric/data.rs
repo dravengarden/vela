@@ -508,6 +508,10 @@ impl Dataset {
         pace: &Pacer,
     ) -> Result<Vec<MetricType>> {
         self.fill(c, pace, false, |data, load| {
+            load.known.reserve(series.len());
+            load.identities.reserve(series.len());
+            load.slots.by_labels.reserve(series.len());
+            load.slots.all.reserve(series.len());
             for samples in series {
                 if !pace.batch(0) {
                     data.exhausted = true;
@@ -578,6 +582,13 @@ impl Dataset {
             bytes: 0,
         };
         let result = rows(self, &mut load);
+        let columns = load
+            .slots
+            .all
+            .iter()
+            .filter(|(_, s)| !matches!(s, SeriesData::Samples(_)))
+            .count();
+        self.columns.reserve(columns);
         for (l, points) in load.slots.all {
             match points {
                 SeriesData::Samples(s) => drop(self.series.insert((*l).clone(), s)),

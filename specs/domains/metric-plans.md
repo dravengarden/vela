@@ -50,6 +50,9 @@ equal-time ties by last sequence for evaluation. Never bridge stale
 boundaries, also not between the ticks of a subquery. Report lost predecessors and arithmetic overflow explicitly.
 For counters sampled together, reusing window boundaries preserves the exact
 rate bits, coverage and reasons of evaluating each window in sample order.
+A rate window ending at the last observation gives the same bits and errors
+as evaluating the observations in that window, even with earlier samples of
+another numeric type.
 Count value transitions with `changes` and counter restarts with `resets`.
 Use least-squares gauge regression over actual timestamps for
 `predict_linear`, requiring two distinct times. A NaN is the minimum or
@@ -76,6 +79,7 @@ with a reason. Never silently discard incompatible contributions.
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::the_answer_is_that_of_the_general_evaluation`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::shared_clocks_match_row_rates_bit_for_bit`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::single_label_rates_preserve_group_order_and_budgets`
+- Verified-by: `test:rust/crates/vela-compute/src/metric/eval/observed.rs::final_counter_windows_ignore_unused_predecessors`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/observed.rs::complete_counter_columns_match_individual_steps`
 
 ### req-p2e003: Evidence-aware absence

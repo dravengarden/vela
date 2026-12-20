@@ -9,7 +9,6 @@ use super::{
 };
 use crate::{
     EXHAUSTED, Pacer,
-    fold::Map,
     pool::{Speed, with_pool},
 };
 use serde::Serialize;
@@ -244,41 +243,48 @@ impl Checked {
     fn run_with(&self, grid: Grid, data: &Dataset, pace: &Pacer, fuse: bool) -> Result<Output> {
         self.admit(grid, super::Bounds::default(), pace.limits.max_memory_bytes)?;
         let mut labels = Interner::default();
-        #[expect(
-            clippy::mutable_key_type,
-            reason = "labels do not depend on the order that they keep"
-        )]
-        let mut observed = Map::default();
+        // Intern in selector order. Dense label IDs also index the observations,
+        // including series that more than one selector uses.
+        let count = data.index.values().map(Vec::len).max().unwrap_or(0);
+        labels.reserve(count);
+        let mut observed = Vec::with_capacity(count);
         let mut clock = None;
         let share = fuse
             && grid.from_ms != grid.to_ms
             && matches!(&self.plan.nodes[..], [_, op, _] if op.op == "rate");
-        for l in data.index.values().flatten() {
-            observed.entry(l).or_insert_with(|| {
-                let samples = || data.series.get(&**l).map(Vec::as_slice);
-                data.columns.get(l).map_or_else(
-                    || Observed::new(samples().unwrap_or_default()),
-                    |columns| {
-                        let mut series = Observed::columns(columns);
-                        if share {
-                            series.share_clock(&mut clock);
-                        }
-                        series
-                    },
-                )
-            });
+        let mut selections = Vec::with_capacity(data.index.len());
+        for (&i, all) in &data.index {
+            let mut sorted: Vec<_> = all.iter().collect();
+            sorted.sort_unstable_by(|a, b| a.order().cmp(b.order()));
+            let mut ids = Vec::with_capacity(all.len());
+            for l in sorted {
+                let label = labels.intern(l.clone());
+                if label.id() == observed.len() {
+                    let samples = || data.series.get(&**l).map(Vec::as_slice);
+                    let mut series = data.columns.get(l).map_or_else(
+                        || Observed::new(samples().unwrap_or_default()),
+                        Observed::columns,
+                    );
+                    if share {
+                        series.share_clock(&mut clock);
+                    }
+                    observed.push(series);
+                }
+                ids.push(label);
+            }
+            selections.push((i, ids));
         }
-        let selected: BTreeMap<usize, Selected> = data
-            .index
-            .iter()
-            .map(|(i, all)| {
-                let mut all: Vec<_> = all.iter().collect();
-                all.sort_unstable_by(|a, b| a.order().cmp(b.order()));
-                let all = all
+        let selected: BTreeMap<usize, Selected> = selections
+            .into_iter()
+            .map(|(i, ids)| {
+                let all = ids
                     .into_iter()
-                    .map(|l| (labels.intern(l.clone()), &observed[l]))
+                    .map(|label| {
+                        let series = &observed[label.id()];
+                        (label, series)
+                    })
                     .collect();
-                (*i, all)
+                (i, all)
             })
             .collect();
         let steps = (grid.to_ms - grid.from_ms) / grid.step_ms + 1;

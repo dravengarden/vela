@@ -58,7 +58,11 @@ impl Segments {
         self.0.clear();
     }
     pub fn add(&mut self, mut other: Segments) {
-        self.0.append(&mut other.0);
+        if self.0.is_empty() {
+            *self = other;
+        } else {
+            self.0.append(&mut other.0);
+        }
     }
     pub fn add_rows(&mut self, rows: Vec<Record>) {
         let same = |a: &Record, b: &Record| Arc::ptr_eq(&a.sample.series, &b.sample.series);
@@ -81,31 +85,100 @@ impl Segments {
             self.0.extend(lists.into_iter().map(Part::Rows));
         }
     }
-    /// A selection from one block often already has a single chunk per
-    /// series in result order. Compare the same keys as the general join:
-    /// even different pointers can name the same series.
-    fn ordered_numbers(&self) -> bool {
+    /// Look for repetitions of the same ordered dictionary in time order.
+    /// The first run needs the full comparison. The read plan has already
+    /// shared equal series across frames, so later runs can compare pointers.
+    fn aligned_width(&self) -> Option<usize> {
+        let first = self.0.first()?.series();
         let mut previous: Option<(Arc<Identity>, &Series)> = None;
-        for part in &self.0 {
+        for (i, part) in self.0.iter().enumerate() {
             let Part::Numbers { numbers, .. } = part else {
-                return false;
+                return None;
             };
             let series = &numbers.series;
+            if i > 0 && Arc::ptr_eq(series, first) {
+                return (self.0.len().is_multiple_of(i)
+                    && self.0.iter().zip(&self.0[i..]).all(|(a, b)| {
+                        matches!(b, Part::Numbers { .. })
+                            && Arc::ptr_eq(a.series(), b.series())
+                            && a.ends()[1] < b.ends()[0]
+                    }))
+                .then_some(i);
+            }
             let key = identity(series);
             if let Some((last, before)) = previous
                 && last.json(before) >= key.json(series)
             {
-                return false;
+                return None;
             }
             previous = Some((key, series));
         }
-        true
+        Some(self.0.len())
+    }
+
+    /// Join a range of dictionary positions at a time. The pool delivers
+    /// them in order, without sorting or allocating a list per series.
+    fn aligned(&mut self, width: usize, threads: usize) -> Vec<SeriesData> {
+        static JOIN: Speed = Speed::new(16_000);
+        let join_range = |(): &mut (), mut runs: Vec<&mut [Part]>| {
+            (0..runs[0].len())
+                .map(|i| {
+                    let len = runs.iter().map(|run| run[i].len()).sum();
+                    let mut all = Numbers::new(Arc::clone(runs[0][i].series()), len);
+                    // Release both source columns as we go. Keeping them until
+                    // the end doubles the live samples on long range reads.
+                    for run in &mut runs {
+                        let Part::Numbers { numbers, .. } =
+                            std::mem::replace(&mut run[i], Part::Rows(vec![]))
+                        else {
+                            unreachable!()
+                        };
+                        all.extend(&numbers);
+                    }
+                    SeriesData::Numbers(all)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut runs: Vec<_> = self.0.chunks_mut(width).collect();
+        let workers = threads.min(width);
+        if workers <= 1 {
+            return join_range(&mut (), runs);
+        }
+        let mut out = Vec::with_capacity(width);
+        let batch = width.div_ceil(2 * workers);
+        with_pool(
+            workers,
+            2 * workers,
+            &JOIN,
+            || (),
+            join_range,
+            |pool| {
+                let mut accept = |part: Vec<SeriesData>| {
+                    out.extend(part);
+                    ControlFlow::Continue(())
+                };
+                while !runs[0].is_empty() {
+                    let n = batch.min(runs[0].len());
+                    let weight = runs[0][..n].iter().map(Part::len).sum::<usize>() * runs.len();
+                    let slices = runs
+                        .iter_mut()
+                        .map(|run| run.split_off_mut(..n).unwrap())
+                        .collect();
+                    let _ = pool.push(weight as u64, slices, &mut accept);
+                }
+                let _ = pool.finish(&mut accept);
+            },
+        );
+        out
     }
 
     /// One ordered list for each series. The order of the lists depends on
     /// the series only and not on the blocks.
-    pub fn series(self) -> Vec<SeriesData> {
-        if self.ordered_numbers() {
+    pub fn series(mut self, threads: usize) -> Vec<SeriesData> {
+        if let Some(width) = self.aligned_width() {
+            if width != self.0.len() {
+                return self.aligned(width, threads);
+            }
             return self
                 .0
                 .into_iter()
@@ -115,6 +188,10 @@ impl Segments {
                 })
                 .collect();
         }
+        self.general()
+    }
+
+    fn general(self) -> Vec<SeriesData> {
         let mut places = Map::default();
         let mut shared: Vec<Vec<(usize, Part)>> = vec![];
         for (order, part) in self.0.into_iter().enumerate() {
@@ -429,6 +506,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aligned_columns_match_the_general_join() {
+        for workers in [1, 4] {
+            let mut seed = 139_u64;
+            let mut random = || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                seed >> 32
+            };
+            for width in [1, 50, 501, 5000] {
+                let series: Vec<_> = (0..width)
+                    .map(|i| {
+                        let mut series = crate::raw::tests::point(1).series;
+                        let s = Arc::make_mut(&mut series);
+                        s.service = format!("s{:02}", i * 7 / width).into();
+                        s.name = format!("metric{i:05}").into();
+                        for j in 0..random() % 9 {
+                            s.labels.insert(format!("key{j}"), random().into());
+                        }
+                        series
+                    })
+                    .collect();
+                let mut parts = Segments::default();
+                let mut plain = Segments::default();
+                let mut seq = 0_u64;
+                for block in 0..3 {
+                    for s in &series {
+                        let mut numbers = Numbers::new(Arc::clone(s), 0);
+                        let mut rows = vec![];
+                        let mut at = block * 1000;
+                        let first = seq + 1;
+                        for _ in 0..=random() % 16 {
+                            seq += 1;
+                            at += random() % 11;
+                            let mut sample = crate::raw::tests::point(at);
+                            sample.series = Arc::clone(s);
+                            sample.event_ns = at;
+                            sample.start_ns = random() % 3;
+                            sample.value = SampleValue::Int(seq.cast_signed());
+                            numbers.push(at, sample.start_ns, Reading::Int(seq.cast_signed()));
+                            rows.push(Record {
+                                sequence: seq,
+                                sample,
+                            });
+                        }
+                        parts.0.push(Part::Numbers {
+                            sequences: [first, seq],
+                            numbers,
+                        });
+                        plain.add_rows(rows);
+                    }
+                }
+                assert_eq!(parts.aligned_width(), Some(width));
+                let expected = plain.general();
+                let joined = parts.series(workers);
+                assert_eq!(joined.len(), expected.len());
+                for (actual, reference) in joined.iter().zip(&expected) {
+                    let (SeriesData::Numbers(a), SeriesData::Numbers(b)) = (actual, reference)
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(a.series, b.series);
+                    assert_eq!(a.values, b.values);
+                    assert_eq!(a.at_ns, b.at_ns);
+                    for i in 0..a.len() {
+                        assert_eq!(a.start_ns.at(i), b.start_ns.at(i));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ordered_columns_require_distinct_names_even_with_separate_pointers() {
         let column = |name: &str, at| {
             let mut series = crate::raw::tests::point(at).series;
@@ -441,16 +589,20 @@ mod tests {
             }
         };
         let ordered = Segments(vec![column("a", 1), column("b", 2)]);
-        assert!(ordered.ordered_numbers());
-        assert_eq!(ordered.series().len(), 2);
+        assert!(ordered.aligned_width().is_some());
+        assert_eq!(ordered.series(1).len(), 2);
         let duplicates = Segments(vec![column("a", 2), column("a", 1)]);
-        assert!(!duplicates.ordered_numbers());
-        let joined = duplicates.series();
+        assert!(duplicates.aligned_width().is_none());
+        let joined = duplicates.series(1);
         let [SeriesData::Numbers(n)] = &joined[..] else {
             panic!("expected joined numbers");
         };
         assert_eq!(n.at_ns, [1, 2]);
-        assert!(!Segments(vec![column("b", 1), column("a", 2)]).ordered_numbers());
+        assert!(
+            Segments(vec![column("b", 1), column("a", 2)])
+                .aligned_width()
+                .is_none()
+        );
     }
 
     #[test]
@@ -497,7 +649,7 @@ mod tests {
                 one.add_rows(block.iter().map(|&(n, at, s)| row(n, at, s)).collect());
                 all.add(one);
             }
-            assert_eq!(names(all.series()), expected);
+            assert_eq!(names(all.series(1)), expected);
         }
     }
 }

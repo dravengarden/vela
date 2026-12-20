@@ -484,7 +484,7 @@ pub fn metric_series(
 ) -> Result<(Snapshot, Vec<SeriesData>, Option<Cost>), Error> {
     let mut segments = Segments::default();
     let (view, cost) = snapshot(data_dir, plan, grid, pace, explain, Some(&mut segments))?;
-    Ok((view, segments.series(), cost))
+    Ok((view, segments.series(segments::threads(&pace.limits)), cost))
 }
 fn snapshot(
     data_dir: &Path,

@@ -178,6 +178,12 @@ retain the same label coercion and posting keys. A cached footer can
 narrow candidates by exact point-label postings when all point labels
 in its verified dictionary are strings. Recheck the selected identities.
 
+Check even isolated bits of a sparse sequence bitmap against the runs.
+Numeric columns from repeated, identically ordered dictionaries can be joined
+by position after checking identity and strict order of the boundary keys.
+Serial and parallel joins preserve the order and values of the general join.
+- Verified-by: `test:rust/crates/vela-fs/src/raw/block.rs::sparse_words_match_individual_sequence_checks`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/segments.rs::aligned_columns_match_the_general_join`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/block/canonical.rs::parts_are_those_of_a_parsed_canonical_text`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/block/canonical.rs::borrowed_labels_agree_with_parsed_filters_and_posting_bytes`
 

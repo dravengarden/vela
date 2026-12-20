@@ -71,6 +71,29 @@ def verify(root, signal, sent, confirmed):
                               "duplicates", duplicates[:5]))
 
 
+def interrupt_compaction(root, rng):
+    # Opening a WAL can take longer than sealing it. Start the timer at the
+    # first block write so even a slow debug build reaches compaction.
+    raw = root / "data/raw-metrics-v1"
+    existing = set(raw.glob("*block-*"))
+    args = [VELA, "maintain", "--force-compact", "--config", root / "vela.toml",
+            "--data-dir", root / "data"]
+    with subprocess.Popen(args, stdout=subprocess.DEVNULL) as proc:
+        try:
+            deadline = time.monotonic() + 10
+            while proc.poll() is None:
+                if set(raw.glob("*block-*")) - existing:
+                    time.sleep(rng.uniform(0, .008))
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("no metric compaction")
+                time.sleep(.0005)
+        finally:
+            proc.kill()
+            if proc.wait(timeout=10) not in (0, -9):
+                raise RuntimeError("compaction failed")
+
+
 def run(seed):
     rng = random.Random(seed)
     for sync in ("0s", "1s"):
@@ -99,7 +122,9 @@ def run(seed):
                                 if time.monotonic() >= end:
                                     raise TimeoutError("no rotation")
                                 time.sleep(.001)
-                        time.sleep(rng.uniform(.001, .12))
+                            time.sleep(rng.uniform(0, .006))
+                        else:
+                            time.sleep(rng.uniform(.001, .12))
                     finally:
                         stop.set()
                         proc.kill()
@@ -108,13 +133,8 @@ def run(seed):
                     if proc.wait(timeout=10) != -9:
                         raise RuntimeError("server exited before SIGKILL")
                 if turn == 1:
-                    with subprocess.Popen([VELA, "maintain", "--force-compact", "--config",
-                                           root / "vela.toml", "--data-dir", root / "data"],
-                                          stdout=subprocess.DEVNULL) as compact:
-                        time.sleep(rng.uniform(.001, .02))
-                        compact.kill()
-                        if compact.wait(timeout=10) not in (0, -9):
-                            raise RuntimeError("compaction failed")
+                    verify(root, "metrics", *signals["metrics"])
+                    interrupt_compaction(root, rng)
                 # SIGKILL preserves the page cache even under grouped sync.
                 with server(root, sync):
                     for signal, ledger in signals.items():

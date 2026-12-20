@@ -499,7 +499,7 @@ fn value_filters_are_dropped_before_the_index_is_omitted() {
         }
     }
     assert!(left_out > 4 && skipped > 4, "{left_out} {skipped}");
-    assert_eq!(kept(&blocks, &equal("few", "absent")), 0);
+    assert_eq!(kept(&blocks, &equal("few", "missing")), 0);
     same_without_index(
         &dir,
         &[equal("k3", "007"), equal("few", "2"), equal("few", "9")],

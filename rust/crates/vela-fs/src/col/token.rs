@@ -69,12 +69,11 @@ fn trigrams(run: &[u8]) -> impl Iterator<Item = usize> + '_ {
     all.skip(MIN - 1)
 }
 
-fn word(run: &[u8]) -> u64 {
-    if run.iter().any(u8::is_ascii_uppercase) {
-        fuse::key(Domain::Word, &run.to_ascii_lowercase())
-    } else {
-        fuse::key(Domain::Word, run)
-    }
+/// The key of a whole run. `lower` is memory for it in lower case.
+fn word(run: &[u8], lower: &mut Vec<u8>) -> u64 {
+    lower.clear();
+    lower.extend(run.iter().map(u8::to_ascii_lowercase));
+    fuse::key(Domain::Word, lower)
 }
 
 const SEEN: usize = 1024;
@@ -95,19 +94,18 @@ fn place(word: u128) -> usize {
     (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize % SEEN
 }
 
-/// Most distinct words of a block, and bytes of them. With these, words and
-/// the memory to build their filter stay within 8 MiB.
+/// Most distinct words of a block. With these, words and the memory to build
+/// their filter stay within 8 MiB.
 const MAX_WORDS: usize = 1 << 16;
-const MAX_WORD_BYTES: usize = 2 << 20;
 
 /// The tokens of the texts of one block.
 pub(crate) struct Tokens {
     /// One bit for each part.
     parts: Box<[u64; TRIGRAMS.div_ceil(64)]>,
-    words: Set<Box<[u8]>>,
+    /// The keys of all words.
+    words: Set<u64>,
     /// Some of the last short words, all of which are in `words`, or 0.
     seen: Box<[u128; SEEN]>,
-    word_bytes: usize,
     /// More words than a filter can take.
     overflow: bool,
     /// Memory for a word in lower case.
@@ -120,7 +118,6 @@ impl Default for Tokens {
             parts: Box::new([0; TRIGRAMS.div_ceil(64)]),
             words: Set::default(),
             seen: Box::new([0; SEEN]),
-            word_bytes: 0,
             overflow: false,
             lower: Vec::new(),
         }
@@ -145,16 +142,11 @@ impl Tokens {
             for part in trigrams(run) {
                 self.parts[part / 64] |= 1 << (part % 64);
             }
-            self.lower.clear();
-            self.lower.extend(run.iter().map(u8::to_ascii_lowercase));
-            if !self.words.contains(&self.lower[..]) {
-                self.word_bytes += self.lower.len();
-                if self.words.len() >= MAX_WORDS || self.word_bytes > MAX_WORD_BYTES {
-                    self.overflow = true;
-                    self.words = Set::default();
-                    return;
-                }
-                self.words.insert(self.lower.as_slice().into());
+            self.words.insert(word(run, &mut self.lower));
+            if self.words.len() > MAX_WORDS {
+                self.overflow = true;
+                self.words = Set::default();
+                return;
             }
         }
     }
@@ -162,13 +154,12 @@ impl Tokens {
     /// The keys of all tokens so far, which are then forgotten. `None` when
     /// there were too many: a filter without some of them would hide records.
     pub(crate) fn take(&mut self) -> Option<Vec<u64>> {
-        self.word_bytes = 0;
         self.seen.fill(0);
         if std::mem::take(&mut self.overflow) {
             self.parts.fill(0);
             return None;
         }
-        let mut keys: Vec<u64> = self.words.drain().map(|run| word(&run)).collect();
+        let mut keys: Vec<u64> = self.words.drain().collect();
         for (at, bits) in self.parts.iter_mut().enumerate() {
             let mut bits = std::mem::take(bits);
             while bits != 0 {
@@ -185,11 +176,11 @@ impl Tokens {
 /// only the others are whole. None at all means that no filter can tell.
 pub(crate) fn needle(needle: &str) -> Vec<u64> {
     let bytes = needle.as_bytes();
-    let mut keys = Vec::new();
+    let (mut keys, mut lower) = (Vec::new(), Vec::new());
     for (start, run) in runs(bytes) {
         keys.extend(trigrams(run).map(fuse::trigram));
         if start > 0 && start + run.len() < bytes.len() {
-            keys.push(word(run));
+            keys.push(word(run, &mut lower));
         }
     }
     keys.sort_unstable();
@@ -294,7 +285,5 @@ mod tests {
         tokens.add(b"next");
         let keys = tokens.take().unwrap();
         assert_eq!(keys.len(), 3);
-        tokens.add(&vec![b'a'; MAX_WORD_BYTES + 1]);
-        assert!(tokens.take().is_none());
     }
 }

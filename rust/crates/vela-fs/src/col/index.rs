@@ -5,6 +5,7 @@ use super::token::Tokens;
 use crate::raw::fold::{Map, Set};
 use serde_json::Value;
 use std::borrow::Borrow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use vela_core::{FieldView, Severity};
 
@@ -12,8 +13,8 @@ use vela_core::{FieldView, Severity};
 const MAX_KEYS: usize = 64 * 1024;
 /// Distinct values of a path before they are left out.
 const MAX_VALUES: usize = 8 * 1024;
-/// Bytes of the values that are remembered for one block.
-const MAX_VALUE_BYTES: usize = 4 << 20;
+/// Bytes of the texts that are remembered for one block.
+const MAX_TEXT_BYTES: usize = 4 << 20;
 /// Distinct paths of a block before its directory is incomplete.
 const MAX_PATHS: usize = 512;
 /// The field whose largest value is kept for each block.
@@ -32,27 +33,41 @@ pub(crate) enum Kind {
 }
 pub(crate) const KINDS: [Kind; 5] = [Kind::Trace, Kind::Span, Kind::Code, Kind::Pair, Kind::Text];
 
-/// Distinct texts of one kind, unless there are too many.
+/// The keys of one kind, unless there are too many.
 #[derive(Default)]
 struct Keys {
-    texts: Set<Box<[u8]>>,
+    keys: Set<u64>,
     omitted: bool,
 }
 impl Keys {
-    fn insert(&mut self, text: &[u8]) {
-        if !self.omitted && !self.texts.contains(text) {
-            self.texts.insert(text.into());
-            if self.texts.len() > MAX_KEYS {
-                self.omitted = true;
-                self.texts.clear();
-            }
+    fn insert(&mut self, key: u64) {
+        if !self.omitted && self.keys.insert(key) && self.keys.len() > MAX_KEYS {
+            self.omitted = true;
+            self.keys.clear();
         }
     }
-    fn take(&mut self, domain: Domain) -> Option<Vec<u64>> {
-        let keys = self.texts.drain().map(|text| fuse::key(domain, &text));
-        let keys = keys.collect();
+    fn take(&mut self) -> Option<Vec<u64>> {
+        let keys = self.keys.drain().collect();
         (!std::mem::take(&mut self.omitted)).then_some(keys)
     }
+}
+
+/// The values of a path.
+struct Values {
+    /// What their keys start with.
+    path: u64,
+    /// The key of each, and where a text of this key is remembered whose tokens
+    /// are known. Others may have the same key.
+    keys: Map<u64, Option<(u32, u32)>>,
+}
+/// Keep `text` while there is room.
+fn remember(texts: &mut Vec<u8>, text: &[u8]) -> Option<(u32, u32)> {
+    let at = texts.len();
+    if at + text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    texts.extend_from_slice(text);
+    Some((at as u32, text.len() as u32))
 }
 
 /// The index of one block.
@@ -103,9 +118,9 @@ pub(crate) struct Index {
     open: Summary,
     keys: [Keys; 3],
     tokens: Tokens,
-    /// The values of each path, and whether the tokens of each are known.
-    values: Map<Box<str>, Map<Box<[u8]>, bool>>,
-    value_bytes: usize,
+    values: Map<Box<str>, Values>,
+    /// The texts that are remembered.
+    texts: Vec<u8>,
     /// More paths than [`MAX_PATHS`].
     overflow: bool,
     services: Map<Box<str>, u32>,
@@ -144,23 +159,24 @@ impl Index {
             .or_insert(0) += 1;
     }
 
-    fn id(&mut self, kind: Kind, id: &str, len: usize) {
+    fn id(&mut self, kind: Kind, domain: Domain, id: &str, len: usize) {
         let canonical = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
         self.open.odd_ids |= id.len() != len || !id.bytes().all(canonical);
-        if id.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.keys[kind as usize].insert(id.to_ascii_lowercase().as_bytes());
+        let key = if id.bytes().any(|b| b.is_ascii_uppercase()) {
+            fuse::key(domain, id.to_ascii_lowercase().as_bytes())
         } else {
-            self.keys[kind as usize].insert(id.as_bytes());
-        }
+            fuse::key(domain, id.as_bytes())
+        };
+        self.keys[kind as usize].insert(key);
     }
     pub(crate) fn trace(&mut self, id: &str) {
-        self.id(Kind::Trace, id, 32);
+        self.id(Kind::Trace, Domain::Trace, id, 32);
     }
     pub(crate) fn span(&mut self, id: &str) {
-        self.id(Kind::Span, id, 16);
+        self.id(Kind::Span, Domain::Span, id, 16);
     }
     pub(crate) fn code(&mut self, code: &str) {
-        self.keys[Kind::Code as usize].insert(code.as_bytes());
+        self.keys[Kind::Code as usize].insert(fuse::key(Domain::Code, code.as_bytes()));
     }
 
     /// Text that a search for a part of it has to find.
@@ -206,9 +222,7 @@ impl Index {
         if self.overflow || self.open.over_budget.contains(path) {
             return;
         }
-        for (value, _) in self.values.remove(path).into_iter().flatten() {
-            self.value_bytes -= value.len();
-        }
+        self.values.remove(path);
         self.open.over_budget.insert(path.into());
     }
 
@@ -228,20 +242,34 @@ impl Index {
                 self.open.over_budget.clear();
                 return true;
             }
-            self.value_bytes += value.len();
-            self.values
-                .insert(path.into(), Map::from_iter([(value.into(), text)]));
+            let path_key = fuse::path(path);
+            let text = text.then(|| remember(&mut self.texts, value)).flatten();
+            let values = Values {
+                path: path_key,
+                keys: Map::from_iter([(fuse::hash(path_key, value), text)]),
+            };
+            self.values.insert(path.into(), values);
             return true;
         };
-        if let Some(tokens) = values.get_mut(value) {
-            return text && !std::mem::replace(tokens, *tokens || text);
+        match values.keys.entry(fuse::hash(values.path, value)) {
+            Entry::Occupied(mut entry) => {
+                if let Some((at, len)) = *entry.get() {
+                    // Equal keys do not prove that the texts are equal.
+                    return self.texts[at as usize..][..len as usize] != *value;
+                }
+                if text {
+                    entry.insert(remember(&mut self.texts, value));
+                }
+                true
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(text.then(|| remember(&mut self.texts, value)).flatten());
+                if values.keys.len() > MAX_VALUES {
+                    self.leave_out(path);
+                }
+                true
+            }
         }
-        self.value_bytes += value.len();
-        values.insert(value.into(), text);
-        if values.len() > MAX_VALUES || self.value_bytes > MAX_VALUE_BYTES {
-            self.leave_out(path);
-        }
-        true
     }
 
     /// A value as `QuerySpec::field_equals` and filter paths compare it: a
@@ -273,22 +301,18 @@ impl Index {
     /// The index of the open block, which is then forgotten.
     pub(crate) fn take(&mut self) -> Summary {
         let mut open = std::mem::take(&mut self.open);
-        for (kind, domain) in [
-            (Kind::Trace, Domain::Trace),
-            (Kind::Span, Domain::Span),
-            (Kind::Code, Domain::Code),
-        ] {
-            let keys = self.keys[kind as usize].take(domain);
+        for kind in [Kind::Trace, Kind::Span, Kind::Code] {
+            let keys = self.keys[kind as usize].take();
             open.filters[kind as usize] = keys.and_then(|mut keys| fuse::build(&mut keys));
         }
         let tokens = self.tokens.take();
         open.filters[Kind::Text as usize] = tokens.and_then(|mut keys| fuse::build(&mut keys));
-        self.value_bytes = 0;
+        self.texts = Vec::new();
         if !std::mem::take(&mut self.overflow) {
             let mut paths = open.over_budget.clone();
             for (path, values) in self.values.drain() {
-                let keys = values.keys().map(|value| fuse::pair(&path, value));
-                open.pairs.push((path.clone(), keys.collect()));
+                let keys = values.keys.into_keys().collect();
+                open.pairs.push((path.clone(), keys));
                 paths.insert(path);
             }
             open.paths = Some(paths);
@@ -338,6 +362,41 @@ mod tests {
         for needle in ["needle", "5005"] {
             let keys = super::super::token::needle(needle);
             assert!(keys.into_iter().all(|key| filter.has(key)), "{needle}");
+        }
+    }
+
+    /// Whoever knows the hash can choose texts of the same key. Each of them is
+    /// found all the same.
+    #[test]
+    fn texts_of_the_same_key_do_not_hide_each_other() {
+        // With this end, the start of a text has no influence on its key.
+        let (path, end) = (0..)
+            .find_map(|n| {
+                let path = format!("path{n}");
+                let end = fuse::path(&path) ^ 0xa076_1d64_78bd_642f;
+                Some((path, String::from_utf8(end.to_le_bytes().to_vec()).ok()?))
+            })
+            .unwrap();
+        let words = ["needle", "thread", "button"];
+        let texts = words.map(|word| serde_json::json!(format!("{word}- {end}")));
+        let keys = texts
+            .each_ref()
+            .map(|text| fuse::pair(&path, text.as_str().unwrap().as_bytes()));
+        assert!(keys[0] == keys[1] && keys[1] == keys[2]);
+        let mut index = Index::default();
+        for text in texts.iter().chain(&texts) {
+            index.fields(&[(&*path, FieldView::from(text))]);
+        }
+        let mut summary = index.take();
+        summary.fit(usize::MAX);
+        let [text, pair] = [Kind::Text, Kind::Pair].map(|kind| {
+            let filter = summary.filters[kind as usize].as_ref().unwrap();
+            fuse::Filter::parse(filter).unwrap()
+        });
+        assert!(pair.has(keys[0]));
+        for word in words {
+            let keys = super::super::token::needle(word);
+            assert!(keys.into_iter().all(|key| text.has(key)), "{word}");
         }
     }
 

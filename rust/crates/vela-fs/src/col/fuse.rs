@@ -1,14 +1,11 @@
-//! `BinaryFuse8` version 1: an immutable set of 64-bit keys with a false
+//! `BinaryFuse8` version 2: an immutable set of 64-bit keys with a false
 //! positive rate near 1/256, at about nine bits for each key of a large set.
 //!
 //! The wire format and every formula here are fixed. A reader that finds
 //! another version, or a geometry that the formulas could leave, must treat
 //! the filter as left out: it then excludes nothing.
 
-use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
-
-pub(crate) const VERSION: u8 = 1;
+pub(crate) const VERSION: u8 = 2;
 /// Version, seed, three lengths and the number of fingerprints.
 const HEAD: usize = 1 + 8 + 4 * 4;
 /// The largest segment that a writer uses.
@@ -28,39 +25,61 @@ pub(crate) enum Domain {
     Code = 5,
 }
 
-/// The key of `bytes`: the start of `SHA-256(domain || len || bytes)`.
-pub(crate) fn key(domain: Domain, bytes: &[u8]) -> u64 {
-    key_of_parts(domain, &[bytes])
+fn mix(a: u64, b: u64) -> u64 {
+    let product = u128::from(a) * u128::from(b);
+    product as u64 ^ (product >> 64) as u64
 }
 
-/// [`key`] of the concatenated `parts`.
-pub(crate) fn key_of_parts(domain: Domain, parts: &[&[u8]]) -> u64 {
-    let len: usize = parts.iter().map(|part| part.len()).sum();
-    let mut hash = Sha256::new();
-    hash.update([domain as u8]);
-    hash.update((len as u32).to_le_bytes());
-    for part in parts {
-        hash.update(part);
+/// The hash of every key. Segments have its values, so it can never change.
+/// Whoever knows it can make different texts of the same key, which a filter
+/// allows: it then has one more key than it would need. Nothing else may take
+/// texts of the same key for equal.
+pub(crate) fn hash(seed: u64, bytes: &[u8]) -> u64 {
+    const P: [u64; 3] = [
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+    ];
+    let long = |part: &[u8]| u64::from_le_bytes(part[..8].try_into().unwrap());
+    let half = |part: &[u8]| u64::from(u32::from_le_bytes(part[..4].try_into().unwrap()));
+    let n = bytes.len();
+    let mut state = seed ^ P[0];
+    let mut rest = bytes;
+    while rest.len() > 16 {
+        state = mix(long(rest) ^ P[1], long(&rest[8..]) ^ state);
+        rest = &rest[16..];
     }
-    let hash = hash.finalize();
-    u64::from_le_bytes(hash[..8].try_into().expect("has 32 bytes"))
+    let (a, b) = match n {
+        16.. => (long(&bytes[n - 16..]), long(&bytes[n - 8..])),
+        8.. => (long(bytes), long(&bytes[n - 8..])),
+        4.. => (half(bytes), half(&bytes[n - 4..])),
+        1.. => {
+            let [first, middle, last] = [0, n / 2, n - 1].map(|at| u64::from(bytes[at]));
+            (first << 16 | middle << 8 | last, 0)
+        }
+        0 => (0, 0),
+    };
+    mix(P[1] ^ n as u64, mix(a ^ P[1], b ^ state) ^ P[2])
 }
 
-/// The key of a path and one of its values. The length of the path comes
-/// first, so that both cannot run together.
-pub(crate) fn pair(path: &str, value: &[u8]) -> u64 {
-    let len = (path.len() as u32).to_le_bytes();
-    key_of_parts(Domain::Pair, &[&len, path.as_bytes(), value])
+/// The key of an id, a code, a word or a part of one.
+pub(crate) fn key(domain: Domain, bytes: &[u8]) -> u64 {
+    hash(domain as u64, bytes)
 }
 
-/// The keys of all three-character parts, which are few and occur everywhere.
+/// What the keys of the values of `path` start with.
+pub(crate) fn path(path: &str) -> u64 {
+    key(Domain::Pair, path.as_bytes())
+}
+
+/// The key of a path and one of its values.
+pub(crate) fn pair(name: &str, value: &[u8]) -> u64 {
+    hash(path(name), value)
+}
+
+/// The key of a three-character part.
 pub(crate) fn trigram(part: usize) -> u64 {
-    static KEYS: OnceLock<Box<[u64]>> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        (0..super::token::TRIGRAMS)
-            .map(|part| key(Domain::Trigram, &super::token::trigram_text(part)))
-            .collect()
-    })[part]
+    key(Domain::Trigram, &super::token::trigram_text(part))
 }
 
 pub(crate) fn splitmix64(mut x: u64) -> u64 {
@@ -220,6 +239,7 @@ impl<'a> Filter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn keys(count: u64) -> Vec<u64> {
         (0..count)
@@ -262,6 +282,24 @@ mod tests {
             trigram(crate::col::token::trigram_of(*b"a1Z").unwrap()),
             key(Domain::Trigram, b"a1z")
         );
+        let text: Vec<u8> = (0..40).map(|i| (i * 37 + 11) as u8).collect();
+        for (len, wanted) in GOLDEN_WORDS {
+            assert_eq!(key(Domain::Word, &text[..len]), wanted, "{len}");
+        }
+        let mut all = Sha256::new();
+        for domain in [
+            Domain::Trace,
+            Domain::Span,
+            Domain::Trigram,
+            Domain::Word,
+            Domain::Pair,
+            Domain::Code,
+        ] {
+            for len in 0..=text.len() {
+                all.update(key(domain, &text[..len]).to_le_bytes());
+            }
+        }
+        assert_eq!(crate::hex(&all.finalize()), GOLDEN_LENGTHS);
         let mut set: Vec<u64> = GOLDEN_KEYS.to_vec();
         assert_eq!(crate::hex(&build(&mut set).unwrap()), GOLDEN_FILTER);
         let seeded = Shape {
@@ -293,10 +331,24 @@ mod tests {
     }
 
     const GOLDEN_KEYS: [u64; 3] = [
-        0x03d6_3bca_7d52_1539,
-        0x057e_1838_12f9_a91c,
-        0xf3d9_5861_c1a1_146f,
+        0x7bb6_a702_1234_103b,
+        0x1278_3a4c_aff4_bf1f,
+        0x51b5_41f6_9b94_d9a4,
     ];
-    const GOLDEN_FILTER: &str = "01afcd1d7b39a820e2080000000100000008000000180000000000000000000000000000f500000000510000000000f900";
-    const GOLDEN_PLACES: (u8, [usize; 3]) = (138, [270, 348, 386]);
+    /// Keys of the start of a text.
+    const GOLDEN_WORDS: [(usize, u64); 9] = [
+        (0, 0xcd7b_98ef_cb6e_5876),
+        (3, 0x22c2_c960_9122_8283),
+        (4, 0x31d7_c6a1_f2df_8363),
+        (8, 0x77c0_063d_5948_fd62),
+        (16, 0x398e_792c_33f4_9fa6),
+        (17, 0x6360_4d57_822d_b8b8),
+        (32, 0x9e26_2c53_7324_16f6),
+        (33, 0xed74_f5b5_308b_2987),
+        (40, 0x0ffe_071f_791c_6a1d),
+    ];
+    /// The digest of those of every domain and every length up to 40.
+    const GOLDEN_LENGTHS: &str = "430d64fe58174025be725336d7acd0335ea5b5a1f40ce51ec7eed946542a5f6a";
+    const GOLDEN_FILTER: &str = "02afcd1d7b39a820e208000000010000000800000018000000000000000000000000000000007d000000000000003e0019";
+    const GOLDEN_PLACES: (u8, [usize; 3]) = (254, [223, 291, 347]);
 }

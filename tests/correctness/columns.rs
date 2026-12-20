@@ -6,6 +6,12 @@ use std::{fs, ops::Range, path::Path, sync::Arc};
 use vela_core::{Coverage, Definition, Filter, LocalSink, LogRecord, QuerySpec};
 use vela_fs::{LogFsStore, compute::filtered_scan, query_dir_report};
 
+/// Hexadecimal parts are stored as bytes, and comparisons read them there.
+fn key(i: u64) -> String {
+    let id = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    format!("key-{:08x}-{:08x}", id >> 32, id & 0xffff_ffff)
+}
+
 fn fixture(dir: &Path) {
     let mut store = LogFsStore::open(dir, None).unwrap();
     let def = Arc::new(Definition::service("probe"));
@@ -13,7 +19,7 @@ fn fixture(dir: &Path) {
     for i in 1..=4300_u64 {
         let ticket = if i == 42 { 42 } else { i * 11 + (i % 13) };
         let mut attrs = json!({
-            "request_id":format!("request-{ticket:08}-west"),
+            "request_id":format!("request-{ticket:08}-west"),"key":key(i),
             "zone":(["east","west","東京"][i as usize%3]),
             "attempt":i,"status":i%5,"nested":{"route":["a",i]},
             "user":format!("user-{i:08}"),"order":format!("order-{i:08}"),
@@ -45,13 +51,20 @@ fn fixture(dir: &Path) {
 }
 
 fn plans() -> Vec<vela_compute::PhysicalPlan> {
-    ["request-00000042-west","request-99999999-west",""].map(|value| {
+    [
+        ("request_id", "request-00000042-west".to_owned()),
+        ("request_id", "request-99999999-west".to_owned()),
+        ("zone", String::new()),
+        ("key", key(4096)),
+        ("key", key(5000)),
+    ]
+    .map(|(name, value)| {
         let mut plan=json!({"version":1,"reduce":{"n":{"op":"count"}}});
         if value.is_empty() {
             plan["fields"]=json!({"z":{"attr":"attributes.zone","type":"string","missing":"exclude"}});
             plan["group_by"]=json!(["z"]);
         } else {
-            plan["fields"]=json!({"a":{"attr":"attributes.request_id","type":"string","missing":"exclude"}});
+            plan["fields"]=json!({"a":{"attr":format!("attributes.{name}"),"type":"string","missing":"exclude"}});
             plan["select"]=format!("a == '{value}'").into();
         }
         vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap()
@@ -165,10 +178,9 @@ fn directory(footer: &[u8]) -> Vec<Chunk> {
             next += 1;
         }
         if b == 0 {
-            assert!(
-                omitted.contains(&"request_id"),
-                "filter still present: {omitted:?}"
-            );
+            for name in ["request_id", "key"] {
+                assert!(omitted.contains(&name), "filter of {name}: {omitted:?}");
+            }
         }
         let mut chunks = vec![];
         for _ in 0..input.number() {
@@ -194,10 +206,8 @@ fn directory(footer: &[u8]) -> Vec<Chunk> {
                 format!("part-{part}")
             };
             for mut c in chunks.by_ref().take(input.number()) {
-                if c.decoded > 0 {
-                    c.name.clone_from(&name);
-                    packed.push(c);
-                }
+                c.name.clone_from(&name);
+                packed.push(c);
             }
         }
         input.0 = &input.0[5..];
@@ -222,10 +232,14 @@ pub(super) fn exercise(root: &Path, rng: &mut Rng, rounds: usize, seed: u64) {
         u64::from_le_bytes(original[trailer + 32..trailer + 40].try_into().unwrap()) as usize;
     let footer = zstd::bulk::decompress(&original[offset..trailer], 32 << 20).unwrap();
     let chunks = directory(&footer);
-    let target = chunks
-        .iter()
-        .find(|c| c.name == "request_id")
-        .expect("compressed attribute column");
+    let target = |name: &str, packed: bool| {
+        chunks
+            .iter()
+            .filter(|c| c.name == name && (c.decoded > 0) == packed)
+            .max_by_key(|c| c.bytes.len())
+            .unwrap_or_else(|| panic!("chunk of {name}"))
+    };
+    let targets = [target("request_id", true), target("key", false)];
     let plans = plans();
     let clean = answers(&dir, &plans);
     assert!(clean.iter().all(Option::is_some));
@@ -237,8 +251,9 @@ pub(super) fn exercise(root: &Path, rng: &mut Rng, rounds: usize, seed: u64) {
             .len(),
         3
     );
-    assert_eq!(clean[3].as_ref().unwrap()[0].as_array().unwrap().len(), 4);
-    assert_eq!(clean[4].as_ref().unwrap()[0].as_array().unwrap().len(), 3);
+    assert_ne!(clean[3], clean[4]);
+    assert_eq!(clean[5].as_ref().unwrap()[0].as_array().unwrap().len(), 4);
+    assert_eq!(clean[6].as_ref().unwrap()[0].as_array().unwrap().len(), 3);
     let check = |label: &str| {
         for (n, out) in answers(&dir, &plans).iter().enumerate() {
             assert!(
@@ -261,7 +276,7 @@ pub(super) fn exercise(root: &Path, rng: &mut Rng, rounds: usize, seed: u64) {
         fs::write(&path, bytes).unwrap();
         check(&format!("offset={at}"));
     }
-    for chunk in std::iter::once(target).chain(chunks.iter().take(if rounds > 2 {
+    for chunk in targets.into_iter().chain(chunks.iter().take(if rounds > 2 {
         chunks.len()
     } else {
         rounds
@@ -273,14 +288,19 @@ pub(super) fn exercise(root: &Path, rng: &mut Rng, rounds: usize, seed: u64) {
         check(&format!("{} offset={at}", chunk.name));
     }
     #[cfg(target_os = "linux")]
-    for repair in [false, true] {
+    for (n, repair) in [(0, false), (0, true), (1, false), (1, true)] {
+        let target = targets[n];
         let sidecar = fs::read(&index).unwrap();
         repack::write(&path, &original, offset, &footer, target, repair);
-        check(&format!("short request_id stream, CRC repaired={repair}"));
+        check(&format!(
+            "short {} stream, CRC repaired={repair}",
+            target.name
+        ));
         let out = answers(&dir, &plans);
         // A separate column remains readable through the new footer.
         assert_eq!(out[2], clean[2]);
-        assert!(out[0].is_none());
+        assert!(out[3 * n].is_none());
+        assert!(out[3 * n + 1].is_none());
         fs::write(&index, sidecar).unwrap();
     }
     fs::write(&path, &original).unwrap();
@@ -377,8 +397,10 @@ mod repack {
         let index = path.with_extension("idx.json");
         let mut meta: SegmentMeta = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
         assert_eq!(Some(checksum(&meta)), meta.meta_checksum);
-        let mut decoded =
-            zstd::bulk::decompress(&original[chunk.bytes.clone()], chunk.decoded).unwrap();
+        let mut decoded = original[chunk.bytes.clone()].to_vec();
+        if chunk.decoded > 0 {
+            decoded = zstd::bulk::decompress(&decoded, chunk.decoded).unwrap();
+        }
         let mut crc = crc32c(&decoded);
         assert_eq!(
             crc.to_le_bytes(),
@@ -388,10 +410,16 @@ mod repack {
         if repair {
             crc = crc32c(&decoded);
         }
-        let packed = zstd::bulk::compress(&decoded, 3).unwrap();
         let mut entry = vec![];
-        put(&mut entry, packed.len() * 2 + 1);
-        put(&mut entry, decoded.len());
+        let packed = if chunk.decoded > 0 {
+            let packed = zstd::bulk::compress(&decoded, 3).unwrap();
+            put(&mut entry, packed.len() * 2 + 1);
+            put(&mut entry, decoded.len());
+            packed
+        } else {
+            put(&mut entry, decoded.len() * 2);
+            decoded
+        };
         entry.extend(crc.to_le_bytes());
         let mut directory = footer.to_vec();
         directory.splice(chunk.entry.clone(), entry);

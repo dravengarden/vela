@@ -18,6 +18,12 @@ def request_id(i):
     return f"request-{i:08d}-west"
 
 
+def unique(i):
+    """Identifiers as in practice. They are stored as bytes, unlike numbers."""
+    h = random.Random(i).randbytes(16).hex()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
 def ingest(old, root, rng, base, start, count):
     with server(root, sync="0s", binary=old, segment="8 MiB") as (_, port):
         with contextlib.closing(HTTPConnection(HOST, port, timeout=30)) as conn:
@@ -32,7 +38,9 @@ def ingest(old, root, rng, base, start, count):
                     attrs = [("request_id", request_id(i)), ("zone", tag),
                              ("duration_ms", rng.randrange(1000)), ("attempt", i),
                              ("user", f"user-{i:08d}"), ("txn", f"order-{i:08d}"),
-                             ("sequence", str(i)), ("worker", str(i+1))]
+                             ("sequence", str(i)), ("worker", str(i+1)),
+                             ("uuid", unique(i)), ("key", "k:" + unique(i)[:8]),
+                             ("shared", unique(i//9))]
                     if i % 7:
                         attrs.append(("optional", str(i) if i % 2 else i))
                     logs.append(otlp.log_record(t, rng.choice(["info", "error"]),
@@ -152,13 +160,28 @@ def questions(data, tmp, rng, base, size, old, external):
                    "--metric-field", "duration_ms", *threads]
         if not (data / signal).is_dir():
             continue
-        for field, target in [("request_id", request_id(i)), ("request_id", request_id(i+100000)),
-                              ("zone", rng.choice(["west", "東京"])), ("zone", "north")]:
-            plan = {"version": 1, "fields": {
-                "a": {"attr": "attributes."+field, "type": "string", "missing": "exclude"},
-                "z": {"attr": "service", "type": "string", "missing": "exclude"}},
-                "select": "a == " + json.dumps(target, ensure_ascii=False),
-                "group_by": rng.choice([[], ["z"]]), "reduce": {"n": {"op": "count"}}}
+        # Values of many texts are compared in their stored form, but only by
+        # plans of one field. Ask for rows all over the blocks.
+        wanted = [("request_id", request_id(i+100000)), ("zone", "north"),
+                  ("zone", rng.choice(["west", "東京", ""]))]
+        for n in [0, size-1, 4095, 4096, *(rng.randrange(size) for _ in range(4))]:
+            wanted += [("uuid", unique(n)), ("key", "k:" + unique(n)[:8]),
+                       ("uuid", unique(n)[:-1] + "0"), ("uuid", unique(n).upper()),
+                       ("shared", unique(n//9))]
+            wanted.append(rng.choice([("request_id", request_id(n)), ("user", f"user-{n:08d}"),
+                                      ("txn", f"order-{n:08d}"), ("sequence", str(n)),
+                                      ("optional", str(n)), ("attempt", str(n))]))
+        for field, target in wanted:
+            fields = {"a": {"attr": "attributes."+field, "type": "string",
+                            "missing": rng.choice(["exclude", "unknown"])}}
+            select = "a == " + json.dumps(target, ensure_ascii=False)
+            if rng.random() < .3:
+                select += ' || a == "' + rng.choice([request_id(7), "north", "8"]) + '"'
+            grouped = rng.random() < .3
+            if grouped:
+                fields["z"] = {"attr": "service", "type": "string", "missing": "exclude"}
+            plan = {"version": 1, "fields": fields, "select": select,
+                    "group_by": ["z"] if grouped else [], "reduce": {"n": {"op": "count"}}}
             file = tmp / "plan.json"
             file.write_text(json.dumps(plan))
             yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
@@ -215,8 +238,9 @@ def cycle(old, new, seed):
             for args in questions(data, root, rng, base, rows, old, external):
                 before, after = read(old, args), read(new, args)
                 # Random windows can be empty, start before all samples or have
-                # one sample. The quality of both answers is compared below.
-                silent = args[0] == "metrics" and before[0] == 3
+                # one sample, and plans meet missing values and numbers. The
+                # quality of both answers is compared below.
+                silent = args[0] in ("metrics", "plan") and before[0] == 3
                 if not external and phase != "damaged" and before[0] != 0 and not silent:
                     raise AssertionError((seed, phase, args, before[1].get("reasons")))
                 diff = different(list(before), list(after))

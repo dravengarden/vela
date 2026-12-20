@@ -25,7 +25,7 @@ fn fixture(root: &Path) -> Vec<u8> {
         rows.push((def.clone(), row));
     }
     logs.flush().unwrap();
-    logs.rotate_now(START / 1_000_000).unwrap();
+    logs.rotate_now(vela_fs::now_epoch_ms()).unwrap();
 
     let mut writer =
         raw::Writer::open(root, EvidenceAccess::Private, raw::Limits::default(), START).unwrap();
@@ -138,6 +138,32 @@ fn sweep(root: &Path, seed: u64, rounds: usize) {
             .len(),
         1
     );
+    let spans = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{
+        "name":"probe","traceId":"1234567890abcdef1234567890abcdef",
+        "spanId":"1234567890abcdef","startTimeUnixNano":"100","endTimeUnixNano":"200"
+    }]}]}]}"#;
+    let metrics = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{
+        "name":"depth","gauge":{"dataPoints":[{"timeUnixNano":"100","asDouble":2.5}]}
+    }]}]}]}"#;
+    assert_eq!(
+        vela_otlp::decode_traces_json(spans, START)
+            .unwrap()
+            .spans
+            .len(),
+        1
+    );
+    let points = vela_otlp::decode_metrics_json(metrics, START)
+        .unwrap()
+        .points;
+    assert_eq!(points.len(), 1);
+    let metric_proto = vela_otlp::encode_metrics_protobuf(&points);
+    assert_eq!(
+        vela_otlp::decode_metrics_protobuf(&metric_proto, START)
+            .unwrap()
+            .points
+            .len(),
+        1
+    );
     for (logs, names) in [
         (true, &[".col", ".idx.json"][..]),
         (false, &["block-", "manifest-", "wal2-", "CURRENT"][..]),
@@ -181,10 +207,16 @@ fn sweep(root: &Path, seed: u64, rounds: usize) {
         for op in 0..5 {
             let bytes = rng.mutate(&proto, op);
             let _ = vela_otlp::decode_logs_protobuf(&bytes, START);
-            let _ = vela_otlp::decode_metrics_protobuf(&bytes, START);
+            let _ = vela_otlp::decode_metrics_protobuf(&rng.mutate(&metric_proto, op), START);
             let _ = vela_otlp::decode_traces_protobuf(&bytes, START);
             if let Ok(text) = std::str::from_utf8(&rng.mutate(json, op)) {
                 let _ = vela_otlp::decode_request(text, START);
+            }
+            if let Ok(text) = std::str::from_utf8(&rng.mutate(spans.as_bytes(), op)) {
+                let _ = vela_otlp::decode_traces_json(text, START);
+            }
+            if let Ok(text) = std::str::from_utf8(&rng.mutate(metrics.as_bytes(), op)) {
+                let _ = vela_otlp::decode_metrics_json(text, START);
             }
         }
     }
@@ -209,7 +241,10 @@ fn damaged_inputs() {
         .unwrap();
     assert!(rounds > 0);
     if let Some(dir) = env::var_os("VELA_DAMAGE_CHILD") {
-        sweep(Path::new(&dir), seed, rounds);
+        let work = Path::new(&dir).join("fixture");
+        fs::create_dir(&work).unwrap();
+        vela_fs::fs_security::ensure_private_dir(&work).unwrap();
+        sweep(&work, seed, rounds);
         return;
     }
     let path = env::temp_dir().join(format!(

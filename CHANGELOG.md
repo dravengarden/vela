@@ -34,14 +34,23 @@ shares one lockstep version.
 
 ### Changed
 
+- **Breaking:** Vela reads and writes one storage format. Logs, traces and raw
+  metrics that an earlier version stored can no longer be read, and nothing
+  converts them. `vela serve` does not start while its data directory has such a
+  store: it names each directory and changes nothing in them. Queries report
+  `unsupported format` with incomplete coverage. Move the data directory away
+  before you upgrade, see
+  [the runbook](docs/runbook.md#move-away-stores-of-another-version), and never
+  start an older version with the new one.
+- The filters of a segment use a fast hash instead of SHA-256, and bodies of errors
+  have a column of their own. Ingest takes 14% less CPU time for traces and 6% less
+  for structured logs, and the largest error groups half of it.
 - New log and trace segments are columnar, `seg-<n>.col`. A store takes about half
   the space that it took, and queries read only the columns and blocks they need.
   On a million records, an attribute equality went from 470 to 14 ms, a count by an
   attribute from 518 to 16 ms, and the largest error groups from 7.6 s to 55 ms.
   One trace among a million spans went from 190 to 5 ms. Sealing takes more CPU
-  time than before. Existing segments are read as before. `zstdcat` does not read
-  the new ones, but `vela query --file` does. Older versions of Vela report them
-  as missing input: do not downgrade a store that has them.
+  time than before. `zstdcat` does not read them, but `vela query --file` does.
 - `vela metrics query` evaluates `sum`, `avg`, `min`, `max` and `count` of rates and
   other functions over time series by series. A rate over an hour with
   289 series for each of 10 targets went from 80 to 35 ms.
@@ -50,9 +59,7 @@ shares one lockstep version.
   observed time, the canonical severity text and default redaction provenance)
   in compact lines with `vela_c`, and an active file of at least 64 KiB that has
   received nothing for `seal_idle_seconds` (default 60) is sealed and
-  compressed. Older Vela
-  versions report compact lines as unreadable: do not read a store with an
-  older `vela` or downgrade after upgrading.
+  compressed.
 - Log queries and `vela agg` skip stored lines that cannot match before parsing
   them, and check the integrity of several segments at a time. On a corpus of 2
   million records a text search took a fifth of the time and a lookup by trace
@@ -63,8 +70,6 @@ shares one lockstep version.
   Attribute names and ordinary text skip the redaction rules that cannot match
   them, with the same output. A record is written as JSON once. Sealing reads
   records in place and makes both search indexes in one pass over the text.
-- Segments are compressed with the fast strategy of zstd at level 3 and take 3%
-  to 14% less space. They remain ordinary zstd files.
 - `vela metrics query` is about five times as fast for gauges and more than twenty
   times as fast for rates and quantiles over many series. It reads blocks with
   several threads, and only the columns that a query evaluates. Counters and
@@ -88,22 +93,14 @@ shares one lockstep version.
   to 4 MiB of records, from 1 MiB, before it becomes a block. Records for past
   hours are merged once none arrived for 30 seconds, not after every request. The
   process keeps up to 2 MiB of parsed labels. The stored format is unchanged.
-- New segments get a block index, `seg-<n>.blocks`. Queries read only the parts
-  of a segment that can match, and count by service and level from the index. On
-  2 million records, a trace id lookup went from 101 to 17 ms, the newest errors
-  of a service from 92 to 18 ms, a rare phrase from 476 to 40 ms and a count by
-  service from 376 to 16 ms. Among 800,000 spans, one trace went from 84 to 18 ms
-  and the 20 slowest spans from 286 to 33 ms. Segments take about 2% more space,
-  ingest no more CPU time. Existing segments are read as before, and older
-  versions can read new ones.
-- A query reports damage in the parts of a segment that it reads, no longer in
-  all segments. New segments end with a seal trailer that binds their indexes,
-  so a query no longer reads a whole segment to trust its index, and `vela
-  serve` no longer rereads segments. `vela maintain --verify` reads them all on
-  demand, also while `vela serve` runs, and records nothing.
+- Queries read only the parts of a segment that can match, and count by service and
+  level from its footer. A query reports damage in the parts that it reads, no
+  longer in all segments, and no longer reads a whole segment to trust its index.
+  `vela serve` no longer rereads segments. `vela maintain --verify` reads them all
+  on demand, also while `vela serve` runs, and records nothing.
 - `--where key=value` and string equalities in `--filter` skip the blocks of a
   segment that lack the value. Among 1.5 million records, an absent `user.id`
-  went from 450 to 4 ms; the block index grows from 3.9 to 5.7 B per record.
+  went from 450 to 4 ms.
 - Reading a stored record no longer copies it. Compressing a segment and every
   query that parses records needs less CPU time.
 - The resource and scope of a log or trace request are decoded and redacted once, not
@@ -403,7 +400,7 @@ shares one lockstep version.
   the file. Upgrade: stop the legacy maintenance timer and the application,
   switch to `clio.Open` with a new stream directory, and keep the old directory
   as a read-only query source until its data expires. See
-  [docs/runbook.md](docs/runbook.md#cut-over-from-a-legacy-directory).
+  the runbook of that version.
 
 ### Known limitations
 

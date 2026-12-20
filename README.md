@@ -106,8 +106,8 @@ and Python.
 
 1. **Collect.** `vela serve` receives OTLP/HTTP. `vela pull` is an optional
    separate process for the systemd journal, Prometheus endpoints and probes.
-2. **Store.** Logs and traces are NDJSON files, compressed with zstd, which
-   `rg`, `jq` and `zstdcat` can read. Limits on age and size bound the disk use.
+2. **Store.** New logs and traces are NDJSON, which `rg` and `jq` can read. Finished
+   files become compressed columns. Limits on age and size bound the disk use.
 3. **Ask.** The commands above, or `vela mcp` for an agent. It exposes five
    read-only tools, and `vela exec` offers the same bounded queries over SSH.
 4. **Alert.** Rules use a bounded expression language, a strict PromQL subset or

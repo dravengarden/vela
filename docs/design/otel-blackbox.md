@@ -151,7 +151,7 @@ The existing `vela-observability-fs` storage engine is retained as-is for its pr
 performance and crash-consistency properties:
 
 - **Layout per stream:** `owner.lock`, `policy.json`, `pruned.json`,
-  `active-<n>.jsonl`, immutable `seg-<n>.col` (`seg-<n>.jsonl.zst` before VLC1),
+  `active-<n>.jsonl`, immutable `seg-<n>.col`,
   atomic `seg-<n>.idx.json`.
 - **Write path:** Bounded in-memory queue → ~1 s append batches → `fsync` only
   on rotation (`8 MiB` or `1 h`) → rate-limited background zstd compression →
@@ -162,8 +162,7 @@ performance and crash-consistency properties:
 - **Index extension:** Add optional `trace_ids` bloom/hash filter or span index
   metadata to `seg-<n>.idx.json` so `vela trace <id>` skips unrelated segments
   without decompression.
-- **Legacy compatibility:** Read-only compatibility with 0.1 directories
-  remains intact in `vela query` / `agg` / `tail` / `stats`.
+- **One format:** Stores of other versions are refused and never changed.
 
 ---
 
@@ -347,7 +346,7 @@ Instead of publishing Go, TypeScript, and Python SDKs, the repository ships:
 
 | Path | Action | Rationale |
 | --- | --- | --- |
-| `rust/crates/vela-fs` | **Keep & evolve** | Core plain-file store, zstd compression, retention, crash tests, metrics intervals, legacy 0.1 reader. Add multi-stream manager and span/metric storage. |
+| `rust/crates/vela-fs` | **Keep & evolve** | Core plain-file store, zstd compression, retention, crash tests, metrics intervals. Add multi-stream manager and span/metric storage. |
 | `rust/crates/vela-core` | **Keep & prune** | Keep OTel `LogRecord`, `Attr`, `Filter`, `metrics`, `QueryResult`/`Coverage`, `EpisodeBudget`, `redact`. Remove `Verdict`, D1 rotation SQL, and `LocalSink` legacy write helpers. |
 | `rust/crates/vela-otlp` | **Evolve** | Add OTLP/Protobuf (`prost`) alongside OTLP/JSON for logs, metrics, and traces. |
 | `rust/crates/vela-sources` | **Keep** | Multi-source zero-SPOF queries (`log_fs`, `ndjson_file`, `journald`, `victoria_logs`, `command`, fallback/fan-out). |

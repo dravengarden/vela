@@ -128,11 +128,11 @@
           </li>
           <li>
             <h3>Store</h3>
-            <p>Logs and traces are NDJSON, compressed with zstd. Limits on age and size bound the disk use, and <code>rg</code>, <code>jq</code> and <code>zstdcat</code> can read every file.</p>
+            <p>New logs and traces are NDJSON, which <code>rg</code> and <code>jq</code> can read. Finished files become compressed columns, and <code>vela query --file</code> reads one on its own. Limits on age and size bound the disk use.</p>
             <pre class="tree"><code data-lang="text">/var/lib/vela
 ├─ logs/checkout/
 │  ├─ active-…42.jsonl
-│  └─ seg-…41.jsonl.zst
+│  └─ seg-…41.col
 ├─ traces/checkout/
 └─ raw-metrics-v1/</code></pre>
           </li>

@@ -1,5 +1,5 @@
 ---
-description: Explains the plain-file storage design, single-owner lifecycle, and legacy compatibility.
+description: Explains the plain-file storage design, single-owner lifecycle, and one format for each store.
 ---
 
 # Vela storage
@@ -65,8 +65,7 @@ ingest.
 `<n>` is a 20-digit increasing file number. Only the owner creates, renames,
 or deletes files. `active-*` is plain NDJSON, readable with `rg` and `jq`.
 `seg-*.col` holds the same lines in columns, and `vela query --file` reads one
-without the rest of the store. Stores also have `seg-<n>.jsonl.zst` and
-`seg-<n>.blocks` of earlier versions until retention removes them.
+without the rest of the store.
 
 ## 2. Ownership
 
@@ -149,24 +148,16 @@ Like VictoriaMetrics, startup only removes incomplete work:
   each block it holds the time range, the number of records by service and level,
   filters for trace ids, span ids, event names, words and exact attribute
   values, and the longest span duration. It also holds the resource definitions,
-  so that a block can be decoded without the ones before it. `seg-<n>.blocks` is
-  the same for a v7 segment.
+  so that a block can be decoded without the ones before it.
 - Of the blocks that remain, plans read the columns they use, and count groups by
   dictionary entries where that gives the same answer. Other queries find the
-  matching rows by columns and put only those lines together.
+  matching rows by columns and put only those lines together. Bodies of errors are
+  in a column of their own, which is all that a query for errors reads of them.
 - Counts by service and level come from the index alone, for blocks that lie
   completely inside the time range.
-- A v8 index is trusted when its metadata checksum matches and it has the SHA-256
+- An index is trusted when its metadata checksum matches and it has the SHA-256
   of the header, footer and trailer of the segment. Footers are kept in a cache
   of bounded size.
-- A v7 index is trusted when its metadata checksum matches and the seal
-  trailer at the end of the payload names the same seal id, file number, frame
-  count and length. A block index is used only when it names the same seal and
-  index, and the payload did not change after the seal. Neither reads a data
-  frame.
-- Without a usable block index, a reader decodes every frame through
-  `seg-<n>.idx.json`. v5 and v6 segments are verified in full against their
-  payload tag first, as older versions do.
 - A block or segment whose checksum fails is skipped and counted as unreadable
   (`partial`).
 
@@ -211,16 +202,15 @@ Every write path follows the single-owner rule: `vela emit --dir` fails with
 `stream_busy` when another owner already holds the directory; it is meant for
 directories it owns (for example a CLI-only stream).
 
-## 9. Legacy (0.1) compatibility
+## 9. One format
 
-Vela never owns or maintains a legacy directory: opening one for writing or
-`vela maintain` fails with `legacy_layout` and explains the cutover. A
-`log_fs` source reads both layouts: the legacy `active.jsonl` (up to the last
-newline) and `seg-<min>-<max>-<seq>.jsonl.zst` with legacy sidecars (payload
-names derived from sidecar file names, fixing the 0.1 code that trusted
-`meta.file`). Cutover: stop the legacy writer and its maintenance timer,
-start the new writer on a new directory, and query both until the legacy
-data expires.
+A store has one format, and Vela reads and writes only that one. `policy.json`
+of a stream and the manifest of raw metrics name it. Readers of earlier formats
+would need rules of their own in recovery, numbering, merges, snapshots, pins and
+retention, and each of those is a chance to lose or to hide a record. So a store
+of another format is refused as a whole and never changed: an owner does not open
+it, `vela serve` does not start, and a query reports `unsupported format`. The
+user moves it away and starts with an empty one.
 
 ## 10. Tests
 
@@ -228,7 +218,7 @@ data expires.
   nothing half-written is visible; at most the last flush interval is lost;
   interrupted retention never brings data back. (Implemented in `vela-observability-fs`
   tests for each compression step, torn lines, interrupted retention, raw
-  backlog reclamation, legacy reading, corrupted segments, and the async writer.)
+  backlog reclamation, refused formats, corrupted segments, and the async writer.)
 - Disk full during writes and compression; readers during rotation,
   compression, and retention; a corrupted segment is quarantined and skipped.
 - Benchmarks (query doc §7).

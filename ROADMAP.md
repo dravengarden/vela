@@ -19,8 +19,7 @@ application impact, and no complexity for rare losses.
 
 - Single-owner plain-file store with crash consistency at file granularity,
   background compression, and retention by age and bytes.
-- `record` (OTel `LogRecord`) with per-file resource/scope definitions;
-  read-only compatibility with legacy (0.1) directories.
+- `record` (OTel `LogRecord`) with per-file resource/scope definitions.
 - `vela query` over stores, NDJSON/OTLP files, and `journald` with fallback
   and fan-out, `--filter` expressions, explicit coverage, and exit codes
   `0`/`3`/`1`.
@@ -79,8 +78,7 @@ application impact, and no complexity for rare losses.
 - Archive backfill, full export, gRPC reception and additional acquisition
   adapters. Read-only sources remain independent of acquisition.
 - **Multiple writers per stream.**
-- **Migration of legacy stores.** Legacy (0.1) directories remain read-only
-  until their data expires.
+- **Migration of stores.** Vela reads one storage format and refuses others.
 - **Windows** builds, and Intel macOS CLI builds.
 
 ## Non-goals

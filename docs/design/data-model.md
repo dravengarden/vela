@@ -187,8 +187,8 @@ and returns `payload_too_large` if the required fields alone exceed it.
 
 ## 9. Legacy rows
 
-Legacy rows (Vela 0.1, `contracts/legacy-row.json`) read from legacy
-directories are shown like `record` lines: `ts_ms` → time,
+Legacy rows (Vela 0.1, `contracts/legacy-row.json`) read from
+files are shown like `record` lines: `ts_ms` → time,
 `level` → severity, `service` → `service.name`, `msg` → body, `fields` →
 attributes, and `id`, `code`, `trace_id` → `legacy.id`, `legacy.code`,
 `legacy.trace_id` (a valid hex `trace_id` is also set as `trace_id`). Legacy

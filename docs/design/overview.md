@@ -26,13 +26,13 @@ optional scope), and log a message with typed attributes or a typed event
 (`LogEvent` in Rust, Go, and Python; `defineEvent` in TypeScript). There is no
 global logger, attribute values are a closed set of types, and mistakes are
 rejected by the compiler or type checker where the language allows it. Names
-carry no version suffixes; the 0.1 layout and rows are called legacy.
+carry no version suffixes; the rows of 0.1 are called legacy.
 
 ## Documents
 
 | Document | Scope |
 |---|---|
-| [`storage.md`](storage.md) | Plain files modelled on journald and VictoriaMetrics: append-only active NDJSON, immutable zstd segments with indexes, single writer, ingest pipe, legacy (0.1) compatibility |
+| [`storage.md`](storage.md) | Plain files modelled on journald and VictoriaMetrics: append-only active NDJSON, immutable columnar segments with indexes, single writer, ingest pipe, one format |
 | [`data-model.md`](data-model.md) | OTel-native records, values, definitions, idempotent metrics, span summaries, event projection, legacy row mapping |
 | [`query.md`](query.md) | Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates |
 | [`release.md`](release.md) | SDK packages, repository standard, website, release pipeline (heimdall scheme) |
@@ -57,7 +57,7 @@ carry no version suffixes; the 0.1 layout and rows are called legacy.
 
 Multiple writers per stream; OTLP metric import; full span storage and
 sampling; OTLP export and a receiver daemon; at-least-once ingest; automatic
-repair; migration of legacy stores (they are read-only until they expire).
+repair; migration of stores of other versions.
 
 ## Phases
 

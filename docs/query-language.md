@@ -33,7 +33,7 @@ precedence:
 | Default | — | journald (with `--service` as the unit) |
 
 `vela agg`, `vela tail`, and `vela stats` read one stream directory
-(`--dir`, store or legacy (0.1) layout) and refuse a directory that holds
+(`--dir`) and refuse a directory that holds
 several. `vela metrics` reads a metrics directory written
 by `vela agg --emit-metrics`.
 
@@ -86,17 +86,12 @@ Keywords (`and`, `or`, `not`, `exists`, `in`) are case-insensitive.
 
 Equality and `in` predicates on `trace_id`, `span_id`, `code`/`event_name`,
 `service`, and `level` lower bounds are eligible for pruning with
-the filters of each block (the footer of `seg-<n>.col`, or the indexes of older
-segments) and raw-line byte prefiltering on validated segments.
-
-New v6 segments can also rule out exact `systemd.unit` matches and
-impossible `--contains` substrings. They check required three-byte
-fragments within ASCII alphanumeric runs. A recorded journal gap has
+the filters of each block in the footer of `seg-<n>.col`, and raw-line byte
+prefiltering. A recorded journal gap has
 unknown bounds and remains visible even if every segment is skipped.
 
 [Columnar segments](storage.md#columnar-segment-seg-ncol) are pruned in blocks
-by all of these conditions and by time, and so are v7 segments with a
-[block index](storage.md#block-index-of-v7-seg-nblocks). A `--contains`
+by all of these conditions and by time. A `--contains`
 text narrows the search if it has at least three ASCII letters in a row.
 
 ### Paths
@@ -171,7 +166,7 @@ reason on stderr.
 `vela query --file` reads, line by line:
 
 - Vela lines: legacy rows, `record`, and definition lines (so a store's
-  `active-*.jsonl`, `seg-*.col` or `seg-*.jsonl.zst` can be read directly);
+  `active-*.jsonl` or `seg-*.col` can be read directly);
 - OTLP/JSON `ExportLogsServiceRequest` lines (Collector file exporter);
 - any other JSON object, whose core fields are found by `--map` or by
   default keys:

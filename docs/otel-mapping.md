@@ -141,8 +141,8 @@ These `fields` keys are also the paths that `--where`, `--filter`, and
 
 ## Legacy rows
 
-Legacy rows (the Vela 0.1 shape, `contracts/legacy-row.json`) read from
-legacy directories keep their shape (`ts_ms`, `level`, `service`, `code`,
+Legacy rows (the Vela 0.1 shape, `contracts/legacy-row.json`) in a file that
+`vela query --file` reads keep their shape (`ts_ms`, `level`, `service`, `code`,
 `id`, `trace_id`, `msg`, `fields`) in query output, and the 0.1 filters
 (`--where`, `--code`, `--service`) behave as in Vela 0.1.
 

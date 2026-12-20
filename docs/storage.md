@@ -1,12 +1,12 @@
 ---
-description: Describes the stream and metric directory formats, recovery, and read-only legacy layout.
+description: Describes the stream and metric directory formats, the check of the format, and recovery.
 ---
 
 # Storage format
 
 This document describes the on-disk layout of a Vela stream directory as
-written by Vela (`vela-observability-fs`), and how the read-only legacy layout of Vela
-0.1 is handled. The design rationale is in
+written by Vela (`vela-observability-fs`). A store of any other version is
+refused, see [Other formats](#other-formats). The design rationale is in
 [design/storage.md](design/storage.md).
 
 Files that are still written are plain NDJSON. Finished files hold the same
@@ -29,7 +29,6 @@ vela query --json --level error --file /var/lib/myapp/logs/seg-00000000000000000
   active-<n>.jsonl                  # current or not-yet-compressed file (plain NDJSON)
   seg-<n>.col                       # finished file in columns, with checksums, immutable
   seg-<n>.idx.json                  # index; its presence marks the segment complete
-  seg-<n>.jsonl.zst, seg-<n>.blocks # finished file of an earlier version and its block index
 ```
 
 `<n>` is a 20-digit, zero-padded, increasing file number. Only the owner
@@ -38,11 +37,12 @@ creates, renames, or deletes files. Temporary files end in `.tmp`.
 ### `policy.json`
 
 ```json
-{"retain_seconds":259200,"rotate_seconds":3600,"segment_bytes":8388608,"max_bytes":536870912,"zstd_level":3,"seal_idle_seconds":60,"sync_interval_ms":250}
+{"format":2,"retain_seconds":259200,"rotate_seconds":3600,"segment_bytes":8388608,"max_bytes":536870912,"zstd_level":3,"seal_idle_seconds":60,"sync_interval_ms":250}
 ```
 
 | Field | Default | Constraint |
 | --- | --- | --- |
+| `format` | 2 | The only format that is read, see [Other formats](#other-formats) |
 | `retain_seconds` | 259200 (72 h) | `0` (age-unlimited, bounded by byte caps) or ≥ 60 |
 | `rotate_seconds` | 3600 (1 h) | ≥ 1 (and ≤ `retain_seconds` when finite) |
 | `segment_bytes` | 8 MiB | ≥ 4096 |
@@ -86,9 +86,7 @@ Each line is one of:
   | 8 | `severity_text` | the short name of `severity_number` |
   | 9 | `redaction` | the default provenance; its rewrite count is a third element of `vela_c` |
 
-  A file can hold full and compact lines. Vela before this format reports
-  compact lines as unreadable (partial coverage); do not downgrade a store
-  that has them.
+  A file can hold full and compact lines.
 
 Definition ids are local to a file. A reader applies a definition to the
 lines that follow it until a later definition line with the same id replaces
@@ -96,24 +94,12 @@ it. Field semantics are in [otel-mapping.md](otel-mapping.md).
 
 ### Index (`seg-<n>.idx.json`)
 
-New seals write v8 for a columnar segment. It has the version, time range,
+The index has version 9. It has the time range,
 counts by level, service and event hints of the segment, the length and SHA-256
 of the raw lines it replaces, its seal id, and a SHA-256 of the header, footer
 and trailer of the segment. It is trusted when its metadata checksum matches and
-so does that SHA-256, which reads no data of the segment.
-
-Segments of v5 to v7 stay in place until retention removes them. A v7 payload ends with a seal trailer: one zstd skippable frame of 48
-bytes with a random seal id, the file number, the number of data frames and
-their total length. Decoders skip it, so `zstdcat` still prints the exact raw
-file. The index names the seal id, and is trusted when its metadata checksum
-matches and the trailer matches it. That costs a `stat` and one read of 48
-bytes, not a read of the payload. Every data frame must have a content
-checksum, which is verified whenever the frame is read. v5 and v6 indexes are
-trusted only after the entire compressed payload matches their payload tag.
-Alongside time, severity, service, ID and event hints, v6 and later add optional
-bounded Bloom filters for exact units and ASCII-folded tokens and their
-three-byte fragments. Positive probes require a normal scan. Short needles or
-omitted filters fall back to scanning.
+so does that SHA-256, which reads no data of the segment. No other version is
+read.
 
 ### Columnar segment (`seg-<n>.col`)
 
@@ -122,7 +108,9 @@ lines follow, then a compressed footer and a trailer of 64 bytes that says where
 the footer is. In a block, each field of the records and each frequent
 attribute is a column of its own: numbers as packed differences, texts as a
 dictionary or as a template with the parts that change. Rare attributes share
-one column. A line goes into columns only if its parts make up the same bytes
+one column. Bodies have two: one for records with a `severity_number` of 17 or
+more, and one for all others. A third column says where the body of each record
+is, so a query for errors reads no other bodies. A line goes into columns only if its parts make up the same bytes
 again, and is kept as it is otherwise, so a reader gets the exact raw file and
 positions in it stay valid.
 
@@ -130,35 +118,17 @@ The footer says where each column is, with its length and CRC-32C. For each bloc
 it has the time range, the number of records by service and level, the paths that
 occur, the longest span duration, and filters (`BinaryFuse8`) for trace ids,
 span ids, event names, words with their three-character parts, and exact values.
+The filters hold 64-bit hashes, which are the same on every platform.
 A query skips the blocks that cannot match, and reads only the columns it needs
 of the others.
-
-Vela before this format does not know these files. It reports them as missing
-input, so do not downgrade a store that has them.
 
 A process keeps the footers and indexes it used in a cache of at most 64 MiB,
 less if little memory is left, and checks the identity of the file on each use.
 
-### Block index of v7 (`seg-<n>.blocks`)
+The filters take a bounded part of a segment. Where the values of all attributes
+do not fit, those with the most values in a block have no filter for exact
+values there, and the block is kept instead.
 
-A v7 segment consists of independent zstd frames of about 256 KiB of raw text, each
-with a checksum. This binary file says what each frame contains, so that a query
-reads only those that can match. It holds nothing that is not in the segment or
-its index. It names the seal id of its payload, and the metadata checksum of its
-index. You can delete it: queries then take longer and return the same. Older
-versions of Vela ignore it.
-
-For each block it also holds the exact values of record and resource
-attributes, so that a field equality (`--where key=value`) or a string equality
-in a `--filter` skips blocks without that value. A key with more than 1,024
-values in a block, or a block with more than 256 keys, keeps the block instead.
-
-It is not written when there is no disk space for it. When it would be larger
-than both 64 KiB and a quarter of the segment, the values of the keys with most
-values are left out first, and the file is omitted only when that is not
-enough.
-
-`checks.json`, written by earlier versions, is ignored and deleted by the owner.
 `vela maintain --verify` reads every segment in full on demand, also while
 `vela serve` runs, and records nothing.
 
@@ -229,33 +199,26 @@ directory, never inside a log stream:
 deleted by the emitter. The interval schema is described in
 [otel-mapping.md](otel-mapping.md#metric-data-points).
 
-## Legacy (0.1) compatibility
+## Other formats
 
-Vela 0.1 wrote a different layout:
+`policy.json` of a stream has `"format": 2`, and the manifest of raw metrics
+`"version": 2`. This is checked before anything else in a store is read or
+changed. A stream that has data but not this format was written by another
+version of Vela, and so was a raw metric store with another version. Vela has no
+reader for them, and leaves every byte as it is:
 
-```text
-<dir>/
-  policy.json
-  active.jsonl                              # shared append-only hot file
-  seg-<min_ts>-<max_ts>-<seq>.jsonl.zst     # cold segment
-  seg-<min_ts>-<max_ts>-<seq>.meta.json     # sidecar metadata
-```
+- `vela serve` checks all stores of its data directory first. It does not start
+  if one has another format, and names each directory to move away.
+- An embedded writer, `vela emit --dir` and `vela maintain` fail with
+  `unsupported format`.
+- A query takes nothing from such a store. Its answer has incomplete coverage
+  with the reason `unsupported format`. It fails if there is no other store.
 
-with legacy rows such as
-`{"ts_ms":1796028773002,"level":"error","service":"api","code":"E_TIMEOUT","msg":"upstream timeout","fields":{...}}`.
+Nothing is migrated or deleted. See
+[the runbook](runbook.md#move-away-stores-of-another-version).
 
-- **Read-only.** `vela query`, `agg`, `tail`, and `stats` read legacy
-  files, including `active.jsonl` up to its last newline. Payload names are derived
-  from the sidecar file name; the sidecar's `file` field is not trusted.
-- **Never written.** Opening a legacy directory as owner (an embedded writer
-  or `vela emit --dir`) or running `vela maintain` on it fails
-  with "legacy (0.1) directory: this version only reads it; stop the 0.1
-  writer and write to a new directory".
-- **No migration.** Keep the old directory as a read-only source until its
-  data expires. See [runbook.md](runbook.md#cut-over-from-a-legacy-directory).
-
-Legacy rows are shown like `record` lines; see
-[otel-mapping.md](otel-mapping.md#legacy-rows).
+`vela query --file` still reads NDJSON files with rows in the form of Vela 0.1,
+see [otel-mapping.md](otel-mapping.md#legacy-rows).
 
 ## Raw metric samples
 
@@ -267,13 +230,11 @@ frame integrity and pin a consistent snapshot without an owner lock.
 
 ### Blocks and indexes
 
-Manifest version 1 supports three generations of blocks alongside binary
-`WAL2` active segments. A missing `format` or `format: 1` denotes a legacy
-block or JSON WAL prefix. `format: 2` (`CLB2`) and `format: 3` (`CLB3`)
-name complete immutable columnar files at offset zero, with level (`0..=2`),
+The manifest has version 2. `format: 3` (`CLB3`) is the only kind of block, and
+`WAL2` the only kind of active segment. Blocks
+are complete immutable columnar files at offset zero, with level (`0..=2`),
 exact length, decoded size, sequence and event extrema, sample count and
-digest. All new immutable blocks are emitted in `CLB3`, while existing
-`CLB2` and v1 blocks remain readable. Active metrics writes under grouped
+digest. Active metrics writes under grouped
 `[signals.metrics].sync_interval` (default `"1s"`, `"0s"` for strict
 per-batch sync; overridable per stream via `[[streams]]`) append CRC32C-framed
 binary `WAL2` records (`SeriesDef` strictly before `SampleBatch`) to
@@ -285,8 +246,8 @@ for field encodings and codec tags.
 
 | Region in file order | Contents |
 | --- | --- |
-| Header | Four ASCII bytes `CLB3` (or `CLB2`), level byte, three zero bytes |
-| Chunk groups | Independent zstd frames targeting 256 KiB decoded (`CLB3`, zstd level 3; 128 KiB for `CLB2`), ordered by series ID, event time and sequence |
+| Header | Four ASCII bytes `CLB3`, level byte, three zero bytes |
+| Chunk groups | Independent zstd frames targeting 256 KiB decoded (zstd level 3), ordered by series ID, event time and sequence |
 | Footer | Independent zstd frame with bounds, canonical series dictionary, inverted postings, group directory and maximal sequence runs |
 | Trailer | Three little-endian u64 values for footer offset, compressed size and decoded size |
 

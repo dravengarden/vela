@@ -23,7 +23,7 @@ operations, and design records.
 4. [`design/otel-blackbox.md`](design/otel-blackbox.md) — 0.3.0 architecture, local OTLP blackbox, `RemoteSink`, and OpenAPI 3.1 contract
 5. [`architecture.md`](architecture.md) — Components, write and read paths, source chain, metrics, events, failure behaviour
 6. [`query-language.md`](query-language.md) — Filters, sources, output, coverage, and exit codes
-7. [`runbook.md`](runbook.md) — Prometheus acquisition, metric rules and sizing, Linux journal acquisition, operating streams, retention, full disk, owner busy, legacy cutover, metric intervals
+7. [`runbook.md`](runbook.md) — Prometheus acquisition, metric rules and sizing, Linux journal acquisition, operating streams, retention, full disk, owner busy, stores of another version, metric intervals
 
 ## Documents
 
@@ -42,14 +42,14 @@ operations, and design records.
 
 - [`product-contract.md`](product-contract.md) — Historical 0.2/0.3 product contract reference (superseded by [Living Specs](../specs/README.md) where they differ)
 - [`architecture.md`](architecture.md) — Crates and SDKs, data flow, fallback and fan-out, L0–L3 event tiers, failure table
-- [`storage.md`](storage.md) — Stream layout, `policy.json`, index and retention files, write lifecycle, recovery, metrics directories, legacy (0.1) compatibility
+- [`storage.md`](storage.md) — Stream layout, `policy.json`, index and retention files, write lifecycle, recovery, metrics directories, other formats
 - [`otel-mapping.md`](otel-mapping.md) — `record` versus OTel `LogRecord`, definitions, values, severity, OTLP import, query projection, legacy rows, metric data points
 - [`query-language.md`](query-language.md) — Input selection, time bounds, filter grammar and semantics, `--file`/`--map`, sources, result document, coverage and exit codes, `agg`, `metrics`, `tail`
 
 ### Operations
 
 - [`getting-started.md`](getting-started.md) — First record, first query, and how to read coverage
-- [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, legacy cutover, metric intervals, non-zero exits, fleet Hub status
+- [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, stores of another version, metric intervals, non-zero exits, fleet Hub status
 - [`install.md`](install.md) — Installing and upgrading the `vela` CLI (GitHub Releases, Nix flake, building from source)
 - [`releasing.md`](releasing.md) — Release process and artifact verification
 - [`integration.md`](integration.md) — Integrating applications via official OTel SDKs and OpenAPI 3.1 webhooks
@@ -64,7 +64,7 @@ describe the shipped 0.3.0 behaviour (note: `product-contract.md` covers the fou
 - [`design/otel-blackbox.md`](design/otel-blackbox.md) — Local OTel blackbox redesign, `RemoteSink`, and OpenAPI 3.1 contract
 - [`design/sota-storage-query.md`](design/sota-storage-query.md) — Target v0.4+ SOTA columnar storage, vectorized query execution, per-stream config overrides, and minimal agent/eval rebuilds
 - [`design/overview.md`](design/overview.md) — Historical 0.2 design overview
-- [`design/storage.md`](design/storage.md) — Plain-file storage modelled on journald and VictoriaMetrics, single owner, ingest pipe, legacy compatibility
+- [`design/storage.md`](design/storage.md) — Plain-file storage modelled on journald and VictoriaMetrics, single owner, ingest pipe, one format
 - [`design/data-model.md`](design/data-model.md) — OTel-native records, values, definitions, idempotent metrics, traces, event projection, legacy row mapping
 - [`design/query.md`](design/query.md) — Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates
 - [`design/release.md`](design/release.md) — Packages, SDK surface, repository standard, website, release pipeline

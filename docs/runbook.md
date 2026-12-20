@@ -57,8 +57,7 @@ query_max_concurrent = 4
 
 ## Journal acquisition on Linux
 
-Upgrade `vela serve` first. Earlier collectors cannot prove sync. Keep
-existing v5 segments in place. New seals use v6. Reserve a stream slot for
+Upgrade `vela serve` first. Earlier collectors cannot prove sync. Reserve a stream slot for
 `journald`, enable logs, and configure the collector, for example with
 these settings in the corresponding tables of `vela.toml`.
 
@@ -277,8 +276,7 @@ level/service counts from segment indexes. Its `written_records` and
 Go, Node, and Python sinks).
 
 A healthy stream contains `owner.lock`, `policy.json`, one or a few
-`active-<n>.jsonl` files, and `seg-<n>.col` / `seg-<n>.idx.json` pairs. Segments of
-earlier versions are `seg-<n>.jsonl.zst`, most with a `seg-<n>.blocks`.
+`active-<n>.jsonl` files, and `seg-<n>.col` / `seg-<n>.idx.json` pairs.
 Lingering `*.tmp` files or a segment without an index are cleaned up by the
 next owner start.
 
@@ -434,9 +432,7 @@ Records dropped while the disk was full are lost by design.
 A segment that fails to decompress or fails its checksum is skipped, counted,
 and makes queries over it `partial` (`source ... is missing input`). It is
 not repaired. Retention deletes it in time; to remove it earlier, stop the
-owner and delete `seg-<n>.col` (or `seg-<n>.jsonl.zst` and `seg-<n>.blocks`) and
-`seg-<n>.idx.json`,
-accepting the loss.
+owner and delete `seg-<n>.col` and `seg-<n>.idx.json`, accepting the loss.
 
 A query reports damage in what it reads; damage in a part that no query reads
 cannot change an answer. To check every segment of a stream, also while `vela
@@ -455,33 +451,28 @@ there are any.
 To scrub regularly, schedule it, for example with a systemd timer. After you
 restore a file from a backup, run it again.
 
-## Cut over from a legacy directory
+## Move away stores of another version
 
-Vela 0.2 reads legacy (0.1) directories but never writes or maintains them;
-opening one as owner fails with "legacy (0.1) directory".
+Vela reads and writes [one storage format](storage.md#other-formats). `vela serve`
+does not start while its data directory has a store of another one:
 
-1. Stop the legacy writer and its maintenance timer (the old
-   `vela maintain --dir OLD` would now fail).
-2. Start `vela serve` on a new data directory and point official
-   OpenTelemetry exporters at its OTLP/HTTP listener.
-3. Query both directories during the transition with a fan-out sources file:
+```text
+unsupported format: `/var/lib/vela/logs/checkout` was written by another version; move it away
+```
 
-   ```json
-   {
-     "version": 1,
-     "sources": [
-       {"name": "current", "kind": "log_fs", "priority": 0, "path": "/var/lib/myapp/logs-new"},
-       {"name": "legacy", "kind": "log_fs", "priority": 1, "path": "/var/lib/myapp/logs"}
-     ]
-   }
-   ```
+Logs, traces and raw metrics of such a store cannot be read by this version, and
+nothing converts them.
 
-   ```bash
-   vela query --sources /etc/myapp/vela-cutover.json --mode fanout --from 24h --json
-   ```
+1. Stop the server, and every `vela pull` that delivers to it.
+2. Move the data directory away as a whole, with the `raw-metrics-v1` in it. Keep
+   the state directory of `vela pull`: it says where to go on.
+3. Start the new version, which begins with an empty directory, and then
+   `vela pull`.
+4. Use a binary of the old version to look something up in the old directory.
+   Delete the directory when you no longer need it.
 
-4. Nothing prunes the legacy directory any more. Once its newest data is older
-   than your retention window, delete it and drop it from the sources file.
+**Never start an old binary with the new directory.** It does not know the
+format and could write files there that the new version refuses.
 
 ## Metric intervals
 
@@ -589,15 +580,15 @@ continue to use minute windows.
 ### Upgrade or roll back raw metric storage
 
 Pause acquisition, drain and stop the owner, and save a consistent offline
-snapshot. Upgrade offline readers first, then start the CLB2 writer.
-Keep the existing block width and store epoch. Legacy v1 blocks and the
-unchanged WAL remain readable, and routine compaction converts older
-blocks. Verify coverage with `vela metrics gaps` after restart.
+snapshot. Keep the existing block width and store epoch. Verify coverage with
+`vela metrics gaps` after restart. If the new version has another format, it
+refuses the store: see
+[Move away stores of another version](#move-away-stores-of-another-version).
 
-Older readers cannot interpret CLB2. For rollback, stop acquisition and
-the owner, preserve later evidence separately, restore the whole snapshot
-offline and account for intervening writes. See [raw metric storage](storage.md#raw-metric-samples)
-for publication and retention details.
+For rollback, stop acquisition and the owner, preserve later evidence
+separately, restore the whole snapshot offline and account for intervening
+writes. See [raw metric storage](storage.md#raw-metric-samples) for publication
+and retention details.
 
 ### Reproduce the Linux sizing run
 

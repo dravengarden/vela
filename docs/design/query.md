@@ -77,8 +77,7 @@ literal := "string" | number | true | false | null
   merged across sources; other records are never deduplicated unless
   `--dedupe` is given.
 - A `composite` source kind (`mode: fanout`, `members`) behaves as one
-  source; the legacy cutover uses a composite of the old directory and the
-  new stream.
+  source.
 - Exit codes: `0` complete, `3` partial or unverified, `1` failure, `2` usage.
 - The existing `LogSource` trait is unchanged; a new method takes a full
   query request. Adapters declare which predicates they can evaluate; the default
@@ -89,11 +88,10 @@ literal := "string" | number | true | false | null
 - The JSON output carries no format-version field; Vela is pre-1.0 and
   consumers are updated in the same release as the output.
 
-## 5. `log_fs` layout detection
+## 5. Files
 
-A `log_fs` source reads both layouts in the same directory listing: store
-files (`active-<n>.jsonl`, `seg-<n>.col` or `seg-<n>.jsonl.zst` + `.idx.json`) and legacy (0.1)
-files (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst` + legacy sidecars). A plain
+A `log_fs` source reads a store: `active-<n>.jsonl`, and `seg-<n>.col` with its
+`.idx.json`. It takes nothing from one of [another format](storage.md#9-one-format). A plain
 NDJSON file can be queried directly with `vela query --file` (read-only;
 legacy rows and `record` lines detected automatically, other JSON lines via `--map`).
 

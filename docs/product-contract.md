@@ -41,8 +41,8 @@ Read `coverage`, `reasons`, `truncated` and `sources_tried` together.
 Usage errors exit 2. A result limit can truncate the newest matching
 suffix without changing coverage. Omitted input, including an unresolved
 journal interval or groups omitted at the aggregation cap, affects
-coverage. Fan-out can return duplicates. Legacy 0.1 directories remain
-read-only.
+coverage. Fan-out can return duplicates. Stores that another version wrote
+are refused, left as they are, and reported as `unsupported format`.
 
 ## Metrics and delivery
 

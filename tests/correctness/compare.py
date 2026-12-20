@@ -1,0 +1,205 @@
+"""Compare two cold CLI readers on the same bytes. Only OLD writes."""
+import contextlib
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+from common import HOST, RESOURCE, otlp, send, server
+
+
+def request_id(i):
+    return f"request-{i:08d}-west"
+
+
+def ingest(old, root, rng, base, start, count):
+    with server(root, binary=old, segment="8 MiB") as (_, port):
+        with contextlib.closing(HTTPConnection(HOST, port, timeout=30)) as conn:
+            for first in range(start, start+count, 512):
+                logs, spans, gauges, counters = [], [], [], []
+                value = 0
+                for i in range(first, min(first+512, start+count)):
+                    t = (base+i*500)*10**6
+                    trace = (1+i//3).to_bytes(16)
+                    span = (1+i).to_bytes(8)
+                    tag = rng.choice(["east", "west", "東京", 'a"b', ""])
+                    attrs = [("request_id", request_id(i)), ("zone", tag),
+                             ("duration_ms", rng.randrange(1000)), ("attempt", i),
+                             ("user", f"user-{i:08d}"), ("txn", f"order-{i:08d}"),
+                             ("sequence", str(i)), ("worker", str(i+1))]
+                    if i % 7:
+                        attrs.append(("optional", str(i) if i % 2 else i))
+                    logs.append(otlp.log_record(t, rng.choice(["info", "error"]),
+                                                f"event {i} {tag}", attrs, trace, span))
+                    spans.append(otlp.span(trace, span, b"", "fetch " + tag, 2,
+                                           t, t+1200000, attrs))
+                    labels = [("lane", str(i % 4))]
+                    value += rng.randrange(10)
+                    gauges.append(otlp.number_point(t, 0, rng.uniform(-50, 50), labels))
+                    counters.append(otlp.number_point(t, base*10**6-1, value, labels))
+                send(conn, "/v1/logs", otlp.logs_request([(RESOURCE, logs)]))
+                send(conn, "/v1/traces", otlp.traces_request([(RESOURCE, spans)]))
+                metrics = [otlp.metric("depth", "", gauges, False),
+                           otlp.metric("hits_total", "", counters, True)]
+                send(conn, "/v1/metrics", otlp.metrics_request([(RESOURCE, metrics)]))
+
+
+def seal(old, root):
+    data = root / "data"
+    for signal in ("logs", "traces"):
+        stream = data / signal / "probe"
+        subprocess.run([old, "maintain", "--dir", stream, "--force-rotate"],
+                       check=True, timeout=60, stdout=subprocess.DEVNULL)
+        segment, = stream.glob("*.col")
+        if int.from_bytes(segment.read_bytes()[-8:-4], "little") < 2:
+            raise AssertionError("expected a multi-block segment")
+    subprocess.run([old, "maintain", "--force-compact", "--config", root / "vela.toml",
+                    "--data-dir", data], check=True, timeout=60, stdout=subprocess.DEVNULL)
+
+
+def damage(data, rng):
+    for path in sorted(data.glob("*/*/*.col")):
+        raw = bytearray(path.read_bytes())
+        footer = int.from_bytes(raw[-32:-24], "little")
+        # VLC1 stores the columns before the filters. Pick one of the first
+        # compressed frames, leaving the footer and index intact.
+        starts, at = [], 16
+        while (at := raw.find(b"\x28\xb5\x2f\xfd", at, footer)) >= 0:
+            starts.append(at)
+            at += 4
+        offset = rng.choice(starts[:5])
+        raw[offset] ^= 1
+        path.write_bytes(raw)
+
+
+def read(binary, args):
+    p = subprocess.run([binary, *args, "--json"], capture_output=True, timeout=60)
+    if p.returncode not in (0, 1, 3) or not p.stdout:
+        raise RuntimeError((binary, args, p.returncode, p.stderr[:500], p.stdout[:500]))
+    doc = json.loads(p.stdout)
+    if p.returncode == 1 and doc.get("coverage") != "unavailable":
+        raise RuntimeError((binary, args, str(doc)[:500]))
+    # Only the top-level elapsed throttle time varies. Keep all scan counts,
+    # budgets, source metadata and identically named fields inside records.
+    doc.pop("throttled_ms", None)
+    return p.returncode, doc
+
+
+def different(left, right, path="$"):
+    if type(left) is type(right):
+        if isinstance(left, dict) and left.keys() == right.keys():
+            for key in left:
+                if diff := different(left[key], right[key], f"{path}.{key}"):
+                    return diff
+            return None
+        if isinstance(left, list) and len(left) == len(right):
+            for i, (a, b) in enumerate(zip(left, right)):
+                if diff := different(a, b, f"{path}[{i}]"):
+                    return diff
+            return None
+        if not isinstance(left, (dict, list)) and repr(left) == repr(right):
+            return None
+    return path, repr(left)[:240], repr(right)[:240]
+
+
+def questions(data, tmp, rng, base, size, old, external):
+    threads = ["--profile", "performance", "--max-threads", str(rng.randint(1, 4))]
+    i = rng.randrange(size)
+    trace = f"{1+i//3:032x}"
+    for signal in ("logs", "traces"):
+        for stream in sorted((data / signal).glob("*")):
+            if not stream.is_dir():
+                continue
+            if external:
+                _, doc = read(old, ["query", "--dir", stream, "--limit", "32", *threads])
+                rows = doc.get("records", [])
+                trace = next((r["trace_id"] for r in rows if r.get("trace_id")), trace)
+                if rows:
+                    yield ["query", "--dir", stream, "--contains",
+                           rng.choice(rows)["msg"][:12] or "event", *threads]
+            for term in ("east", rng.choice(["fetch", "event", "東京", "missing"])):
+                yield ["query", "--dir", stream, "--contains", term, "--limit", "29", *threads]
+            yield ["query", "--dir", stream, "--filter",
+                   f'attributes.request_id in ["{request_id(i)}", "absent"]', *threads]
+            yield ["agg", "--dir", stream, "--group-by", rng.choice(["zone", "level,zone"]),
+                   "--metric-field", "duration_ms", *threads]
+        if not (data / signal).is_dir():
+            continue
+        for field, target in [("request_id", request_id(i)), ("request_id", request_id(i+100000)),
+                              ("zone", rng.choice(["west", "東京"])), ("zone", "north")]:
+            plan = {"version": 1, "fields": {
+                "a": {"attr": "attributes."+field, "type": "string", "missing": "exclude"},
+                "z": {"attr": "service", "type": "string", "missing": "exclude"}},
+                "select": "a == " + json.dumps(target, ensure_ascii=False),
+                "group_by": rng.choice([[], ["z"]]), "reduce": {"n": {"op": "count"}}}
+            file = tmp / "plan.json"
+            file.write_text(json.dumps(plan))
+            yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
+    if any((data / s).is_dir() for s in ("logs", "traces")):
+        for tid in (trace, "f"*32):
+            yield ["trace", tid, "--data-dir", data, *threads]
+    if (data / "raw-metrics-v1").is_dir():
+        if external:
+            now = int(time.time())*1000
+            _, schema = read(old, ["metrics", "schema", "--dir", data, "--from",
+                                   str(now-7*86400000), "--to", str(now), *threads])
+            choices = [r for r in schema.get("results", [])
+                       if re.fullmatch(r"[a-zA-Z_:][a-zA-Z0-9_:]*", r["name"])]
+            if choices:
+                metric = rng.choice(choices)
+                end = now - metric["freshness_ns"]//1000000
+                yield ["metrics", "query", "--dir", data, "--expr", f'sum({metric["name"]})',
+                       "--from", str(end-3600000), "--to", str(end), "--step", "1m", *threads]
+        for expr in ['depth{lane="%d"}' % rng.randrange(4),
+                     f"sum by (lane) (rate(hits_total[{rng.randrange(30, 240)}s]))",
+                     rng.choice(["max_over_time(depth[3m])", "topk(2, depth)"])]:
+            yield ["metrics", "query", "--dir", data, "--expr", expr, "--from", str(base),
+                   "--to", str(base+size*500), "--step", f"{rng.randint(10, 60)}s", *threads]
+
+
+def cycle(old, new, seed):
+    rng = random.Random(seed)
+    base = (int(time.time())-3600)*1000
+    size = rng.randint(4200, 5200)
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        external = os.environ.get("STORE")
+        data = Path(external).resolve(strict=True) if external else root / "data"
+        if not any((data/s).is_dir() for s in ("logs", "traces", "raw-metrics-v1")) and external:
+            raise ValueError("STORE must be a Vela data root")
+        for phase in (["existing"] if external else ["active", "sealed", "mixed", "damaged"]):
+            if phase == "active":
+                ingest(old, root, rng, base, 0, size)
+            elif phase == "sealed":
+                seal(old, root)
+            elif phase == "mixed":
+                ingest(old, root, rng, base, size, 200)
+            elif phase == "damaged":
+                damage(data, rng)
+            for args in questions(data, root, rng, base, size, old, external):
+                before, after = read(old, args), read(new, args)
+                diff = different(list(before), list(after))
+                if diff:
+                    plan = (root / "plan.json").read_text() if args[0] == "plan" else ""
+                    raise AssertionError((seed, phase, args, plan, diff))
+
+
+def main(old, new, seed, minutes):
+    deadline = time.monotonic() + 60 * float(minutes)
+    seed = int(seed)
+    while True:
+        print(f"compare seed={seed}", flush=True)
+        cycle(old, new, seed)
+        if time.monotonic() >= deadline:
+            return
+        seed += 1
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

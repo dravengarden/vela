@@ -47,7 +47,7 @@ def running(args, port, health):
 
 
 @contextlib.contextmanager
-def server(root, sync="1s"):
+def server(root, sync="1s", binary=VELA, segment="64 KiB"):
     port = free_port()
     config = root / "vela.toml"
     config.write_text(f'''machine = "probe"
@@ -56,7 +56,7 @@ http_listen = "{HOST}:{port}"
 [storage]
 data_dir = "{root / 'data'}"
 [signals.logs]
-segment_bytes = "64 KiB"
+segment_bytes = "{segment}"
 sync_interval = "{sync}"
 [signals.traces]
 mode = "full"
@@ -64,7 +64,7 @@ sync_interval = "{sync}"
 [signals.metrics]
 sync_interval = "{sync}"
 ''')
-    with running([VELA, "serve", "--config", config], port, "/healthz") as proc:
+    with running([binary, "serve", "--config", config], port, "/healthz") as proc:
         yield proc, port
 
 

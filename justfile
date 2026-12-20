@@ -139,3 +139,7 @@ correctness seed="501" minutes="10":
         exec nix develop .#bench -c "${run[@]}"
     fi
     exec "${run[@]}"
+
+# Differential CLI reads. STORE selects an existing, read-only data root.
+correctness-compare old new seed="501" minutes="10":
+    python3 -B tests/correctness/compare.py {{quote(old)}} {{quote(new)}} {{quote(seed)}} {{quote(minutes)}}

@@ -339,7 +339,7 @@ fn assert_refused(dir: &Path) {
 
 /// The layouts of the versions before this one, and a newer one.
 #[test]
-fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
+fn other_formats_are_refused_and_sidecar_file_field_is_not_trusted() {
     let policy = serde_json::to_string(&small_policy()).unwrap();
     let line = serde_json::to_string(&rec(1, T0)).unwrap() + "\n";
     let old = "seg-0000000000000001-0000000000000002-0000";
@@ -2500,7 +2500,7 @@ fn search_history(dir: &Path, spec: &QuerySpec, force: bool) -> (Vec<Row>, Vec<S
 }
 
 #[test]
-fn v6_search_matches_full_scan_with_v5_missing_filters_and_raw() {
+fn search_matches_full_scan_with_missing_filters_and_raw() {
     let tmp = TempDir::new("search-mixed");
     let dir = &tmp.0;
     for n in [1, 2, 3, 4, 5] {
@@ -2599,7 +2599,7 @@ fn v6_search_matches_full_scan_with_v5_missing_filters_and_raw() {
 }
 
 #[test]
-fn v6_overflow_never_publishes_partial_search_sets() {
+fn overflow_never_publishes_partial_search_sets() {
     use std::fmt::Write as _;
     let tmp = TempDir::new("search-overflow");
     let mut row = rec(1, T0);
@@ -2628,7 +2628,7 @@ fn v6_overflow_never_publishes_partial_search_sets() {
 }
 
 #[test]
-fn v6_corruption_is_reported_even_on_negative_probes() {
+fn corruption_is_reported_even_on_negative_probes() {
     let tmp = TempDir::new("search-damage");
     let dir = &tmp.0;
     let lines_with = |msg: &str| {
@@ -2678,7 +2678,7 @@ fn v6_corruption_is_reported_even_on_negative_probes() {
 }
 
 #[test]
-fn v6_suffix_retains_conservative_truncation_and_equal_time_order() {
+fn suffix_retains_conservative_truncation_and_equal_time_order() {
     let tmp = TempDir::new("v6-suffix");
     for n in 1..=3 {
         let mut row = rec(n, T0);
@@ -4058,7 +4058,7 @@ fn frames_without_a_content_checksum_are_unreadable() {
 /// A segment or an index of another version is unreadable, and its number stays
 /// taken.
 #[test]
-fn v6_segments_keep_their_payload_tag_check() {
+fn segments_keep_their_payload_tag_check() {
     let tmp = TempDir::new("other-version");
     let dir = &tmp.0;
     let meta = sealed(dir, 1, &rows_lines((0..20).map(|i| rec(i, T0))));

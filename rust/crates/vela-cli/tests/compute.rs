@@ -135,7 +135,7 @@ fn projection_escapes_and_file_local_definitions() {
     assert_eq!(dir.compare(&p)["coverage"], "partial");
 }
 #[test]
-fn v5_full_payload_tag_and_pruning() {
+fn full_payload_tag_and_pruning() {
     let dir = Temp::new("other-seal");
     let mut store = LogFsStore::open(&dir.0, None).unwrap();
     let def = Arc::new(Definition::service("test"));

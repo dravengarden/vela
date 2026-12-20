@@ -241,7 +241,7 @@ binary `WAL2` records (`SeriesDef` strictly before `SampleBatch`) to
 preallocated `wal2-<id>` segments, avoiding per-request manifest rewrites
 and recording a durable `power_loss_gap` on unclean torn-tail recovery.
 The manifest still has a 4 MiB limit. See
-[the wire contract](../specs/domains/storage.md#req-p2b004-compact-raw-metric-block-wire-format)
+[the wire contract](../specs/domains/segments.md#req-p2b004-compact-raw-metric-block-wire-format)
 for field encodings and codec tags.
 
 | Region in file order | Contents |

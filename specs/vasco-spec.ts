@@ -79,6 +79,7 @@ export default defineSpecConfig({
       paths: ["rust/crates/vela-fs/**"],
       specs: [
         "specs/domains/storage.md",
+        "specs/domains/segments.md",
         "specs/domains/query.md",
         "specs/domains/metrics.md",
         "specs/domains/compute.md",

@@ -41,6 +41,7 @@ operational guidance and historical design records remain in
 - [Query and ordinary aggregation](domains/query.md) — Diagnostic selection, retained ordering, coverage and ordinary aggregation.
 - [Records and values](domains/records.md) — OpenTelemetry record representation and legacy query projection.
 - [Remote sink delivery](domains/remote-sinks.md) — Define bounded asynchronous delivery, filtering, accounting and retry behavior.
+- [Segment and block formats](domains/segments.md) — Wire formats of columnar segments and raw metric blocks, and the selection of blocks.
 - [Serverless edge](domains/serverless-edge.md) — Define the vela-wasm bridge shared with serverless runtimes.
 - [Query sources](domains/sources.md) — Read-only source configuration, fallback and fan-out evidence semantics.
 - [Log, span and raw metric storage](domains/storage.md) — Single-owner log, span and raw metric storage, recovery, indexing and retention.

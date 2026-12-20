@@ -34,7 +34,7 @@ shares one lockstep version.
 
 ### Changed
 
-- Faster template decoding and seal verification for logs and traces.
+- Faster grouping, template decoding and seal verification for logs and traces.
 - Faster trace lookups and equality filters on text attributes in sealed segments.
 - Metric queries decode repeated batch keys faster and reuse window boundaries for counters sampled together.
 - **Breaking:** Vela reads and writes one storage format. Logs, traces and raw

@@ -1009,6 +1009,10 @@ impl Values {
     pub(crate) fn integers(&self) -> Option<impl Fn(usize) -> i64 + '_> {
         matches!(self.kinds, Ok(1)).then_some(|at: usize| unzigzag(self.ints[at]))
     }
+    /// The stored `ZigZag` numbers themselves distinguish integers.
+    pub(crate) fn integer_codes(&self) -> Option<&[u64]> {
+        (self.kinds == Ok(1)).then_some(&self.ints)
+    }
     /// A small number for a value, which no other value of the column has, or
     /// an integer that has none.
     pub(crate) fn code(&self, at: usize) -> Result<u32, u64> {

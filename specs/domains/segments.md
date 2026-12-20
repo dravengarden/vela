@@ -126,12 +126,18 @@ answers as decoding the original lines. Missing attributes still follow the
 plan's missing-value policy. A trace lookup preserves the stored spelling
 of each matching identifier and the order of its records.
 
+Counting equal dictionary codes or
+integers together preserves the order of first occurrence and accounts
+for absent values separately.
+
 Answer counts by service and level, with an optional time range, directly
 from trusted joint `(service, level, count)` block entries for blocks
 wholly inside the range when no other predicates require row evidence;
 decode boundary or filtered blocks. Never mix index counts and row decoding
 for the same block. Replay and `--verify` read full blocks/generations.
 
+- Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::plans_on_columns_equal_plans_on_lines`
+- Verified-by: `test:rust/crates/vela-fs/src/compute/columns.rs::groups_are_the_combinations_in_the_order_of_their_first_rows`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`
 - Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::constant_text_filters_agree_with_raw_lines`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::a_damaged_identifier_column_reports_the_same_gap_for_equality`

@@ -232,6 +232,14 @@ impl Cells<'_> {
                     .collect(),
             },
             Data::Values(values) => {
+                if let Some(ints) = values.integer_codes()
+                    && let Some(&least) = ints.iter().min()
+                    && ints.iter().max().unwrap() - least < SMALL_TABLE as u64 - 1
+                {
+                    return places
+                        .map(|at| at.map_or(0, |i| (ints[i] - least) as u32 + 1))
+                        .collect();
+                }
                 let mut known: Map<u64, u32> = Map::default();
                 let mut code = |at| match values.code(at) {
                     Ok(code) => code + 1,
@@ -243,6 +251,49 @@ impl Cells<'_> {
                 };
                 places.map(|at| at.map_or(0, &mut code)).collect()
             }
+        }
+    }
+
+    /// Group a complete column in one pass. For many distinct values it
+    /// pays to filter first. Missing values have a group of their own.
+    fn histogram(&self, rows: usize) -> Option<Vec<(u32, u64)>> {
+        let all = 0..rows as u32;
+        match self.data {
+            Data::Texts(texts) if texts.distinct.len() <= rows / 8 => {
+                let codes = texts.codes.as_ref()?;
+                let size = texts.distinct.len();
+                Some(match &*self.places {
+                    Places::All => Groups::histogram(size, codes.iter().copied().zip(all)),
+                    places @ Places::Some(_) => Groups::histogram(
+                        size + 1,
+                        all.map(|row| {
+                            (
+                                places.get(row as usize).map_or(size as u32, |i| codes[i]),
+                                row,
+                            )
+                        }),
+                    ),
+                })
+            }
+            Data::Values(values) => {
+                let ints = values.integer_codes()?;
+                let least = *ints.iter().min()?;
+                let width = *ints.iter().max()? - least;
+                if width >= rows as u64 {
+                    return None;
+                }
+                Some(Groups::histogram(
+                    width as usize + 2,
+                    all.map(|row| {
+                        let code = self
+                            .places
+                            .get(row as usize)
+                            .map_or(0, |i| (ints[i] - least) as u32 + 1);
+                        (code, row)
+                    }),
+                ))
+            }
+            Data::Texts(_) => None,
         }
     }
 
@@ -305,7 +356,119 @@ struct Block {
     first_ms: u64,
 }
 
+fn definitions(footer: &Footer) -> Option<&Definitions> {
+    if footer.defined.len() > vela_core::MAX_FILE_DEFS {
+        return None;
+    }
+    let parse = || {
+        let defined = footer.defined.iter().map(|&(_, id, number)| {
+            let line = &footer.definitions[number as usize];
+            Some((u64::from(id), Definition::parse(number, line)?))
+        });
+        defined.collect()
+    };
+    footer.parsed.get_or_init(parse).as_ref()
+}
+
+fn searchable(footer: &Footer) -> bool {
+    !footer.names.iter().any(|name| {
+        let text = &*name.text;
+        !name.span
+            && (matches!(text, "legacy.code" | "legacy.id" | "event_name")
+                || text.starts_with("resource.")
+                || text.starts_with("scope."))
+    })
+}
+/// Keep the rows with the needle in their message, event name or a text
+/// among their fields.
+fn search(
+    footer: &Footer,
+    definitions: &Definitions,
+    block: &Block,
+    needle: &IgnoreCase,
+    rows: &mut Vec<u32>,
+) -> io::Result<()> {
+    let mut found = vec![false; block.rows];
+    // The id of a record hides an attribute of that name.
+    let ids = block.cells((Part::Span, 0));
+    let mut search = |cells: Option<Cells<'_>>, id: ColumnId| {
+        let name = footer.names.get(id.1 as usize);
+        let hidden = id.0 == Part::Attribute && name.is_some_and(|n| &*n.text == "span_id");
+        let mut hit = rows.clone();
+        hit.retain(|&row| {
+            let has_id = |ids: &Cells<'_>| ids.places.get(row as usize).is_some();
+            let is_hidden = hidden && ids.as_ref().is_some_and(has_id);
+            !found[row as usize] && !is_hidden
+        });
+        cells
+            .ok_or_else(damaged)?
+            .retain(&mut hit, false, |value| match value {
+                Decoded::Int(_) | Decoded::Other(_) if id.0 != Part::Body => false,
+                value => needle.is_in(value.message().as_bytes()),
+            })?;
+        for row in hit {
+            found[row as usize] = true;
+        }
+        io::Result::Ok(())
+    };
+    for &(id, _) in &block.columns {
+        if matches!(
+            id.0,
+            Part::Body | Part::Event | Part::Span | Part::Attribute
+        ) {
+            search(block.cells(id), id)?;
+        }
+    }
+    if let Some(Column::Rest(rest)) = block.column((Part::Rest, 0)) {
+        for &(name, _) in &rest.names {
+            if !footer.names[name as usize].span {
+                search(block.attribute(name), (Part::Attribute, name))?;
+            }
+        }
+    }
+    let implied = needle.is_in(SPAN.as_bytes());
+    let defined: Map<u64, bool> = definitions
+        .iter()
+        .map(|(&id, definition)| {
+            let texts = definition.fields.values();
+            let mut texts = texts.filter_map(serde_json::Value::as_str);
+            (id, texts.any(|text| needle.is_in(text.as_bytes())))
+        })
+        .collect();
+    let is_implied = block.implied_events();
+    let ids = block.numbers(Part::Definition);
+    rows.retain(|&row| {
+        let row = row as usize;
+        found[row] || implied && is_implied(row) || ids(row).is_some_and(|id| defined[&id])
+    });
+    Ok(())
+}
+
 impl Block {
+    fn valid(&self, definitions: &Definitions) -> bool {
+        for part in [Part::Severity, Part::Definition, Part::Compact] {
+            let most = if part == Part::Severity {
+                u64::from(u8::MAX)
+            } else {
+                u64::from(u32::MAX)
+            };
+            if let Some(Column::Optional(_, all)) = self.column((part, 0))
+                && all.iter().any(|&n| n > most)
+            {
+                return false;
+            }
+        }
+        if let Some(Column::Optional(_, ids)) = self.column((Part::Definition, 0))
+            && ids
+                .chunk_by(|a, b| a == b)
+                .any(|run| !definitions.contains_key(&run[0]))
+        {
+            return false;
+        }
+
+        true
+    }
+
     fn column(&self, id: ColumnId) -> Option<&Column> {
         shred::find(&self.columns, id)
     }
@@ -450,9 +613,16 @@ impl Groups {
             let first = rows.first().map(|&row| (row, rows.len() as u64));
             return first.into_iter().collect();
         }
-        let mut counts = vec![0_u32; self.size];
+        Self::histogram(
+            self.size,
+            self.all.iter().copied().zip(rows.iter().copied()),
+        )
+    }
+
+    fn histogram(size: usize, groups: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u64)> {
+        let mut counts = vec![0_u32; size];
         let mut first = Vec::new();
-        for (&group, &row) in self.all.iter().zip(rows) {
+        for (group, row) in groups {
             let count = &mut counts[group as usize];
             if *count == 0 {
                 first.push((row, group));
@@ -484,21 +654,12 @@ impl<'a> Columnar<'a> {
         let footer = &*blocks.columns;
         if spec.filter.is_some()
             || !blocks.is_stable()
-            || footer.defined.len() > vela_core::MAX_FILE_DEFS
             || spec.code.is_some() && footer.attribute("legacy.code").is_some()
         {
             return None;
         }
         // Attributes that are not searched as such, or not always.
-        if spec.contains.is_some()
-            && footer.names.iter().any(|name| {
-                let text = &*name.text;
-                !name.span
-                    && (matches!(text, "legacy.code" | "legacy.id" | "event_name")
-                        || text.starts_with("resource.")
-                        || text.starts_with("scope."))
-            })
-        {
+        if spec.contains.is_some() && !searchable(footer) {
             return None;
         }
         let origins: Vec<Origin> = plan
@@ -521,14 +682,7 @@ impl<'a> Columnar<'a> {
             .iter()
             .map(|(name, value)| Some((Origin::field(footer, name)?, value.as_str())))
             .collect::<Option<_>>()?;
-        let parse = || {
-            let defined = footer.defined.iter().map(|&(_, id, number)| {
-                let line = &footer.definitions[number as usize];
-                Some((u64::from(id), Definition::parse(number, line)?))
-            });
-            defined.collect()
-        };
-        let definitions: &Definitions = footer.parsed.get_or_init(parse).as_ref()?;
+        let definitions = definitions(footer)?;
         let types: Vec<Type> = plan.logical.plan.fields.values().map(|b| b.ty).collect();
         let always_valid = |slot: &usize| {
             types[*slot] == Type::String
@@ -722,28 +876,35 @@ impl<'a> Columnar<'a> {
             rows: parts.rows,
             first_ms: bounds.0,
         };
-        for part in [Part::Severity, Part::Definition, Part::Compact] {
-            let most = if part == Part::Severity {
-                u64::from(u8::MAX)
-            } else {
-                u64::from(u32::MAX)
-            };
-            if let Some(Column::Optional(_, all)) = block.column((part, 0))
-                && all.iter().any(|&n| n > most)
-            {
-                return Ok(None);
-            }
-        }
-        if let Some(Column::Optional(_, ids)) = block.column((Part::Definition, 0))
-            && ids.iter().any(|id| !self.definitions.contains_key(id))
-        {
+        if !block.valid(self.definitions) {
             return Ok(None);
         }
         let mut rows = self.matching(&block, bounds)?;
         reader.add_bodies(footer, number, &rows, paid, &mut block.columns)?;
         self.reader = Some(reader);
         if let Some(needle) = &self.contains {
-            self.search(&block, needle, &mut rows)?;
+            search(self.footer, self.definitions, &block, needle, &mut rows)?;
+        }
+        if dense
+            && rows.len() == block.rows
+            && !self.partial(bounds)
+            && let [origin] = self.origins.as_slice()
+            && let Some(cells) = match origin {
+                Origin::Message => block.cells((Part::Body, 0)),
+                Origin::Attribute(Some(name)) => block.cells((Part::Attribute, *name)),
+                _ => None,
+            }
+            && let Some(groups) = cells.histogram(block.rows)
+            // For a selective predicate, avoid projecting many rejected values.
+            && (self.decisive.is_none() || groups.len() <= block.rows / 32)
+        {
+            let fields = [Some(cells)];
+            let mut slots = self.plan.row();
+            for (row, count) in groups {
+                self.project(&block, &fields, row as usize, &mut slots)?;
+                push.many(bounds.0, &mut slots, count);
+            }
+            return Ok(Some(()));
         }
         let alike = if push.counts() {
             self.decide(&block, &mut rows)?
@@ -827,8 +988,15 @@ impl<'a> Columnar<'a> {
             });
         }
         if let Some(min) = spec.min_level {
-            let levels = block.levels();
-            rows.retain(|&row| levels(row as usize) >= min);
+            if let Some(Column::Optional(Places::All, numbers)) = block.column((Part::Severity, 0))
+                && !numbers.contains(&0)
+            {
+                let floor = u64::from(vela_core::severity_number(min));
+                rows.retain(|&row| numbers[row as usize] >= floor);
+            } else {
+                let levels = block.levels();
+                rows.retain(|&row| levels(row as usize) >= min);
+            }
         }
         if let Some(want) = &spec.service {
             let known: Map<u64, bool> = self
@@ -922,66 +1090,6 @@ impl<'a> Columnar<'a> {
 
     fn defined(&self, id: u64, name: &str) -> Option<&serde_json::Value> {
         self.definitions[&id].fields.get(name)
-    }
-
-    /// Keep the rows with the needle in their message, event name or a text
-    /// among their fields.
-    fn search(&self, block: &Block, needle: &IgnoreCase, rows: &mut Vec<u32>) -> io::Result<()> {
-        let mut found = vec![false; block.rows];
-        // The id of a record hides an attribute of that name.
-        let ids = block.cells((Part::Span, 0));
-        let mut search = |cells: Option<Cells<'_>>, id: ColumnId| {
-            let name = self.footer.names.get(id.1 as usize);
-            let hidden = id.0 == Part::Attribute && name.is_some_and(|n| &*n.text == "span_id");
-            let mut hit = rows.clone();
-            hit.retain(|&row| {
-                let has_id = |ids: &Cells<'_>| ids.places.get(row as usize).is_some();
-                let is_hidden = hidden && ids.as_ref().is_some_and(has_id);
-                !found[row as usize] && !is_hidden
-            });
-            cells
-                .ok_or_else(damaged)?
-                .retain(&mut hit, false, |value| match value {
-                    Decoded::Int(_) | Decoded::Other(_) if id.0 != Part::Body => false,
-                    value => needle.is_in(value.message().as_bytes()),
-                })?;
-            for row in hit {
-                found[row as usize] = true;
-            }
-            io::Result::Ok(())
-        };
-        for &(id, _) in &block.columns {
-            if matches!(
-                id.0,
-                Part::Body | Part::Event | Part::Span | Part::Attribute
-            ) {
-                search(block.cells(id), id)?;
-            }
-        }
-        if let Some(Column::Rest(rest)) = block.column((Part::Rest, 0)) {
-            for &(name, _) in &rest.names {
-                if !self.footer.names[name as usize].span {
-                    search(block.attribute(name), (Part::Attribute, name))?;
-                }
-            }
-        }
-        let implied = needle.is_in(SPAN.as_bytes());
-        let defined: Map<u64, bool> = self
-            .definitions
-            .iter()
-            .map(|(&id, definition)| {
-                let texts = definition.fields.values();
-                let mut texts = texts.filter_map(serde_json::Value::as_str);
-                (id, texts.any(|text| needle.is_in(text.as_bytes())))
-            })
-            .collect();
-        let is_implied = block.implied_events();
-        let ids = block.numbers(Part::Definition);
-        rows.retain(|&row| {
-            let row = row as usize;
-            found[row] || implied && is_implied(row) || ids(row).is_some_and(|id| defined[&id])
-        });
-        Ok(())
     }
 
     /// Give `push` these rows, or their combinations of values.

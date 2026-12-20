@@ -235,7 +235,12 @@ fn by_time(at_ns: &[u64]) -> Vec<usize> {
 /// one. Nothing if all do.
 fn distinct(at_ns: &[u64]) -> Option<Vec<usize>> {
     let later = |i: &usize| at_ns.get(i + 1) != Some(&at_ns[*i]);
-    let all = at_ns.windows(2).all(|w| w[0] != w[1]);
+    // A reduction lets the compiler compare several adjacent times
+    // together. Only the uncommon duplicate case needs their positions.
+    let all = at_ns
+        .windows(2)
+        .fold(0_u64, |same, w| same | u64::from(w[0] == w[1]))
+        == 0;
     (!all).then(|| (0..at_ns.len()).filter(later).collect())
 }
 /// The samples of one series. A list of samples is ordered as [`Numbers`] are.

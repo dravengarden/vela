@@ -119,7 +119,10 @@ impl<'a> RateWindows<'a> {
             return None;
         }
         let timestamps = data.counter_clock()?;
-        if self.clock != Some(timestamps) {
+        if self
+            .clock
+            .is_none_or(|clock| !std::ptr::eq(clock, timestamps))
+        {
             self.clock = None;
             let mut hint = [0; 2];
             for (&b, slot) in bounds.iter().zip(&mut self.windows) {

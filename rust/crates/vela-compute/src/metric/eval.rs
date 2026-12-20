@@ -249,12 +249,22 @@ impl Checked {
             reason = "labels do not depend on the order that they keep"
         )]
         let mut observed = Map::default();
+        let mut clock = None;
+        let share = fuse
+            && grid.from_ms != grid.to_ms
+            && matches!(&self.plan.nodes[..], [_, op, _] if op.op == "rate");
         for l in data.index.values().flatten() {
             observed.entry(l).or_insert_with(|| {
                 let samples = || data.series.get(&**l).map(Vec::as_slice);
                 data.columns.get(l).map_or_else(
                     || Observed::new(samples().unwrap_or_default()),
-                    Observed::columns,
+                    |columns| {
+                        let mut series = Observed::columns(columns);
+                        if share {
+                            series.share_clock(&mut clock);
+                        }
+                        series
+                    },
                 )
             });
         }

@@ -318,6 +318,20 @@ impl<'a> Observed<'a> {
             })
             .as_ref()
     }
+    /// Compare adjacent borrowed clocks once per query. Equal slices may
+    /// use the same reference in every batch, even on different threads.
+    pub(super) fn share_clock(&mut self, previous: &mut Option<&'a [u64]>) {
+        if let Cow::Borrowed(times) = &mut self.times {
+            if let Some(last) = *previous
+                && last == *times
+            {
+                *times = last;
+            } else {
+                *previous = Some(*times);
+            }
+        }
+    }
+
     /// The same timestamps imply the same windows when neither series has markers.
     pub(super) fn counter_clock(&self) -> Option<&[u64]> {
         if !self.stale.is_empty() {

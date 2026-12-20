@@ -112,7 +112,16 @@ fn decode_dod_u64(b: &mut &[u8], n: usize, out: &mut Vec<u64>) -> io::Result<()>
     out.clear();
     out.reserve(n);
     out.push(x);
-    for _ in 1..n {
+    // In a batch, consecutive slots and repeated batch IDs both encode
+    // as zero second differences. Each zero is a complete canonical varint.
+    while out.len() < n {
+        if n - out.len() >= 4 && b.starts_with(&[0; 4]) {
+            *b = &b[4..];
+            let run = [1, 2, 3, 4].map(|i| x.wrapping_add(d.wrapping_mul(i)));
+            out.extend_from_slice(&run);
+            x = run[3];
+            continue;
+        }
         d = d.wrapping_add(unzig(get(b)?).cast_unsigned());
         x = x.wrapping_add(d);
         out.push(x);
@@ -179,26 +188,29 @@ fn encode_stride_u64(vals: &[u64], out: &mut Vec<u8>) {
     encode_dod_u64(vals, out);
 }
 
-fn decode_stride_u64(b: &mut &[u8], n: usize, out: &mut Vec<u64>) -> io::Result<()> {
+/// True proves strict order without scanning the expanded timestamps.
+fn decode_stride_u64(b: &mut &[u8], n: usize, out: &mut Vec<u64>) -> io::Result<bool> {
     out.clear();
     out.reserve(n);
     match byte(b)? {
         0 => {
-            let v = get(b)?;
-            out.resize(n, v);
-            Ok(())
+            out.resize(n, get(b)?);
+            Ok(false)
         }
         1 => {
-            let mut x = get(b)?;
+            let first = get(b)?;
             let step = unzig(get(b)?).cast_unsigned();
-            out.push(x);
-            for _ in 1..n {
-                x = x.wrapping_add(step);
-                out.push(x);
-            }
-            Ok(())
+            out.extend((0..n as u64).map(|i| first.wrapping_add(step.wrapping_mul(i))));
+            Ok(step != 0
+                && step
+                    .checked_mul(n as u64 - 1)
+                    .and_then(|span| first.checked_add(span))
+                    .is_some())
         }
-        2 => decode_dod_u64(b, n, out),
+        2 => {
+            decode_dod_u64(b, n, out)?;
+            Ok(false)
+        }
         _ => Err(invalid()),
     }
 }
@@ -323,7 +335,12 @@ fn skip_u64_blocks(b: &mut &[u8], n: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn unpack_u64_blocks(b: &mut &[u8], n: usize, mut emit: impl FnMut(u64)) -> io::Result<()> {
+fn unpack_u64_blocks(
+    b: &mut &[u8],
+    n: usize,
+    mut needed: usize,
+    mut emit: impl FnMut(u64),
+) -> io::Result<()> {
     let mut left = n;
     while left > 0 {
         let count = left.min(PACK_BLOCK);
@@ -331,11 +348,33 @@ fn unpack_u64_blocks(b: &mut &[u8], n: usize, mut emit: impl FnMut(u64)) -> io::
         if width > 64 {
             return Err(invalid());
         }
+        let take = needed.min(count);
+        needed -= take;
+        left -= count;
+        let bytes = *b;
+        // Validate even padding and blocks past the end of the window.
+        skip_bitpacked_checked(b, count, u32::from(width))?;
+        if take == 0 {
+            continue;
+        }
         if width == 0 {
-            for _ in 0..count {
+            for _ in 0..take {
                 emit(0);
             }
-            left -= count;
+            continue;
+        }
+        let len = (count * usize::from(width)).div_ceil(8);
+        let mut raw = &bytes[..len];
+        if width <= 57 && len >= 8 {
+            // Each field fits in a word, including up to seven leading bits.
+            // Anchor the last word at the end of the block for short tails.
+            let mask = (1u64 << width) - 1;
+            for i in 0..take {
+                let bit = i * usize::from(width);
+                let offset = (bit / 8).min(len - 8);
+                let word = u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
+                emit((word >> (bit - offset * 8)) & mask);
+            }
             continue;
         }
         let w = u32::from(width);
@@ -345,19 +384,15 @@ fn unpack_u64_blocks(b: &mut &[u8], n: usize, mut emit: impl FnMut(u64)) -> io::
             (1u128 << w) - 1
         };
         let (mut acc, mut used) = (0u128, 0u32);
-        for _ in 0..count {
+        for _ in 0..take {
             while used < w {
-                acc |= u128::from(byte(b)?) << used;
+                acc |= u128::from(byte(&mut raw)?) << used;
                 used += 8;
             }
             emit((acc & mask) as u64);
             acc >>= w;
             used -= w;
         }
-        if acc != 0 {
-            return Err(invalid());
-        }
-        left -= count;
     }
     Ok(())
 }
@@ -365,6 +400,7 @@ fn unpack_u64_blocks(b: &mut &[u8], n: usize, mut emit: impl FnMut(u64)) -> io::
 fn decode_decimal_tag2(
     b: &mut &[u8],
     n: usize,
+    end: usize,
     mut emit: impl FnMut(usize, u64),
 ) -> io::Result<()> {
     let hdr = byte(b)?;
@@ -388,7 +424,7 @@ fn decode_decimal_tag2(
             emit(0, (x as f64 / factor).to_bits());
             if n > 1 {
                 let mut i = 1usize;
-                unpack_u64_blocks(b, n - 1, |u| {
+                unpack_u64_blocks(b, n - 1, end.saturating_sub(1), |u| {
                     x = x.wrapping_add(unzig(u));
                     emit(i, (x as f64 / factor).to_bits());
                     i += 1;
@@ -404,7 +440,7 @@ fn decode_decimal_tag2(
                 emit(1, (x as f64 / factor).to_bits());
                 if n > 2 {
                     let mut i = 2usize;
-                    unpack_u64_blocks(b, n - 2, |u| {
+                    unpack_u64_blocks(b, n - 2, end.saturating_sub(2), |u| {
                         delta = delta.wrapping_add(unzig(u));
                         x = x.wrapping_add(delta);
                         emit(i, (x as f64 / factor).to_bits());
@@ -1202,11 +1238,12 @@ pub(in crate::raw) fn keys(
     scratch_a: &mut Vec<u64>,
     scratch_b: &mut Vec<u64>,
     scratch_i64: &mut Vec<i64>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let n = usize::try_from(get(b)?).map_err(|_| invalid())?;
     if n == 0 || n > MAX_CHUNK_ROWS || n as u64 > remaining {
         return Err(invalid());
     }
+    let mut ordered = false;
     let mode = byte(b)?;
     match mode {
         0 => {
@@ -1220,10 +1257,19 @@ pub(in crate::raw) fn keys(
             if mode == 2 {
                 decode_dod_i64(b, n, scratch_i64)?;
             } else if mode == 3 {
-                decode_stride_u64(b, n, &mut keys.event)?;
+                ordered = decode_stride_u64(b, n, &mut keys.event)?;
             }
             keys.sequence.clear();
             keys.sequence.reserve(n);
+            if mode == 3 && !need_received {
+                for (&bid, &slot) in scratch_a.iter().zip(scratch_b.iter()) {
+                    let index = usize::try_from(bid).map_err(|_| invalid())?;
+                    let entry = batches.get(index).ok_or_else(invalid)?;
+                    keys.sequence
+                        .push(entry.seq_base.checked_add(slot).ok_or_else(invalid)?);
+                }
+                return Ok(ordered);
+            }
             if mode != 3 {
                 keys.event.clear();
                 keys.event.reserve(n);
@@ -1256,7 +1302,7 @@ pub(in crate::raw) fn keys(
         }
         _ => return Err(invalid()),
     }
-    Ok(())
+    Ok(ordered)
 }
 
 fn parse_col_flags(b: &mut &[u8]) -> io::Result<(u8, u8, u8)> {
@@ -1492,7 +1538,7 @@ pub(in crate::raw) fn numbers(
             if any_stale() {
                 return Err(invalid());
             }
-            decode_decimal_tag2(b, n, |i, bits| {
+            decode_decimal_tag2(b, n, range.end, |i, bits| {
                 if range.contains(&i) {
                     values.push(Reading::Double(bits));
                 }
@@ -1758,7 +1804,7 @@ pub(in crate::raw) fn records(
             }
         }
         2 => {
-            decode_decimal_tag2(b, n, |_, bits| {
+            decode_decimal_tag2(b, n, n, |_, bits| {
                 values.push(V::Double(bits));
             })?;
         }
@@ -1854,4 +1900,62 @@ pub(in crate::raw) fn records(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_prefixes_consume_and_validate_the_entire_column() {
+        let mut state = 17u64;
+        for width in 0..=64 {
+            let mask = 1u64.checked_shl(width).map_or(u64::MAX, |x| x - 1);
+            for len in [1, 7, 31, 64, 65, 127, 140] {
+                let mut values = Vec::new();
+                for i in 0..len {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    values.push(if i % PACK_BLOCK == 0 {
+                        mask
+                    } else {
+                        state & mask
+                    });
+                }
+                let mut bytes = Vec::new();
+                pack_u64_blocks(&values, &mut bytes);
+                for take in [0, len / 2, len] {
+                    let mut input = bytes.as_slice();
+                    let mut got = Vec::new();
+                    unpack_u64_blocks(&mut input, len, take, |x| got.push(x)).unwrap();
+                    assert_eq!(got, values[..take]);
+                    assert!(input.is_empty());
+                }
+                bytes.pop();
+                assert!(unpack_u64_blocks(&mut bytes.as_slice(), len, 0, |_| ()).is_err());
+            }
+        }
+        assert!(unpack_u64_blocks(&mut &[1, 0x80][..], 1, 0, |_| ()).is_err());
+    }
+
+    #[test]
+    fn stride_order_requires_a_positive_step_without_wraparound() {
+        for (first, step, ordered) in [
+            (0, 5, true),
+            (1, 0, false),
+            (u64::MAX - 2, 2, false),
+            (8, -1, false),
+        ] {
+            let mut bytes = vec![1];
+            put(first, &mut bytes);
+            put(zig(step), &mut bytes);
+            let mut times = vec![];
+            assert_eq!(
+                decode_stride_u64(&mut bytes.as_slice(), 4, &mut times).unwrap(),
+                ordered
+            );
+            assert_eq!(times.windows(2).all(|pair| pair[0] < pair[1]), ordered);
+        }
+    }
 }

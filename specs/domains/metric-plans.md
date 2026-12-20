@@ -48,6 +48,8 @@ sum and `rate` divides by actual elapsed seconds, without extrapolation
 (VictoriaMetrics-aligned). Require two distinct usable times. Collapse
 equal-time ties by last sequence for evaluation. Never bridge stale
 boundaries, also not between the ticks of a subquery. Report lost predecessors and arithmetic overflow explicitly.
+For counters sampled together, reusing window boundaries preserves the exact
+rate bits, coverage and reasons of evaluating each window in sample order.
 Count value transitions with `changes` and counter restarts with `resets`.
 Use least-squares gauge regression over actual timestamps for
 `predict_linear`, requiring two distinct times. A NaN is the minimum or
@@ -72,6 +74,8 @@ with a reason. Never silently discard incompatible contributions.
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::the_highest_quantile_survives_the_rounding_of_counts`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::a_nan_is_neither_the_least_nor_the_greatest`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::the_answer_is_that_of_the_general_evaluation`
+- Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::shared_clocks_match_row_rates_bit_for_bit`
+- Verified-by: `test:rust/crates/vela-compute/src/metric/eval/observed.rs::complete_counter_columns_match_individual_steps`
 
 ### req-p2e003: Evidence-aware absence
 

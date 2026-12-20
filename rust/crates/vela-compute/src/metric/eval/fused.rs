@@ -100,6 +100,46 @@ struct Tally {
     samples: u64,
 }
 
+/// Scraped counters often share a clock. Reuse positions and durations
+/// only for complete windows on the same clock without stale markers.
+#[derive(Default)]
+struct RateWindows<'a> {
+    clock: Option<&'a [u64]>,
+    windows: [(usize, usize, f64); BATCH as usize],
+}
+
+impl<'a> RateWindows<'a> {
+    fn prepare(
+        &mut self,
+        op: Rollup,
+        data: &'a Observed<'_>,
+        bounds: &[super::Bounds],
+    ) -> Option<&'a [f64]> {
+        if op != Rollup::Rate || bounds.len() <= 1 {
+            return None;
+        }
+        let timestamps = data.counter_clock()?;
+        if self.clock != Some(timestamps) {
+            self.clock = None;
+            let mut hint = [0; 2];
+            for (&b, slot) in bounds.iter().zip(&mut self.windows) {
+                let Window {
+                    lo,
+                    hi,
+                    lost: [None, None],
+                } = data.window(b, &mut hint)?
+                else {
+                    return None;
+                };
+                let seconds = ops::seconds(timestamps[lo], timestamps[hi - 1]).ok()?;
+                *slot = (lo, hi, seconds);
+            }
+            self.clock = Some(timestamps);
+        }
+        data.deltas()
+    }
+}
+
 impl<'a> Input<'a> {
     fn fused(&self) -> Option<Fused<'a>> {
         let c = self.c;
@@ -282,22 +322,40 @@ impl<'a> Input<'a> {
         let mut cells = vec![empty; fused.groups.len() * count];
         let mut tallies: Vec<Tally> = times.iter().map(|_| Tally::default()).collect();
         let mut notes: Vec<BTreeSet<&'static str>> = vec![BTreeSet::new(); count];
+        let mut rates = RateWindows::default();
         for (at, member) in fused.members.iter().enumerate() {
             if at % 64 == 0 && !self.pace.batch(0) {
                 return None;
             }
             let cells = &mut cells[member.group * count..][..count];
+            let differences = rates.prepare(fused.rollup, member.data, &bounds);
             let mut hint = [0; 2];
             for (k, cell) in cells.iter_mut().enumerate() {
-                let Some(Window { lo, hi, lost }) = member.data.window(bounds[k], &mut hint) else {
-                    continue;
+                let (lo, hi, result) = if let Some(by) = differences {
+                    let (lo, hi, seconds) = rates.windows[k];
+                    let sum = by[lo + 1..hi].iter().fold(0., |sum, x| sum + x);
+                    (
+                        lo,
+                        hi,
+                        Rollup::Rate.finish(times[k], 0, sum, 0, seconds, None),
+                    )
+                } else {
+                    let Some(Window { lo, hi, lost }) = member.data.window(bounds[k], &mut hint)
+                    else {
+                        continue;
+                    };
+                    notes[k].extend(lost.into_iter().flatten());
+                    (
+                        lo,
+                        hi,
+                        Samples::Window(member.data, lo, hi).rollup(fused.rollup, &[], times[k]),
+                    )
                 };
-                notes[k].extend(lost.into_iter().flatten());
                 let tally = &mut tallies[k];
                 tally.rows += 1;
                 tally.samples += (hi - lo) as u64;
                 tally.bytes += member.bytes[0];
-                match Samples::Window(member.data, lo, hi).rollup(fused.rollup, &[], times[k]) {
+                match result {
                     Ok(point) => {
                         tally.values += 1;
                         tally.bytes += member.bytes[1];
@@ -560,6 +618,65 @@ mod tests {
             }
         }
         assert_eq!(FUSED.get(), 270);
+    }
+
+    #[test]
+    fn shared_clocks_match_row_rates_bit_for_bit() {
+        for seed in 0..3 {
+            let mut state = seed;
+            let mut all = samples(48, seed, 1);
+            for (index, series) in all.iter_mut().enumerate() {
+                let template = series[0].clone();
+                series.clear();
+                let mut value = 0.;
+                for tick in 1..=120 {
+                    if index % 7 == 0 && random(&mut state, 6) == 0 {
+                        continue;
+                    }
+                    let mut s = template.clone();
+                    s.event_ns = tick * STEP;
+                    s.start_ns = 1;
+                    value += random(&mut state, 100) as f64 / 7.;
+                    if random(&mut state, 23) == 0 {
+                        value = -0.;
+                    }
+                    s.value = match (index % 11, tick) {
+                        (1, 34) => V::Stale,
+                        (2, 48) => V::Double(f64::NAN.to_bits()),
+                        (3, 76) => V::Double(0.0_f64.to_bits()),
+                        _ => V::Double(value.to_bits()),
+                    };
+                    s.flags = u32::from(matches!(s.value, V::Stale));
+                    series.push(s);
+                }
+                // Late duplicates win in arrival order after a stable time sort.
+                let mut late = series[10].clone();
+                late.value = V::Double((-0.0_f64).to_bits());
+                series.push(late);
+                series.sort_by_key(|s| s.event_ns);
+            }
+            for step_ms in [1_000, 13_000] {
+                let grid = Grid {
+                    from_ms: 12_000,
+                    to_ms: 120_000,
+                    step_ms,
+                };
+                let c = plan("rate", "sum", 0, 10_000, "m0");
+                let data = dataset(&c, &all);
+                let mut rows = Dataset::default();
+                rows.load(&c, all.iter().flatten().cloned(), &pace(1))
+                    .unwrap();
+                rows.gaps.clone_from(&data.gaps);
+                let expected = answer(c.run_with(grid, &rows, &pace(1), false));
+                assert!(expected.len() > 5);
+                for threads in 1..=4 {
+                    assert_eq!(
+                        answer(c.run_with(grid, &data, &pace(threads), true)),
+                        expected
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -283,15 +283,33 @@ impl Dense {
     fn insert(&mut self, all: &[u64]) -> io::Result<()> {
         let mut again = 0;
         for &n in all {
-            let at = (n / 64).checked_sub(self.base).map(usize::try_from);
-            let word = at.and_then(Result::ok);
-            let word = word.and_then(|at| self.words.get_mut(at));
-            let word = word.ok_or_else(invalid)?;
+            let at = usize_of((n / 64).wrapping_sub(self.base))?;
+            let word = self.words.get_mut(at).ok_or_else(invalid)?;
+            again |= u64::from(n == 0);
             let bit = 1 << (n % 64) as u32;
             again |= *word & bit;
             *word |= bit;
         }
-        check(again == 0 && !all.contains(&0))
+        check(again == 0)
+    }
+    /// Check all selected sequences against authenticated, sorted runs.
+    /// One word can straddle several gaps. Remove its covered bits in order.
+    fn covered(&self, mut runs: &[(u64, u64)]) -> io::Result<()> {
+        for (base, mut bits) in self.words() {
+            while bits != 0 {
+                let first = base + u64::from(bits.trailing_zeros());
+                while runs.first().is_some_and(|&(_, end)| end < first) {
+                    runs = &runs[1..];
+                }
+                let &(start, end) = runs.first().ok_or_else(invalid)?;
+                check(start <= first)?;
+                if end >= base + 63 {
+                    break;
+                }
+                bits &= u64::MAX << (end - base + 1);
+            }
+        }
+        Ok(())
     }
     fn is_empty(&self) -> bool {
         self.words.iter().all(|&word| word == 0)
@@ -424,10 +442,25 @@ type Footer = io::BufReader<io::Take<zstd::Decoder<'static, io::BufReader<io::Ta
 /// A footer up to this size is decompressed at once.
 const MAX_DIRECTORY: u64 = 4 << 20;
 /// Input that ends with what was read.
-trait Whole: Read {
+trait Whole: Read + Sized {
+    fn varint(&mut self) -> io::Result<u64> {
+        number(self)
+    }
+    fn skip_name(&mut self, scratch: &mut Vec<u8>) -> io::Result<()> {
+        read_string(self, scratch)
+    }
     fn is_over(&mut self) -> io::Result<bool>;
 }
 impl Whole for &[u8] {
+    fn varint(&mut self) -> io::Result<u64> {
+        get(self)
+    }
+    fn skip_name(&mut self, _: &mut Vec<u8>) -> io::Result<()> {
+        let len = usize_of(get(self)?)?;
+        check(len <= MAX_FRAME)?;
+        *self = self.get(len..).ok_or_else(invalid)?;
+        Ok(())
+    }
     fn is_over(&mut self) -> io::Result<bool> {
         Ok(self.is_empty())
     }
@@ -467,9 +500,9 @@ fn index(
     };
     let postings = matches!(depth, Check::All(_));
     for x in bounds(f) {
-        check(number(r)? == x)?;
+        check(r.varint()? == x)?;
     }
-    let n = number(r)?;
+    let n = r.varint()?;
     check(n > 0 && n <= f.count && n <= 1 << 32)?;
     let mut candidates = vec![];
     let mut identities = vec![];
@@ -498,10 +531,11 @@ fn index(
         cache_dict.reserve(n as usize);
     }
     for id in 0..n {
-        read_string(r, &mut bytes)?;
         if !postings {
+            r.skip_name(&mut bytes)?;
             continue;
         }
+        read_string(r, &mut bytes)?;
         let s = checker.facts(&bytes, |label| expected.add(label, id))?;
         let mut parsed_series: Option<Arc<Series>> = None;
         if let Some((hints, known)) = filter {
@@ -565,16 +599,16 @@ fn index(
     let mut last = None;
     let mut cache_postings = Vec::new();
     let mut cache_posting_ids = Vec::new();
-    for _ in 0..number(r)? {
+    for _ in 0..r.varint()? {
         let key = fixed(r)?;
         check(last.is_none_or(|p| p < key))?;
         last = Some(key);
-        let count = number(r)?;
+        let count = r.varint()?;
         check(count > 0 && count <= n)?;
         let post_start = cache_posting_ids.len();
         let mut id = 0u64;
         for i in 0..count {
-            let delta = number(r)?;
+            let delta = r.varint()?;
             check(i == 0 || delta > 0)?;
             id = id.checked_add(delta).ok_or_else(invalid)?;
             check(id < n)?;
@@ -609,7 +643,7 @@ fn index(
     let (mut pos, mut decoded, mut rows, mut hi, mut min, mut max) =
         (8, size, 0u64, 0, u64::MAX, 0);
     let mut groups = vec![];
-    for _ in 0..number(r)? {
+    for _ in 0..r.varint()? {
         let mut g = Group::read(r)?;
         check(
             g.offset == pos
@@ -655,9 +689,9 @@ fn index(
     let mut digest = Sha256::new();
     let (mut end, mut total) = (0u64, 0u64);
     let mut cache_spans = Vec::new();
-    for i in 0..number(r)? {
-        let gap = number(r)?;
-        let len = number(r)?;
+    for i in 0..r.varint()? {
+        let gap = r.varint()?;
+        let len = r.varint()?;
         check(len > 0 && if i == 0 { gap == f.first - 1 } else { gap > 0 })?;
         end = end
             .checked_add(gap)
@@ -1318,8 +1352,16 @@ impl Cursor {
             let (sequence, event) = (&self.keys.sequence, &self.keys.event);
             let n = event.len();
             // The keys are in order.
-            let lo = event.partition_point(|t| *t < from);
-            let hi = event.partition_point(|t| *t <= to);
+            let lo = if event[0] >= from {
+                0
+            } else {
+                event.partition_point(|t| *t < from)
+            };
+            let hi = if event[n - 1] <= to {
+                n
+            } else {
+                event.partition_point(|t| *t <= to)
+            };
             let part = match &self.series {
                 Some(series) if lo < hi => Some(if Numbers::fit(series) {
                     let (start_ns, values) = clb3::numbers(&mut b, n, lo..hi)?;
@@ -1392,22 +1434,26 @@ impl Cursor {
                 .as_ref()
                 .is_some_and(|(_, runs)| runs.is_empty())
             {
-                let mut ids = self.seen.ids().peekable();
-                if let Some(parsed) = &self.cached_footer {
-                    for &(start, end) in &parsed.spans {
-                        while let Some(id) = ids.next_if(|&id| id <= end) {
-                            check(id >= start)?;
-                        }
-                    }
+                if let (Seen::Dense(seen), Some(parsed)) = (&self.seen, &self.cached_footer) {
+                    seen.covered(&parsed.spans)?;
                 } else {
-                    Index::read(&self.file, &self.frame, Check::Runs, |start, end| {
-                        while let Some(id) = ids.next_if(|&id| id <= end) {
-                            check(id >= start)?;
+                    let mut ids = self.seen.ids().peekable();
+                    if let Some(parsed) = &self.cached_footer {
+                        for &(start, end) in &parsed.spans {
+                            while let Some(id) = ids.next_if(|&id| id <= end) {
+                                check(id >= start)?;
+                            }
                         }
-                        Ok(())
-                    })?;
+                    } else {
+                        Index::read(&self.file, &self.frame, Check::Runs, |start, end| {
+                            while let Some(id) = ids.next_if(|&id| id <= end) {
+                                check(id >= start)?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    check(ids.next().is_none())?;
                 }
-                check(ids.next().is_none())?;
             }
             is_empty = is_empty && self.seen.is_empty();
             // The runs of all groups only. Those of some were compared instead.
@@ -1508,7 +1554,7 @@ impl Cursor {
         let mut b = &self.group.data[self.pos..];
         let need_received =
             force_received || self.series.as_ref().is_some_and(|s| !Numbers::fit(s));
-        clb3::keys(
+        let ordered = clb3::keys(
             &mut b,
             &self.batches,
             room.ok_or_else(invalid)?,
@@ -1523,13 +1569,16 @@ impl Cursor {
         let (sequence, event) = (&self.keys.sequence, &self.keys.event);
         let keys = || event.iter().copied().zip(sequence.iter().copied());
         let first = keys().next().ok_or_else(invalid)?;
-        check(self.last.is_none_or(|last| last < first) && keys().is_sorted_by(|a, b| a < b))?;
+        check(
+            self.last.is_none_or(|last| last < first)
+                && (ordered || keys().is_sorted_by(|a, b| a < b)),
+        )?;
         self.last = keys().next_back();
         if let Some((_, runs)) = &self.selection
             && !runs.is_empty()
         {
             // Mostly several sequences in a row are in one run.
-            let mut run = (1, 0);
+            let mut run = runs[0];
             for &n in sequence {
                 if !(run.0..=run.1).contains(&n) {
                     let i = runs.partition_point(|&(_, end)| end < n);
@@ -2122,6 +2171,32 @@ mod tests {
             assert_eq!(fixed::<159>(&mut bytes).unwrap(), [1; 159]);
         }
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn dense_coverage_checks_gaps_inside_and_between_words() {
+        for base in [0, 128, u64::MAX - 127] {
+            let runs = [
+                (base + 1, base + 7),
+                (base + 11, base + 70),
+                (base + 90, base + 127),
+            ];
+            for i in 1..128 {
+                let mut seen = Dense::new(base, base + 127, 128).unwrap();
+                let id = base + i;
+                seen.insert(&[id]).unwrap();
+                assert_eq!(
+                    seen.covered(&runs).is_ok(),
+                    runs.iter().any(|&(a, b)| (a..=b).contains(&id))
+                );
+            }
+            let mut seen = Dense::new(base, base + 127, 128).unwrap();
+            seen.insert(&[base + 1, base + 11, base + 70, base + 127])
+                .unwrap();
+            seen.covered(&runs).unwrap();
+            seen.insert(&[base + 9]).unwrap();
+            assert!(seen.covered(&runs).is_err());
+        }
     }
 
     #[test]

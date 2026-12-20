@@ -81,9 +81,40 @@ impl Segments {
             self.0.extend(lists.into_iter().map(Part::Rows));
         }
     }
+    /// A selection from one block often already has a single chunk per
+    /// series in result order. Compare the same keys as the general join:
+    /// even different pointers can name the same series.
+    fn ordered_numbers(&self) -> bool {
+        let mut previous: Option<(Arc<Identity>, &Series)> = None;
+        for part in &self.0 {
+            let Part::Numbers { numbers, .. } = part else {
+                return false;
+            };
+            let series = &numbers.series;
+            let key = identity(series);
+            if let Some((last, before)) = previous
+                && last.json(before) >= key.json(series)
+            {
+                return false;
+            }
+            previous = Some((key, series));
+        }
+        true
+    }
+
     /// One ordered list for each series. The order of the lists depends on
     /// the series only and not on the blocks.
     pub fn series(self) -> Vec<SeriesData> {
+        if self.ordered_numbers() {
+            return self
+                .0
+                .into_iter()
+                .map(|part| match part {
+                    Part::Numbers { numbers, .. } => SeriesData::Numbers(numbers),
+                    _ => unreachable!("checked above"),
+                })
+                .collect();
+        }
         let mut places = Map::default();
         let mut shared: Vec<Vec<(usize, Part)>> = vec![];
         for (order, part) in self.0.into_iter().enumerate() {
@@ -396,6 +427,31 @@ pub(super) fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_columns_require_distinct_names_even_with_separate_pointers() {
+        let column = |name: &str, at| {
+            let mut series = crate::raw::tests::point(at).series;
+            Arc::make_mut(&mut series).name = name.into();
+            let mut numbers = Numbers::new(series, 1);
+            numbers.push(at, 0, Reading::Int(1));
+            Part::Numbers {
+                sequences: [at, at],
+                numbers,
+            }
+        };
+        let ordered = Segments(vec![column("a", 1), column("b", 2)]);
+        assert!(ordered.ordered_numbers());
+        assert_eq!(ordered.series().len(), 2);
+        let duplicates = Segments(vec![column("a", 2), column("a", 1)]);
+        assert!(!duplicates.ordered_numbers());
+        let joined = duplicates.series();
+        let [SeriesData::Numbers(n)] = &joined[..] else {
+            panic!("expected joined numbers");
+        };
+        assert_eq!(n.at_ns, [1, 2]);
+        assert!(!Segments(vec![column("b", 1), column("a", 2)]).ordered_numbers());
+    }
 
     #[test]
     fn series_are_complete_and_in_order_for_any_blocks() {

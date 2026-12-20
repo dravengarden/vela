@@ -29,6 +29,25 @@ struct Growth {
     by: Vec<f64>,
     restarts: Vec<u32>,
 }
+/// With a common start only a decrease signals a reset. Stop on mixed
+/// types, stale markers or non-finite values and use the general evaluator.
+fn common_steps(values: &[Reading], mut step: impl FnMut(usize, f64, bool)) -> Option<()> {
+    let mut previous = 0.;
+    for (i, value) in values.iter().enumerate() {
+        let Reading::Double(bits) = *value else {
+            return None;
+        };
+        let x = f64::from_bits(bits);
+        if !x.is_finite() {
+            return None;
+        }
+        let restart = i != 0 && x < previous;
+        step(i, if restart { x } else { x - previous }, restart);
+        previous = x;
+    }
+    Some(())
+}
+
 /// Part of a series that a selector sees at one step.
 #[derive(Clone, Copy)]
 pub(super) struct Window {
@@ -239,47 +258,93 @@ impl<'a> Observed<'a> {
             })
             .as_deref()
     }
+    /// Adjacent differences for a numeric counter. Keep their order even
+    /// when several windows share the same differences.
+    fn differences(&self) -> Option<&Growth> {
+        self.growth
+            .get_or_init(|| {
+                let Source::Numbers(n) = &self.source else {
+                    return None;
+                };
+                if matches!(n.start_ns, Starts::Same(_)) && self.stale.is_empty() {
+                    let mut by = Vec::with_capacity(n.values.len());
+                    let mut restarts = Vec::new();
+                    let mut count = 0u32;
+                    common_steps(&n.values, |i, delta, restart| {
+                        by.push(delta);
+                        if restart {
+                            if count == 0 {
+                                restarts.reserve_exact(n.values.len());
+                                restarts.resize(i, 0);
+                            }
+                            count += 1;
+                        }
+                        if count != 0 {
+                            restarts.push(count);
+                        }
+                    })?;
+                    return Some(Growth { by, restarts });
+                }
+                let mut out = Growth {
+                    by: Vec::with_capacity(n.values.len()),
+                    restarts: Vec::with_capacity(n.values.len()),
+                };
+                let mut last: Option<(u64, u64, f64)> = None;
+                let mut count = 0;
+                for (i, x) in n.values.iter().enumerate() {
+                    let mut by = 0.;
+                    match *x {
+                        // A window never goes across a marker.
+                        Reading::Stale => last = None,
+                        Reading::Int(_) => return None,
+                        Reading::Double(bits) => {
+                            let (at, start, x) =
+                                (n.at_ns[i], n.start_ns.at(i), f64::from_bits(bits));
+                            if !x.is_finite() {
+                                return None;
+                            }
+                            if let Some((before, old, y)) = last {
+                                let restart = restarted(before, old, start) || x < y;
+                                by = if restart { x } else { x - y };
+                                count += u32::from(restart);
+                            }
+                            last = Some((at, start, x));
+                        }
+                    }
+                    out.by.push(by);
+                    out.restarts.push(count);
+                }
+                Some(out)
+            })
+            .as_ref()
+    }
+    /// The same timestamps imply the same windows when neither series has markers.
+    pub(super) fn counter_clock(&self) -> Option<&[u64]> {
+        if !self.stale.is_empty() {
+            return None;
+        }
+        let Source::Numbers(n) = self.source else {
+            return None;
+        };
+        if !matches!(n.values.first(), Some(Reading::Double(_))) {
+            return None;
+        }
+        Some(&self.times)
+    }
+    pub(super) fn deltas(&self) -> Option<&[f64]> {
+        Some(&self.differences()?.by)
+    }
     /// As [`Self::increase`] if all values are finite doubles.
     fn growth(&self, first: usize, last: usize) -> Option<(f64, u64)> {
-        let growth = self.growth.get_or_init(|| {
-            let Source::Numbers(n) = &self.source else {
-                return None;
-            };
-            let mut out = Growth {
-                by: Vec::with_capacity(n.values.len()),
-                restarts: Vec::with_capacity(n.values.len()),
-            };
-            let mut last: Option<(u64, u64, f64)> = None;
-            let mut count = 0;
-            for (i, x) in n.values.iter().enumerate() {
-                let mut by = 0.;
-                match *x {
-                    // A window never goes across a marker.
-                    Reading::Stale => last = None,
-                    Reading::Int(_) => return None,
-                    Reading::Double(bits) => {
-                        let (at, start, x) = (n.at_ns[i], n.start_ns.at(i), f64::from_bits(bits));
-                        if !x.is_finite() {
-                            return None;
-                        }
-                        if let Some((before, old, y)) = last {
-                            let restart = restarted(before, old, start) || x < y;
-                            by = if restart { x } else { x - y };
-                            count += u32::from(restart);
-                        }
-                        last = Some((at, start, x));
-                    }
-                }
-                out.by.push(by);
-                out.restarts.push(count);
-            }
-            Some(out)
-        });
-        let growth = growth.as_ref()?;
+        let growth = self.differences()?;
         let sum = growth.by[first + 1..=last]
             .iter()
             .fold(0., |sum, x| sum + x);
-        let restarts = growth.restarts[last] - growth.restarts[first];
+        let restarts = if growth.restarts.is_empty() {
+            0
+        } else {
+            growth.restarts[last] - growth.restarts[first]
+        };
         Some((sum, u64::from(restarts)))
     }
     /// The increase from one sample to another and the restarts between them,
@@ -405,6 +470,26 @@ impl Samples<'_> {
             && op.of_increases()
         {
             let lo = if op == Rollup::Irate { hi - 2 } else { lo };
+            // A single window covering the whole column can fold directly,
+            // without allocating a table of differences for other steps.
+            if op == Rollup::Rate
+                && lo == 0
+                && hi == all.times.len()
+                && let Source::Numbers(n) = all.source
+                && matches!(n.start_ns, Starts::Same(_))
+            {
+                let mut sum = 0.;
+                if common_steps(&n.values, |i, delta, _| {
+                    if i != 0 {
+                        sum += delta;
+                    }
+                })
+                .is_some()
+                {
+                    let seconds = seconds(all.times[lo], all.times[hi - 1])?;
+                    return op.finish(t, 0, sum, 0, seconds, None);
+                }
+            }
             if let Some((sum, resets)) = all.increase(lo, hi - 1) {
                 let seconds = seconds(all.times[lo], all.times[hi - 1])?;
                 return op.finish(t, sum, 0., resets, seconds, None);
@@ -548,6 +633,32 @@ mod tests {
             }
         }
         assert!(compared > 10_000);
+    }
+
+    #[test]
+    fn complete_counter_columns_match_individual_steps() {
+        let series = samples(false, 1)[0].series.clone();
+        for last in [0., -0., f64::MAX, f64::NAN, 0.5] {
+            let mut n = Numbers::new(series.clone(), 8);
+            for (i, value) in [0., -0., 1.25, 0.25, 2., 3., 4., last]
+                .into_iter()
+                .enumerate()
+            {
+                n.push(i as u64 + 1, 0, Reading::Double(value.to_bits()));
+            }
+            let data = SeriesData::Numbers(n);
+            let all = Observed::columns(&data);
+            for hi in [8, 7] {
+                let window = Samples::Window(&all, 0, hi);
+                for op in [Rollup::Rate, Rollup::Resets] {
+                    let bits = |r: Estimate<Point>| r.map(|p| p.value.to_bits());
+                    assert_eq!(
+                        bits(window.rollup(op, &[], 9)),
+                        bits(rollup(op, &window.points(), &[], 9))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

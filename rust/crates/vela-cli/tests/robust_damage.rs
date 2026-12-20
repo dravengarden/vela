@@ -1,4 +1,6 @@
 //! Mutate one input at a time. Compare whole answers, including record order.
+#[path = "../../../../tests/correctness/columns.rs"]
+mod columns;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -186,6 +188,7 @@ impl Rng {
 fn sweep(root: &Path, seed: u64, rounds: usize) {
     let mut rng = Rng(seed);
     let proto = fixture(root);
+    columns::exercise(root, &mut rng, rounds, seed);
     assert_eq!(
         vela_otlp::decode_logs_protobuf(&proto, START)
             .unwrap()

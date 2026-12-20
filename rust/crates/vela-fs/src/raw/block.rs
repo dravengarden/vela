@@ -310,18 +310,26 @@ impl Dense {
     /// Check all selected sequences against authenticated, sorted runs.
     /// One word can straddle several gaps. Remove its covered bits in order.
     fn covered(&self, mut runs: &[(u64, u64)]) -> io::Result<()> {
-        for (base, mut bits) in self.words() {
-            while bits != 0 {
-                let first = base + u64::from(bits.trailing_zeros());
-                while runs.first().is_some_and(|&(_, end)| end < first) {
-                    runs = &runs[1..];
+        // A selection often touches only a small part of a large bitmap.
+        // Test a cache line for zero before visiting its individual words.
+        for (i, words) in self.words.chunks(8).enumerate() {
+            if words.iter().fold(0, |all, w| all | w) == 0 {
+                continue;
+            }
+            for (j, mut bits) in words.iter().copied().enumerate() {
+                let base = (self.base + (i * 8 + j) as u64) * 64;
+                while bits != 0 {
+                    let first = base + u64::from(bits.trailing_zeros());
+                    while runs.first().is_some_and(|&(_, end)| end < first) {
+                        runs = &runs[1..];
+                    }
+                    let &(start, end) = runs.first().ok_or_else(invalid)?;
+                    check(start <= first)?;
+                    if end >= base + 63 {
+                        break;
+                    }
+                    bits &= u64::MAX << (end - base + 1);
                 }
-                let &(start, end) = runs.first().ok_or_else(invalid)?;
-                check(start <= first)?;
-                if end >= base + 63 {
-                    break;
-                }
-                bits &= u64::MAX << (end - base + 1);
             }
         }
         Ok(())
@@ -2237,6 +2245,27 @@ mod tests {
             assert_eq!(fixed::<159>(&mut bytes).unwrap(), [1; 159]);
         }
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn sparse_words_match_individual_sequence_checks() {
+        let mut state = 97;
+        for length in [511, 512, 513, 100_000] {
+            for _ in 0..50 {
+                let mut seen = Dense::new(7, length, length).unwrap();
+                let mut ids = std::collections::BTreeSet::new();
+                for _ in 0..50 {
+                    state = crate::col::fuse::splitmix64(state);
+                    ids.insert(7 + state % (length - 6));
+                }
+                seen.insert(&ids.iter().copied().collect::<Vec<_>>())
+                    .unwrap();
+                for gap in [state % length, *ids.last().unwrap()] {
+                    let runs = [(0, gap.saturating_sub(1)), (gap + 1, length)];
+                    assert_eq!(seen.covered(&runs).is_ok(), !ids.contains(&gap));
+                }
+            }
+        }
     }
 
     #[test]

@@ -56,6 +56,9 @@ Check sequence membership and duplicates as for direct keys. Equal event
 times still require strictly increasing sequences, including across chunks
 of one series. No reference crosses a group boundary.
 
+Reading short second differences together must preserve wrapping sums and
+reject truncated or noncanonical varints just as individual reads do.
+- Verified-by: `test:rust/crates/vela-fs/src/raw/codec/clb4.rs::short_differences_match_individual_varints`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::batch_times_match_individual_timestamps_and_reject_bad_runs`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::shared_clocks_match_full_keys_on_irregular_scrapes`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::batch_runs_match_original_records_and_selective_keys`

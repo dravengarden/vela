@@ -116,14 +116,25 @@ fn decode_dod_u64(b: &mut &[u8], n: usize, out: &mut Vec<u64>) -> io::Result<()>
     out.clear();
     out.reserve(n);
     out.push(x);
-    // In a batch, consecutive slots and repeated batch IDs both encode
-    // as zero second differences. Each zero is a complete canonical varint.
+    // Eight clear continuation bits prove eight canonical one-byte values.
+    // Consecutive slots and repeated batch IDs give zero second differences.
     while out.len() < n {
-        if n - out.len() >= 4 && b.starts_with(&[0; 4]) {
-            *b = &b[4..];
-            let run = [1, 2, 3, 4].map(|i| x.wrapping_add(d.wrapping_mul(i)));
+        if n - out.len() >= 8
+            && let Some((bytes, rest)) = b.split_first_chunk::<8>()
+            && u64::from_le_bytes(*bytes) & 0x8080_8080_8080_8080 == 0
+        {
+            *b = rest;
+            let run = if *bytes == [0; 8] {
+                std::array::from_fn(|i| x.wrapping_add(d.wrapping_mul(i as u64 + 1)))
+            } else {
+                bytes.map(|v| {
+                    d = d.wrapping_add(unzig(u64::from(v)).cast_unsigned());
+                    x = x.wrapping_add(d);
+                    x
+                })
+            };
             out.extend_from_slice(&run);
-            x = run[3];
+            x = run[7];
             continue;
         }
         d = d.wrapping_add(unzig(get(b)?).cast_unsigned());
@@ -2148,6 +2159,40 @@ pub(in crate::raw) fn records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_differences_match_individual_varints() {
+        let mut state = 13;
+        for n in 1..128 {
+            let mut raw = vec![];
+            put(u64::MAX, &mut raw);
+            for i in 1..n {
+                state = crate::col::fuse::splitmix64(state);
+                let difference = match i % 32 {
+                    0..=9 => 0,
+                    10..=29 => state % 128,
+                    _ => state,
+                };
+                put(difference, &mut raw);
+            }
+            let mut bytes = raw.as_slice();
+            let mut expected = vec![get(&mut bytes).unwrap()];
+            let mut delta = 0_u64;
+            while !bytes.is_empty() {
+                delta = delta.wrapping_add(unzig(get(&mut bytes).unwrap()).cast_unsigned());
+                expected.push(expected.last().unwrap().wrapping_add(delta));
+            }
+            let mut actual = vec![];
+            let mut encoded = raw.as_slice();
+            decode_dod_u64(&mut encoded, n, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+            assert!(encoded.is_empty());
+            raw.pop();
+            assert!(decode_dod_u64(&mut raw.as_slice(), n, &mut actual).is_err());
+            raw.extend([128, 0]);
+            assert!(decode_dod_u64(&mut raw.as_slice(), n, &mut actual).is_err());
+        }
+    }
 
     #[test]
     fn packed_prefixes_consume_and_validate_the_entire_column() {

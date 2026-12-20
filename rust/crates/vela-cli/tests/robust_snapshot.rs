@@ -1,4 +1,4 @@
-//! Preserve duplicates that a last-write-wins PromQL selector would hide.
+//! Preserve duplicates that a last-write-wins `PromQL` selector would hide.
 use std::{env, fs, path::Path};
 use vela_core::raw::SampleValue;
 

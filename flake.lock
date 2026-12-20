@@ -84,17 +84,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796890067,
-        "narHash": "sha256-SaY5y8HbJnR/1m5go1mniMRVFNYMdabi79tkWJfl07A=",
+        "lastModified": 1797695270,
+        "narHash": "sha256-hKpqvGuQ1IAOuMXnE0h4QOTvF39eTgQeaxbYiKv62EQ=",
         "owner": "dravengarden",
         "repo": "vasco",
-        "rev": "4ca51a5a41519b153caed73236c70642539f5cd3",
+        "rev": "1c3727c0721578099e39f46f79cfad4b7bfc17d7",
         "type": "github"
       },
       "original": {
         "owner": "dravengarden",
         "repo": "vasco",
-        "rev": "4ca51a5a41519b153caed73236c70642539f5cd3",
+        "rev": "1c3727c0721578099e39f46f79cfad4b7bfc17d7",
         "type": "github"
       }
     }

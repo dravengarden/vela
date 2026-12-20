@@ -9,22 +9,4 @@ export default defineSpecChange({
   targets: ["specs/domains/hub.md", "specs/architecture/system.md"],
   created: "2026-12-18T13:08:34.900Z",
   refs: ["adr-0009"],
-  approved: {
-    digest: "sha256:f018ec100e1c50f33e6a062047b7901f0c1b1b7f24249082fe828be1892a2a25",
-    blob: "92341cf5ef7af8616dccb5d01d1c1c4ffd6e5523",
-    at: "2026-12-19T01:18:11.540Z",
-    by: "draven <dravengarden@gmail.com>",
-  },
-  amendments: [
-    {
-      reason: "vela-spool and BatchEnvelopeV1 only served the removed Hub/Relay; delete them in P1 instead of repurposing",
-      at: "2026-12-18T13:31:50.935Z",
-      priorDigest: "sha256:758fe6a59dd9cd58c0310109c9674e9cf8a08d4eaf75b3ceb6a80948b4e90665",
-    },
-    {
-      reason: "Retire local HTTP query/artifact/assertion/pin APIs and multi-tenant server artifacts in Phase C (chg-wxtb20); defer blobs to post-Phase E minimal Local Blob Store over P2 Unix query socket",
-      at: "2026-12-19T01:14:45.455Z",
-      priorDigest: "sha256:3c2eca397a0024cf77e46bc495aac5dd8f33f054c54efad08786692d10627721",
-    },
-  ],
 });

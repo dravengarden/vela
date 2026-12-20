@@ -8,7 +8,7 @@
   };
 
   inputs.vasco = {
-    url = "github:dravengarden/vasco/4ca51a5a41519b153caed73236c70642539f5cd3";
+    url = "github:dravengarden/vasco/1c3727c0721578099e39f46f79cfad4b7bfc17d7";
     inputs.nixpkgs.follows = "nixpkgs";
   };
 

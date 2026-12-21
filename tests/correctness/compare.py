@@ -5,6 +5,7 @@ versions with different storage formats. What depends on the layout is left out.
 """
 import base64
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 import os
@@ -49,6 +50,27 @@ def nested(i):
 EMPTY = otlp.s(1, "empty") + otlp.ld(2, b"")
 
 
+def detail(i):
+    # Vary the gaps between occurrences, keeping the first gap zero.
+    return f"detail_{(i * 2654435761 >> 24) % 8}"
+
+
+def skew(i):
+    # Repeated hot value interleaved with an unsorted long tail. Plane
+    # encoding beats both delta encoding and bit packing for these codes.
+    return f"district-{0 if i % 2 else (i * 193 % 401)}"
+
+
+def scrape(t, start_ns, i, lane):
+    labels = [("lane", str(lane))]
+    # Keep three lanes homogeneous for CLB4 shared clocks. A type change
+    # splits the fourth series into separate chunks.
+    if lane != 3 or i % 2:
+        return otlp.number_point(t, start_ns, i * (lane+1) + 0.25, labels)
+    # NumberDataPoint.as_int is sfixed64, field 6.
+    return otlp.fixed64(2, start_ns) + otlp.fixed64(3, t) + otlp.fixed64(6, i * (lane+1)) + otlp.kvs(7, labels)
+
+
 def ingest(old, root, rng, base, start, count, special, numbers):
     with server(root, sync="0s", binary=old, segment="8 MiB") as (_, port):
         with contextlib.closing(HTTPConnection(HOST, port, timeout=30)) as conn:
@@ -65,13 +87,16 @@ def ingest(old, root, rng, base, start, count, special, numbers):
                              ("user", f"user-{i:08d}"), ("txn", f"order-{i:08d}"),
                              ("sequence", str(i)), ("worker", str(i+1)),
                              ("uuid", unique(i)), ("key", "k:" + unique(i)[:8]),
-                             ("shared", unique(i//9)), ("ulid", ulid(i))]
+                             ("shared", unique(i//9)), ("ulid", ulid(i)),
+                             ("district", skew(i)), ("hex_id", unique(i).replace("-", "")),
+                             ("db.password", "fixture-private"),
+                             (detail(i), bool(i % 3) if i % 11 == 0 else skew(i))]
                     if i % 3:
                         attrs.append(("count", 5 + i % 4))
                     if i % 5:
                         attrs.append(("tier", ["gold", "silver", "bronze"][i % 3]))
                     if i % 97 == 0:
-                        attrs.append((f"rare_{i % 3}", f"seldom-{i}"))
+                        attrs.append(("rare_0", f"seldom-{i}"))
                     if i % 7:
                         attrs.append(("optional", str(i) if i % 2 else i))
                     attrs += [("ratio", rng.choice([0.5, -1.25, 1e300, i / 7])),
@@ -105,9 +130,18 @@ def ingest(old, root, rng, base, start, count, special, numbers):
                         # Samples between those that are already sealed.
                         late = (base + rng.randrange(start)*500 + 250)*10**6
                         gauges.append(otlp.number_point(late, 0, i / 3, labels))
+                        counters.append(otlp.number_point(late, base*10**6-1, i, labels))
+                if start:
+                    # One isolated late sample with a known value between
+                    # the first two ticks, before all random backfills.
+                    counters.append(otlp.number_point((base+125)*10**6, base*10**6-1, 12345,
+                                                      [("lane", "0"), ("zone", "c")]))
                 send(conn, "/v1/logs", otlp.logs_request([(RESOURCE, logs)]))
                 send(conn, "/v1/traces", otlp.traces_request([(RESOURCE, spans)]))
-                metrics = [otlp.metric("depth", "", gauges, False),
+                shared = [scrape((base+j*500)*10**6, base*10**6-1, j//2, lane)
+                          for j in range(first + first % 2, min(first+512, start+count), 2) for lane in range(4)]
+                metrics = [otlp.metric("clock", "", shared, True),
+                           otlp.metric("depth", "", gauges, False),
                            otlp.metric("hits_total", "", counters, True)]
                 send(conn, "/v1/metrics", otlp.metrics_request([(RESOURCE, metrics)]))
                 metrics = [otlp.metric("depth", "", again, False)]
@@ -127,19 +161,66 @@ def seal(old, root):
                     "--data-dir", data], check=True, timeout=60, stdout=subprocess.DEVNULL)
 
 
+@contextlib.contextmanager
+def flipped(path, offset):
+    with path.open("r+b") as f:
+        f.seek(offset)
+        original = f.read(1)
+        f.seek(offset)
+        f.write(bytes([original[0] ^ 1]))
+        f.flush()
+        try:
+            yield
+        finally:
+            f.seek(offset)
+            f.write(original)
+
+
+def check_damage(clean, damaged, label):
+    code, doc = damaged
+    # A pre-existing group limit cannot explain a new difference.
+    new_reasons = set(doc.get("reasons", [])) - set(clean[1].get("reasons", []))
+    if (code, doc.get("coverage")) in [(1, "unavailable"), (3, "partial")] and new_reasons:
+        return
+    if diff := different(list(clean), list(damaged)):
+        raise AssertionError(("changed damaged answer", label, diff))
+
+
+def metric_damage(binary, data, base, rows, seed):
+    # Before the last compaction there are live samples in both a block
+    # and the WAL. Flip only one file at a time so CURRENT cannot mask them.
+    rng = random.Random(seed)
+    raw = data / "raw-metrics-v1"
+    for pattern in ["CURRENT", "manifest-*", "block-*", "wal2-*"]:
+        paths = sorted(raw.glob(pattern))
+        if not paths:
+            raise AssertionError((seed, pattern))
+        for path in paths:
+            # WALs are preallocated. Hit the first frame, not zero padding.
+            at = 64 if pattern == "wal2-*" else rng.randrange(path.stat().st_size)
+            for expr in ["clock", "hits_total", "depth"]:
+                args = ["metrics", "query", "--dir", data, "--expr", expr, "--from", str(base+60000),
+                        "--to", str(base+(rows-1)*500), "--step", "5s", "--profile", "performance"]
+                clean = read(binary, args)
+                check_clean(args, clean, seed)
+                with flipped(path, at):
+                    check_damage(clean, read(binary, args), (binary, seed, path, at, expr))
+
+
+@contextlib.contextmanager
 def damage(data, rng):
-    for path in sorted(data.glob("*/*/*.col")):
-        raw = bytearray(path.read_bytes())
-        footer = int.from_bytes(raw[-32:-24], "little")
-        # VLC1 stores the columns before the filters. Pick one of the first
-        # compressed frames, leaving the footer and index intact.
-        starts, at = [], 16
-        while (at := raw.find(b"\x28\xb5\x2f\xfd", at, footer)) >= 0:
-            starts.append(at)
-            at += 4
-        offset = rng.choice(starts[:5])
-        raw[offset] ^= 1
-        path.write_bytes(raw)
+    # Sweep the full question set with one broken frame in each segment.
+    # columns.rs separately targets named streams and repairs their CRCs.
+    with contextlib.ExitStack() as stack:
+        for path in sorted(data.glob("*/*/*.col")):
+            raw = path.read_bytes()
+            footer = int.from_bytes(raw[-32:-24], "little")
+            magic = re.escape(bytes.fromhex("28 b5 2f fd"))
+            starts = [m.start() for m in re.finditer(magic, raw[:footer])]
+            i = rng.randrange(len(starts))
+            end = starts[i+1] if i+1 < len(starts) else footer
+            stack.enter_context(flipped(path, rng.randrange(starts[i], end)))
+        yield
 
 
 def read(binary, args):
@@ -153,6 +234,82 @@ def read(binary, args):
     # budgets, source metadata and identically named fields inside records.
     doc.pop("throttled_ms", None)
     return p.returncode, doc
+
+
+CLOCK_RATE = 'sum by (lane) (rate(clock{lane!="3"}[30s]))'
+EXISTS = 'exists attributes.detail_0 and attributes.attempt not in [0, 1] and attributes.attempt < 512'
+
+
+def sparse_ids(size):
+    return (0, 11, 818, 4095, 4096, size-1)
+
+
+def percentile_filter(size):
+    return "attributes.attempt in [" + ",".join(map(str, sparse_ids(size))) + "]"
+
+
+def model(args, doc, rows, base, late):
+    # Independent checks for the deterministic probes, even with identical builds.
+    predicate = args[args.index("--filter")+1] if "--filter" in args else ""
+    expr = args[args.index("--expr")+1] if "--expr" in args else ""
+    if args[0] == "plan" and json.loads(Path(args[args.index("--file")+1]).read_text()) == summary_plan():
+        xs = [5 + i % 4 if i % 3 else -1 for i in range(rows)]
+        expected = {"n": rows, "sum": sum(xs), "avg": sum(xs)/rows, "min": min(xs), "max": max(xs),
+                    "histogram": {"bounds": [0.0, 5.0, 7.0],
+                                  "counts": [sum(x <= 0 for x in xs), xs.count(5),
+                                             xs.count(6)+xs.count(7), xs.count(8)]}}
+        group, = doc["results"]
+        actual = {k: v["value"] for k, v in group["values"].items()}
+    elif predicate == EXISTS:
+        expected = [i for i in range(2, 512) if detail(i) == "detail_0"]
+        actual = [r["fields"]["attempt"] for r in doc["records"]]
+    elif args[0] == "query" and predicate.startswith('attributes.request_id = "request-00000000-west" or '):
+        expected = [[i, skew(i), unique(i).replace("-", ""), bool(i % 3) if i % 11 == 0 else skew(i)]
+                    for i in sparse_ids(rows)]
+        actual = [[f["attempt"], f["district"], f["hex_id"], f[detail(f["attempt"])]]
+                  for f in (r["fields"] for r in doc["records"])]
+    elif args[0] == "agg" and predicate == percentile_filter(rows):
+        # Six sorted samples fit the reservoir. Round (n-1)*p to nearest,
+        # with ties going up. This also exercises the percentile outputs
+        # on builds without an approx_quantile PlanV1 operator.
+        group, = doc["groups"]
+        expected = [4095.0, float(rows-1), float(rows-1)]
+        actual = [group["metric"][p] for p in ("p50", "p95", "p99")]
+    elif expr == "hits_total" and late:
+        expected = [[(base+125)*10**6, 12345.0]]
+        actual = [[s["at_ns"], s["value"]] for step in doc["steps"] for r in step["rows"]
+                  for s in r["samples"]]
+    elif expr == CLOCK_RATE:
+        expected = [[[str(j), float(j+1)] for j in range(3)] for _ in range(61)]
+        actual = [[[r["labels"]["lane"], v["value"]] for r in step["rows"] for v in r["samples"]]
+                  for step in doc["steps"]]
+    elif expr == "clock":
+        expected = [[[str(j), (base+i*1000)*10**6, i*(j+1)+0.25 if j != 3 or i % 2 else float(i*(j+1)),
+                      None if j != 3 or i % 2 else i*(j+1)] for j in range(4)] for i in range(32)]
+        actual = [[[r["labels"]["lane"], v["at_ns"], v["value"], v.get("integer")]
+                   for r in step["rows"] for v in r["samples"]] for step in doc["steps"]]
+    else:
+        return
+    if diff := different(expected, actual):
+        raise AssertionError((args, diff))
+
+
+def check_clean(args, result, seed):
+    code, doc = result
+    reasons = doc.get("reasons", [])
+    allowed = {
+        "agg": r"aggregation group limit \(1024\) reached; [1-9][0-9]* matching records omitted",
+        "plan": r"unknown selection or group key|group limit exceeded",
+        "metrics": r"lost_predecessor|absence_unverified|push_silence|insufficient_observations",
+    }
+    if (code == 0 and doc["coverage"] == "complete"
+            and (not reasons or (args[0] == "query" and doc["truncated"]
+                                and reasons == ["source `local-fs` hit its scan truncation cap"]))):
+        return
+    if (code == 3 and doc["coverage"] in ("partial", "unverified") and reasons
+            and args[0] in allowed and all(re.fullmatch(allowed[args[0]], r) for r in reasons)):
+        return
+    raise AssertionError((seed, args, code, doc.get("coverage"), reasons))
 
 
 def different(left, right, path="$"):
@@ -226,6 +383,15 @@ def scans(rng, stream, base, size, threads):
     if rng.random() < .4:
         at = base + rng.randrange(size)*500
         bounds = ["--from", str(at), "--to", str(at + rng.choice([0, 500, 700000]))]
+    sparse = " or ".join(f'attributes.request_id = "{request_id(i)}"'
+                         for i in sparse_ids(size))
+    for predicate in [sparse, EXISTS, 'attributes.district = "district-193"']:
+        yield ["query", "--dir", stream, "--filter", predicate, "--limit", "500", *threads]
+    # NumericSummary includes the approximate quantiles (p50, p95, p99).
+    yield ["agg", "--dir", stream, "--filter", sparse, "--group-by", "district",
+           "--metric-field", "attempt", *threads]
+    yield ["agg", "--dir", stream, "--filter", percentile_filter(size), "--group-by", "service",
+           "--metric-field", "attempt", *threads]
     for _ in range(6):
         dims = rng.sample(["level", "service", "code", "field:level", "field:code",
                            "field:service", *NAMES], rng.randint(1, 3))
@@ -248,6 +414,17 @@ def scans(rng, stream, base, size, threads):
                  ] if rng.random() < .3 else []
         args += ["--level", rng.choice(["debug", "warn", "error"])] if rng.random() < .3 else []
         yield [*args, *bounds, *threads]
+
+
+def summary_plan(group="service"):
+    # PlanV1 expresses an average as a post-reduction expression.
+    reduce = {op: {"op": op, "expr": "x"} for op in ("sum", "min", "max", "histogram")}
+    reduce["histogram"]["bounds"] = [0, 5, 7]
+    reduce["n"] = {"op": "count"}
+    return {"version": 1, "max_groups": 512, "fields": {
+        "x": {"attr": "attributes.count", "type": "int", "missing": "default", "default": -1},
+        "k": {"attr": group, "type": "string", "missing": "exclude"}},
+        "group_by": ["k"], "reduce": reduce, "post": {"avg": "double(sum) / double(n)"}}
 
 
 def questions(data, tmp, rng, base, size, old, external):
@@ -310,6 +487,8 @@ def questions(data, tmp, rng, base, size, old, external):
                     "group_by": [], "reduce": {"n": {"op": "count"}}}
             file.write_text(json.dumps(plan))
             yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
+        file.write_text(json.dumps(summary_plan()))
+        yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
         # More groups than a plan may have.
         for name, most in [("zone", rng.randint(1, 5)), ("shared", rng.choice([1, 7, 300]))]:
             fields = {"k": {"attr": "attributes."+name, "type": "string", "missing": "unknown"}}
@@ -318,7 +497,7 @@ def questions(data, tmp, rng, base, size, old, external):
             file.write_text(json.dumps(plan))
             yield ["plan", "run", "--data-dir", data, "--signal", signal, "--file", file, *threads]
         # Groups of a whole column: numbers, texts, and both with missing values.
-        for name, kind in [("count", "int"), ("attempt", "int"), ("zone", "string"),
+        for name, kind in [("district", "string"), ("count", "int"), ("attempt", "int"), ("zone", "string"),
                            (rng.choice(["flag", "mixed", "empty"]), "string")]:
             fields = {"k": {"attr": "attributes."+name, "type": kind, "missing": "unknown"}}
             plan = {"version": 1, "fields": fields, "select": "true", "group_by": ["k"],
@@ -340,7 +519,12 @@ def questions(data, tmp, rng, base, size, old, external):
                 end = now - metric["freshness_ns"]//1000000
                 yield ["metrics", "query", "--dir", data, "--expr", f'sum({metric["name"]})',
                        "--from", str(end-3600000), "--to", str(end), "--step", "1m", *threads]
-        for expr in ['depth{lane="%d"}' % rng.randrange(4),
+        for expr, start, end in [("clock", base, base+31000), ("hits_total", base+125, base+125),
+                                 (CLOCK_RATE, base+60000, base+120000)]:
+            yield ["metrics", "query", "--dir", data, "--expr", expr, "--from", str(start),
+                   "--to", str(end), "--step", "1000ms", *threads]
+        for expr in ["sum by (lane) (avg_over_time(clock[30s]))",
+                     'depth{lane="%d"}' % rng.randrange(4),
                      f"sum by (lane) (rate(hits_total[{rng.randrange(30, 240)}s]))",
                      "sum by (zone) (rate(hits_total[60s]))", 'depth{lane="2"}', 'depth{lane=~"none|1"}',
                      rng.choice(["max_over_time(depth[3m])", "topk(2, depth)"]),
@@ -384,46 +568,88 @@ def pages(rng, base, size, trace):
     everything = {"from_ms": base - 1000, "to_ms": base + size*500 + 1000}
     for op in [{"op": "records"}, {"op": "records", "filter": 'attributes.zone = "west"'},
                {"op": "logs"}, {"op": "logs", "contains": "same"},
-               {"op": "aggregate", "group_by": "shared"}, {"op": "trace", "trace_id": trace}]:
+               {"op": "aggregate", "group_by": "shared"}, {"op": "trace", "trace_id": trace},
+               {"op": "plan", "signal": "logs", "plan": summary_plan("attributes.district")}]:
         budget = {"deadline_ms": 30000, "max_rows": rng.choice([3, 100, 1000]),
                   "max_bytes": rng.randrange(6000, 60000), "max_groups": 1000}
+        if op["op"] == "plan":
+            budget.update(max_rows=3, max_bytes=16384)
         yield {"v": 1, "operation": op, "targets": {"mode": "local"}, "range": everything,
                "budget": budget}
 
 
-def place(cursor):
-    """The time and the scope of a cursor, without the time of the query and
-    the identity of the store."""
-    doc = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-    return doc["h"], doc["k"][0]
+def place(cursor, doc, node):
+    """Validate store-specific IDs before comparing the entire key and fence."""
+    value = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    trace = doc["op"] == "trace"
+    last = doc["data"]["spans" if trace else "records"][-1]
+    origin = last["origin"]
+    expected = [int(last["start_ns" if trace else "time_unix_nano"]),
+                last["span_id"] if trace else "", node, origin["stream_id"],
+                int(origin["generation"]), int(origin["ordinal"]), origin["epoch"]]
+    if (value["v"] != 1 or value["h"] != doc["query_hash"] or origin["node_id"] != node
+            or different(value["k"], expected) or different(value["t"], [["probe", node, 0]])
+            or int(value["a"]) < int(last["received_unix_nano"])):
+        raise AssertionError(("cursor", value, expected))
+    # Only the wall clock cutoff and per-store identities vary between writers.
+    del value["a"]
+    value["k"][2] = value["t"][0][1] = "local"
+    value["k"][6] = "row_epoch"
+    return value
 
 
 def steady(value):
     if isinstance(value, dict):
-        return {k: place(v) if k == "cursor" and v else steady(v)
-                for k, v in value.items() if k not in VOLATILE}
+        return {k: steady(v) for k, v in value.items() if k not in VOLATILE}
     return [steady(v) for v in value] if isinstance(value, list) else content(value)
 
 
-def warm(old, new, root, other, seed, base, rows):
-    """Resident servers keep dictionaries, footers and postings between
-    queries. Ask everything twice and in the same order."""
+def answer(doc, root, q):
+    if "data" not in doc or doc["op"] != q["operation"]["op"]:
+        raise AssertionError((q, doc))
+    if cursor := doc.get("next", {}).get("cursor"):
+        doc["next"]["cursor"] = place(cursor, doc, (root / "data/node-id").read_text().strip())
+    if doc["op"] == "records":
+        for row in doc["data"]["records"]:
+            if ("db.password" in row["attributes"]
+                    or "db.password" not in row["redaction"]["removed_keys"]):
+                raise AssertionError("sensitive attribute not scrubbed")
+    if doc["op"] == "plan" and q["budget"]["max_bytes"] == 16384:
+        if not doc["truncated"] or doc.get("reasons") != ["byte_budget"] or doc["data"] != {}:
+            raise AssertionError(("bounded plan", doc))
+    return steady(doc)
+
+
+def execute(binary, root, q):
+    p = subprocess.run([binary, "exec", "--node", "probe", "--data-dir", root / "data"],
+                       input=json.dumps(q) + "\n", capture_output=True, text=True, timeout=60)
+    if p.returncode not in (0, 3):
+        raise AssertionError((q, p.returncode, p.stderr[:300]))
+    return [p.returncode, answer(json.loads(p.stdout), root, q)]
+
+
+def warm(old, new, root, other, seed, base, rows, pool):
+    """Compare both the cold and cached answers. Never retry a mismatch."""
     rng = random.Random(seed)
     asked = [q for args in questions(root / "data", root, rng, base, rows, old, False)
              if (q := request(args, root, base, rows))]
-    for _ in range(8):
-        asked += pages(rng, base, rows, f"{1+rng.randrange(rows)//3:032x}")
+    for n in range(8):
+        batch = list(pages(rng, base, rows, f"{1+rng.randrange(rows)//3:032x}"))
+        if n == 0:
+            for q in batch:
+                # Force cursors even on rows which fit the byte budget.
+                if q["operation"]["op"] in ("records", "trace"):
+                    q["budget"]["max_rows"] = 1
+                if diff := different(execute(old, root, q), execute(new, other, q)):
+                    raise AssertionError((seed, "exec", q, diff))
+        asked += [q for q in batch if n == 0 or q["operation"]["op"] != "plan"]
     with resident(root, old) as left, resident(other, new) as right:
         for turn in range(2):
             for q in asked:
-                # The digits of a duration can decide if one more row fits.
-                for _ in range(4):
-                    before, after = steady(ask(left, q)), steady(ask(right, q))
-                    if "data" not in before:
-                        raise AssertionError((seed, "resident", q, before))
-                    if not (diff := different(before, after)):
-                        break
-                if diff:
+                pending = pool.submit(ask, right, q)
+                before = answer(ask(left, q), root, q)
+                after = answer(pending.result(), other, q)
+                if diff := different(before, after):
                     raise AssertionError((seed, "resident", turn, q, diff))
 
 
@@ -442,6 +668,23 @@ def content(value):
     return STORE.sub("data", value) if isinstance(value, str) else value
 
 
+def column_damage(binary, root, base, rows, seed, rng):
+    store = root / "data"
+    # Replay the same questions (including plan file contents)
+    # against the same reader and path, even if both builds
+    # would agree on an incorrect complete answer.
+    def queries():
+        return questions(store, root, random.Random(seed), base, rows, binary, False)
+    clean = []
+    for args in queries():
+        result = read(binary, args)
+        check_clean(args, result, seed)
+        clean.append(result)
+    with damage(store, rng):
+        for args, result in zip(queries(), clean, strict=True):
+            check_damage(result, read(binary, args), (seed, binary, args))
+
+
 def cycle(old, new, seed):
     rng = random.Random(seed)
     base = (int(time.time())-3600)*1000
@@ -450,7 +693,7 @@ def cycle(old, new, seed):
     special = ["", "span_id", "", "event_name", "", "service", "", "legacy.code", "span_id",
                "legacy.id"][seed % 10]
     numbers = seed % 2 == 0
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=1) as pool:
         root = Path(folder)
         external = os.environ.get("STORE")
         own = os.environ.get("OWN") == "1" and not external
@@ -463,8 +706,9 @@ def cycle(old, new, seed):
         data = Path(external).resolve(strict=True) if external else root / "data"
         if external and not any((data/s).is_dir() for s in ("logs", "traces", "raw-metrics-v1")):
             raise ValueError("STORE must be a Vela data root")
+        readers = writers if own else [(old, root), (new, root)]
         phases = ["existing"] if external else ["active", "sealed", "mixed", "resealed", "damaged"]
-        for phase in phases[:4 if own else 5]:
+        for phase in phases:
             state = rng.getstate()
             for binary, place in writers:
                 rng.setstate(state)
@@ -474,33 +718,28 @@ def cycle(old, new, seed):
                     seal(binary, place)
                 elif phase == "mixed":
                     ingest(binary, place, rng, base, size, 200, special, numbers)
-            if phase == "damaged":
-                shutil.copytree(data, root / "clean")
-                damage(data, rng)
-            # Include the new samples and trace IDs after reopening the store.
             rows = size + 200 if phase in ("mixed", "resealed", "damaged") else size
+            if phase == "mixed":
+                for binary, place in readers:
+                    metric_damage(binary, place / "data", base, rows, seed)
+            if phase == "damaged":
+                for binary, place in readers:
+                    column_damage(binary, place, base, rows, seed, rng)
+                continue
             for args in questions(data, root, rng, base, rows, old, external):
-                before = read(old, args)
+                pending = pool.submit(read, old, args)
                 if own:
                     moved = [writers[1][1] / a.relative_to(root) if isinstance(a, Path)
                              and a.is_relative_to(data) else a for a in args]
-                    before, after = content(before), content(read(new, moved))
+                    after = content(read(new, moved))
+                    before = content(pending.result())
                 else:
                     after = read(new, args)
-                # Random windows can be empty, start before all samples or have
-                # one sample, plans meet missing values and numbers, and scans reach
-                # a limit. The quality of both answers is compared below.
-                silent = args[0] != "trace" and before[0] == 3
-                if not external and phase != "damaged" and before[0] != 0 and not silent:
-                    raise AssertionError((seed, phase, args, before[1].get("reasons")))
+                    before = pending.result()
+                if not external:
+                    check_clean(args, before, seed)
+                    model(args, before[1], rows, base, phase in ("mixed", "resealed"))
                 diff = different(list(before), list(after))
-                if diff and phase == "damaged" and before[0] == 3:
-                    # NEW did not need the damaged column. Then its answer has
-                    # to be the one from before the damage.
-                    moved = [root / "clean" / a.relative_to(data) if isinstance(a, Path)
-                             and a.is_relative_to(data) else a for a in args]
-                    clean = json.dumps(read(old, moved)).replace(f"{root}/clean", str(data))
-                    diff = different(json.loads(clean), list(after))
                 if diff:
                     plan = (root / "plan.json").read_text() if args[0] == "plan" else ""
                     raise AssertionError((seed, phase, args, plan, diff))
@@ -510,7 +749,7 @@ def cycle(old, new, seed):
                     place = Path(folder) / ("copy-" + phase)
                     place.mkdir()
                     shutil.copytree(data, place / "data", copy_function=shutil.copy2)
-                warm(old, new, root, place, seed, base, rows)
+                warm(old, new, root, place, seed, base, rows, pool)
 
 
 def main(old, new, seed, minutes):

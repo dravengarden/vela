@@ -4,7 +4,7 @@ use super::{Rng, pace};
 use serde_json::{Value, json};
 use std::{fs, ops::Range, path::Path, sync::Arc};
 use vela_core::{Coverage, Definition, Filter, LocalSink, LogRecord, QuerySpec};
-use vela_fs::{LogFsStore, compute::filtered_scan, query_dir_report};
+use vela_fs::{AggregateSpec, LogFsStore, aggregate_dir, compute::filtered_scan, query_dir_report};
 
 /// Hexadecimal parts are stored as bytes, and comparisons read them there.
 fn key(i: u64) -> String {
@@ -25,6 +25,14 @@ fn fixture(dir: &Path) {
             "user":format!("user-{i:08}"),"order":format!("order-{i:08}"),
             "session":format!("session-{i:08}"),"path":format!("/item/{i:08}")
         });
+        // The repeated hot value keeps raw byte planes cheaper than deltas.
+        let district = if i % 2 == 0 { 0 } else { i * 193 % 401 };
+        attrs["district"] = format!("district-{district}").into();
+        attrs[format!("detail_{}", i % 8)] = if i % 11 == 0 {
+            (i % 3 == 0).into()
+        } else {
+            format!("district-{district}").into()
+        };
         if i % 3 == 1 {
             attrs["optional"] = Value::Null;
         }
@@ -34,6 +42,7 @@ fn fixture(dir: &Path) {
         let row = LogRecord {
             received_unix_nano: now * 1_000_000 + i,
             event_name: (i % 2 == 0).then(|| "otel.span".into()),
+            severity_number: Some(if i % 3 == 0 { 17 } else { 9 }),
             body: Some(if i % 1000 == 0 {
                 "needle".into()
             } else {
@@ -81,6 +90,15 @@ fn answers(dir: &Path, plans: &[vela_compute::PhysicalPlan]) -> Vec<Option<Value
                 .map(|o| json!(o)),
         );
     }
+    let sparse = QuerySpec {
+        filter: Some(
+            Filter::parse(
+                "attributes.attempt = 11 or attributes.attempt = 819 or attributes.attempt = 4299",
+            )
+            .unwrap(),
+        ),
+        ..QuerySpec::default()
+    };
     for spec in [
         QuerySpec {
             contains: Some("needle".into()),
@@ -88,6 +106,13 @@ fn answers(dir: &Path, plans: &[vela_compute::PhysicalPlan]) -> Vec<Option<Value
         },
         QuerySpec {
             filter: Some(Filter::parse(&format!("trace_id = \"{:032x}\"", 14)).unwrap()),
+            ..QuerySpec::default()
+        },
+        sparse.clone(),
+        QuerySpec {
+            filter: Some(
+                Filter::parse("exists attributes.detail_3 and attributes.attempt < 32").unwrap(),
+            ),
             ..QuerySpec::default()
         },
     ] {
@@ -98,6 +123,19 @@ fn answers(dir: &Path, plans: &[vela_compute::PhysicalPlan]) -> Vec<Option<Value
                 .map(|r| json!([r.records, r.truncated])),
         );
     }
+    let spec = AggregateSpec {
+        filter: sparse,
+        group_by: vec!["district".into()],
+        metric_field: Some("attempt".into()),
+        top: 10,
+        ..AggregateSpec::default()
+    };
+    result.push(
+        aggregate_dir(dir, &spec)
+            .ok()
+            .filter(|r| r.coverage == Coverage::Complete)
+            .map(|r| json!(r)),
+    );
     result
 }
 
@@ -144,6 +182,7 @@ struct Chunk {
     entry: Range<usize>,
     decoded: usize,
     name: String,
+    block: usize,
 }
 
 fn directory(footer: &[u8]) -> Vec<Chunk> {
@@ -194,6 +233,7 @@ fn directory(footer: &[u8]) -> Vec<Chunk> {
                 entry: start..footer.len() - input.0.len(),
                 decoded,
                 name: String::new(),
+                block: b,
             });
             at = end;
         }
@@ -203,7 +243,12 @@ fn directory(footer: &[u8]) -> Vec<Chunk> {
             let name = if part == 23 {
                 names[input.number()].clone()
             } else {
-                format!("part-{part}")
+                match part {
+                    12 => "Body".into(),
+                    13 => "SevereBody".into(),
+                    22 => "Rest".into(),
+                    _ => format!("part-{part}"),
+                }
             };
             for mut c in chunks.by_ref().take(input.number()) {
                 c.name.clone_from(&name);
@@ -239,7 +284,31 @@ pub(super) fn exercise(root: &Path, rng: &mut Rng, rounds: usize, seed: u64) {
             .max_by_key(|c| c.bytes.len())
             .unwrap_or_else(|| panic!("chunk of {name}"))
     };
-    let targets = [target("request_id", true), target("key", false)];
+    let largest = |name: &str, block| {
+        chunks
+            .iter()
+            .filter(|c| c.block == block && c.name == name)
+            .max_by_key(|c| c.decoded.max(c.bytes.len()))
+            .unwrap()
+    };
+    // The first 4096 lines include an epoch and a resource definition.
+    let code_streams: Vec<_> = chunks
+        .iter()
+        .filter(|c| c.block == 0 && c.name == "district" && c.decoded.max(c.bytes.len()) == 4094)
+        .collect();
+    assert_eq!(code_streams.len(), 2);
+    // Every listed answer must notice the short stream, even when its CRC
+    // and both outer digests have been recomputed.
+    let targets: [(&Chunk, &[usize]); 8] = [
+        (target("request_id", true), &[0, 1]),
+        (target("key", false), &[3, 4]),
+        (largest("Rest", 0), &[7, 8]),
+        (largest("Body", 0), &[5, 7]),
+        (largest("SevereBody", 0), &[5, 7]),
+        (code_streams[0], &[7, 9]),
+        (code_streams[1], &[7, 9]),
+        (largest("Rest", 1), &[7]),
+    ];
     let plans = plans();
     let clean = answers(&dir, &plans);
     assert!(clean.iter().all(Option::is_some));
@@ -254,13 +323,18 @@ pub(super) fn exercise(root: &Path, rng: &mut Rng, rounds: usize, seed: u64) {
     assert_ne!(clean[3], clean[4]);
     assert_eq!(clean[5].as_ref().unwrap()[0].as_array().unwrap().len(), 4);
     assert_eq!(clean[6].as_ref().unwrap()[0].as_array().unwrap().len(), 3);
+    assert_eq!(clean[7].as_ref().unwrap()[0].as_array().unwrap().len(), 3);
+    assert_eq!(clean[8].as_ref().unwrap()[0].as_array().unwrap().len(), 4);
+    assert_eq!(clean[9].as_ref().unwrap()["matched_records"], 3);
     let check = |label: &str| {
-        for (n, out) in answers(&dir, &plans).iter().enumerate() {
+        let outputs = answers(&dir, &plans);
+        for (n, out) in outputs.iter().enumerate() {
             assert!(
                 out.is_none() || out == &clean[n],
                 "changed complete query={n} seed={seed} damage={label}"
             );
         }
+        outputs
     };
     for file in [&path, &index] {
         let bytes = fs::read(file).unwrap();
@@ -276,11 +350,15 @@ pub(super) fn exercise(root: &Path, rng: &mut Rng, rounds: usize, seed: u64) {
         fs::write(&path, bytes).unwrap();
         check(&format!("offset={at}"));
     }
-    for chunk in targets.into_iter().chain(chunks.iter().take(if rounds > 2 {
-        chunks.len()
-    } else {
-        rounds
-    })) {
+    for chunk in targets
+        .iter()
+        .map(|t| t.0)
+        .chain(
+            chunks
+                .iter()
+                .take(if rounds > 2 { chunks.len() } else { rounds }),
+        )
+    {
         let mut bytes = original.clone();
         let at = chunk.bytes.start + rng.index(chunk.bytes.len());
         bytes[at] ^= 1;
@@ -288,20 +366,26 @@ pub(super) fn exercise(root: &Path, rng: &mut Rng, rounds: usize, seed: u64) {
         check(&format!("{} offset={at}", chunk.name));
     }
     #[cfg(target_os = "linux")]
-    for (n, repair) in [(0, false), (0, true), (1, false), (1, true)] {
-        let target = targets[n];
-        let sidecar = fs::read(&index).unwrap();
-        repack::write(&path, &original, offset, &footer, target, repair);
-        check(&format!(
-            "short {} stream, CRC repaired={repair}",
-            target.name
-        ));
-        let out = answers(&dir, &plans);
-        // A separate column remains readable through the new footer.
-        assert_eq!(out[2], clean[2]);
-        assert!(out[3 * n].is_none());
-        assert!(out[3 * n + 1].is_none());
-        fs::write(&index, sidecar).unwrap();
+    for (target, affected) in targets {
+        for repair in [false, true] {
+            let sidecar = fs::read(&index).unwrap();
+            repack::write(&path, &original, offset, &footer, target, repair);
+            let out = check(&format!(
+                "short {} stream, CRC repaired={repair}",
+                target.name
+            ));
+            // A separate column remains readable through the new footer.
+            assert_eq!(out[2], clean[2]);
+            for &query in affected {
+                assert!(
+                    out[query].is_none(),
+                    "missed {} block={} query={query} repair={repair}",
+                    target.name,
+                    target.block
+                );
+            }
+            fs::write(&index, sidecar).unwrap();
+        }
     }
     fs::write(&path, &original).unwrap();
     assert_eq!(answers(&dir, &plans), clean);

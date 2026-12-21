@@ -45,6 +45,13 @@ archive builder normalizes archive metadata; `tests/release/archive.sh`
 verifies byte stability when input mtimes change. Do not generalize these
 proofs to native executables.
 
+For reader compatibility, `just correctness-compare` compares cold CLI,
+`vela exec` and resident answers. With `OWN=1` each build writes its own
+store. For damaged inputs each reader must reproduce its clean answer or
+report partial or unavailable coverage. The Rust damage test also checks
+short column streams with repaired checksums on Linux.
+
+- Verified-by: `check:check-rust`
 - Verified-by: `check:release-tooling-check`
 
 ### req-b20036: Public artifact hygiene

@@ -506,6 +506,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_columns_with_a_shared_row_tail_use_general() {
+        let series = ["a", "b"].map(|name| {
+            let mut s = crate::raw::tests::point(10).series;
+            Arc::make_mut(&mut s).name = name.into();
+            s
+        });
+        let input = || {
+            let mut parts = vec![];
+            for at in [10, 20, 30] {
+                for s in &series {
+                    let sequence = parts.len() as u64 + 1;
+                    if at == 30 {
+                        let mut sample = crate::raw::tests::point(at);
+                        sample.series = s.clone();
+                        parts.push(Part::Rows(vec![Record { sequence, sample }]));
+                    } else {
+                        let mut numbers = Numbers::new(s.clone(), 1);
+                        numbers.push(at, 0, Reading::Double((at as f64).to_bits()));
+                        parts.push(Part::Numbers {
+                            sequences: [sequence; 2],
+                            numbers,
+                        });
+                    }
+                }
+            }
+            Segments(parts)
+        };
+        let columns = |data: Vec<SeriesData>| {
+            data.into_iter()
+                .map(|row| {
+                    let SeriesData::Numbers(n) = row else {
+                        panic!("expected numbers")
+                    };
+                    let starts: Vec<_> = (0..n.len()).map(|i| n.start_ns.at(i)).collect();
+                    (n.series, n.at_ns, starts, n.values)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(input().aligned_width(), None);
+        let expected = columns(input().general());
+        assert_eq!(expected.len(), 2);
+        for threads in [1, 4] {
+            assert_eq!(columns(input().series(threads)), expected);
+        }
+    }
+
+    #[test]
     fn aligned_columns_match_the_general_join() {
         for workers in [1, 4] {
             let mut seed = 139_u64;

@@ -14,16 +14,23 @@ import time
 from common import HOST, RESOURCE, VELA, otlp, query, send, server
 
 
+DAY = 86400 * 10**9
+
+
+def labels(i):
+    return (("lane", str(i % 7)),)
+
+
 def batch(signal, ids, ts):
     if signal == "logs":
-        rows = [otlp.log_record(ts, "info", str(i), ()) for i in ids]
+        rows = [otlp.log_record(ts, "info", str(i), labels(i)) for i in ids]
         return otlp.logs_request([(RESOURCE, rows)])
     if signal == "traces":
-        rows = [otlp.span(i.to_bytes(16), i.to_bytes(8), b"", "probe", 1, ts, ts+1, ())
+        rows = [otlp.span(i.to_bytes(16), i.to_bytes(8), b"", "probe", 1, ts, ts+1, labels(i))
                 for i in ids]
         return otlp.traces_request([(RESOURCE, rows)])
     # A closed partition exercises sealing and merging even on short runs.
-    points = [otlp.number_point(ts - 86400 * 10**9 + i, 0, i, ()) for i in ids]
+    points = [otlp.number_point(ts - DAY + i, 0, i, labels(i)) for i in ids]
     return otlp.metrics_request([(RESOURCE, [otlp.metric("ticket", "", points, False)])])
 
 
@@ -32,10 +39,11 @@ def ingest(port, signal, start, sent, confirmed, ready, stop):
     try:
         for n in range(start, start+4096, 32):
             ids = range(n, n+32)
-            body = batch(signal, ids, time.time_ns())
+            ts = time.time_ns()
+            body = batch(signal, ids, ts)
             if stop.is_set():
                 return
-            sent.update(ids)
+            sent.update(dict.fromkeys(ids, ts))
             send(conn, "/v1/" + signal, body)
             confirmed.update(ids)
             ready.set()
@@ -47,13 +55,68 @@ def ingest(port, signal, start, sent, confirmed, ready, stop):
         conn.close()
 
 
-def verify(root, signal, sent, confirmed):
+def crc_table():
+    table = []
+    for crc in range(256):
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+        table.append(crc)
+    return table
+
+
+CRC = crc_table()
+
+
+def torn_tail(raw):
+    # Independent WAL2 framing check (req-p2b001). SIGKILL can split an
+    # unacknowledged write, even with per-batch sync. Never infer that from
+    # the reader's own coverage report.
+    generation, _ = json.loads((raw / "CURRENT").read_bytes())
+    manifest = json.loads((raw / f"manifest-{generation}").read_bytes())
+    active = manifest.get("active_wal")
+    if not active:
+        return False
+    with (raw / f"wal2-{active['file']}").open("rb") as wal:
+        wal.seek(36)
+        while any(header := wal.read(9)):
+            size = int.from_bytes(header[:4], "little")
+            if not 0 < size <= 32 << 20:
+                return True
+            body = wal.read(size)
+            crc = 0xFFFFFFFF
+            for byte in header[:5] + body:
+                crc = (crc >> 8) ^ CRC[(crc ^ byte) & 255]
+            if len(body) != size or crc ^ 0xFFFFFFFF != int.from_bytes(header[5:], "little"):
+                return True
+    return False
+
+
+def coverage(doc, signal, sync, losses):
+    reasons = sorted(losses) if signal == "metrics" else []
+    expected = ("partial" if reasons else "complete", reasons)
+    if sync == "0s" and (doc["coverage"], sorted(doc.get("reasons", []))) != expected:
+        raise AssertionError((signal, doc["coverage"], doc.get("reasons")))
+
+
+def verify(root, signal, sent, confirmed, sync, losses):
     if signal == "metrics":
         subprocess.run([os.environ["SNAPSHOT"], "--ignored", "--exact", "snapshot"],
                        env=dict(os.environ, VELA_SNAPSHOT=str(root)), check=True,
                        stdout=subprocess.DEVNULL, timeout=30)
         doc = json.loads((root / "snapshot.json").read_text())
+        coverage(doc, signal, sync, losses)
         ids = doc["ids"]
+        # run.py copies both Cargo helpers into the same private directory.
+        helper, = Path(os.environ["SNAPSHOT"]).parent.glob("robust_damage-*")
+        subprocess.run([helper, "--ignored", "--exact", "metric_receipts"],
+                       env=dict(os.environ, VELA_SNAPSHOT=str(root)), check=True,
+                       stdout=subprocess.DEVNULL, timeout=30)
+        doc = json.loads((root / "receipts.json").read_text())
+        if Counter(ids) != Counter(row[-1] for row in doc["records"]):
+            raise AssertionError("inconsistent raw snapshots")
+        for ts, service, attrs, i in doc["records"]:
+            if (ts, service, attrs) != (sent[i] - DAY + int(i), "probe", dict(labels(int(i)))):
+                raise AssertionError(("metric receipt", ts, service, attrs, i))
     else:
         doc = query("query", "--dir", root / "data" / signal / "probe",
                     "--limit", "50000", "--max-bytes", "67108864")
@@ -61,9 +124,21 @@ def verify(root, signal, sent, confirmed):
             raise RuntimeError("unexpected truncation")
         ids = [int(r["msg"]) if signal == "logs" else int(r["trace_id"], 16)
                for r in doc["records"]]
+        for i, row in zip(ids, doc["records"], strict=True):
+            fields = row["fields"]
+            observed = row["ts_ms"], row["service"], fields["lane"], row["msg"]
+            expected = sent[i] // 10**6, "probe", str(i % 7), str(i) if signal == "logs" else "probe"
+            if observed != expected:
+                raise AssertionError((signal, observed, expected))
+            if signal == "traces":
+                span = fields["otel.span"]
+                times = span["start_unix_nano"], span["end_unix_nano"]
+                if times != (str(sent[i]), str(sent[i]+1)) or fields["span_id"] != f"{i:016x}":
+                    raise AssertionError(("span receipt", i, fields))
+    coverage(doc, signal, sync, losses)
     counts = Counter(ids)
     missing = confirmed - counts.keys()
-    extra = counts.keys() - sent
+    extra = counts.keys() - sent.keys()
     duplicates = [i for i, n in counts.items() if n != 1]
     if missing or extra or duplicates:
         raise AssertionError((signal, doc["coverage"], doc.get("reasons"),
@@ -71,7 +146,7 @@ def verify(root, signal, sent, confirmed):
                               "duplicates", duplicates[:5]))
 
 
-def interrupt_compaction(root, rng):
+def interrupt_compaction(root, delay):
     # Opening a WAL can take longer than sealing it. Start the timer at the
     # first block write so even a slow debug build reaches compaction.
     raw = root / "data/raw-metrics-v1"
@@ -80,27 +155,36 @@ def interrupt_compaction(root, rng):
             "--data-dir", root / "data"]
     with subprocess.Popen(args, stdout=subprocess.DEVNULL) as proc:
         try:
+            started = False
             deadline = time.monotonic() + 10
             while proc.poll() is None:
                 if set(raw.glob("*block-*")) - existing:
-                    time.sleep(rng.uniform(0, .008))
+                    started = True
+                    if delay:
+                        time.sleep(delay)
                     break
                 if time.monotonic() >= deadline:
                     raise TimeoutError("no metric compaction")
-                time.sleep(.0005)
+
         finally:
             proc.kill()
-            if proc.wait(timeout=10) not in (0, -9):
+            code = proc.wait(timeout=10)
+            if code not in (0, -9):
                 raise RuntimeError("compaction failed")
+    return int(started and code == -9)
 
 
 def run(seed):
     rng = random.Random(seed)
+    killed = 0
     for sync in ("0s", "1s"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            signals = {s: (set(), set()) for s in ("logs", "traces", "metrics")}
+            signals = {s: ({}, set()) for s in ("logs", "traces", "metrics")}
+            losses = set()
+            raw = root / "data/raw-metrics-v1"
             for turn in range(3):
+                previous = len(signals["metrics"][0])
                 with server(root, sync) as (proc, port), ThreadPoolExecutor(3) as pool:
                     stop = threading.Event()
                     ready = [threading.Event() for _ in signals]
@@ -132,10 +216,25 @@ def run(seed):
                         job.result()
                     if proc.wait(timeout=10) != -9:
                         raise RuntimeError("server exited before SIGKILL")
+                if sync == "0s" and torn_tail(raw):
+                    sent, confirmed = signals["metrics"]
+                    if all(i in confirmed for i in list(sent)[previous:]):
+                        raise AssertionError("torn acknowledged WAL")
+                    losses.add("power_loss_gap")
+                # Cold reads must work before owner recovery touches any file.
+                for signal, ledger in signals.items():
+                    verify(root, signal, *ledger, sync, losses)
                 if turn == 1:
-                    verify(root, "metrics", *signals["metrics"])
-                    interrupt_compaction(root, rng)
+                    killed += interrupt_compaction(root, rng.uniform(0, .008) if killed else 0)
+                    verify(root, "metrics", *signals["metrics"], sync, losses)
                 # SIGKILL preserves the page cache even under grouped sync.
+                # req-b20005: interrupted publication leaves a marker that
+                # must become a specific durable loss on owner recovery.
+                if (raw / "UNCERTAIN").exists():
+                    losses.add("uncertain OTLP loss on recovery")
                 with server(root, sync):
                     for signal, ledger in signals.items():
-                        verify(root, signal, *ledger)
+                        verify(root, signal, *ledger, sync, losses)
+    if not killed:
+        raise AssertionError("no compaction killed after block creation")
+    print(f"seed={seed} compactions killed={killed}", flush=True)

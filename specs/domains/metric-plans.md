@@ -54,6 +54,12 @@ A rate window ending at the last observation gives the same bits and errors
 as evaluating the observations in that window, even with earlier samples of
 another numeric type.
 Count value transitions with `changes` and counter restarts with `resets`.
+Unlike Prometheus float samples, a changed nonzero OTLP start at or
+after the preceding observation proves a restart even without a drop.
+The predecessor rule applies to `resets` and `irate` too. Use the last
+pair for `irate`. Gauge `delta` takes the last minus the first observation
+inside the window without Prometheus edge extrapolation. Use just the
+last pair for `idelta`.
 Use least-squares gauge regression over actual timestamps for
 `predict_linear`, requiring two distinct times. A NaN is the minimum or
 maximum only of nothing but NaN, comes last in `topk` and `bottomk`, and
@@ -92,7 +98,9 @@ unproven completeness and unavailable when no source answers. Preserve
 unaffected windows. `absent` and `absent_over_time` yield 1 only for
 verified empty selections covering all expected targets and relevant
 ticks. A complete scrape can prove disappearance. A stale marker alone,
-push silence or failed scrape cannot. Unknown evidence cannot advance
+push silence or failed scrape cannot. In particular, where Prometheus
+returns 1 for a range containing only a stale push, return no row with
+unverified coverage. Unknown evidence cannot advance
 pending or clearing timers or resolve a firing episode.
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::absence_needs_complete_ticks`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::a_scrape_only_proves_the_absence_of_what_it_could_bring`

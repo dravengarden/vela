@@ -10,9 +10,11 @@ import tempfile
 import time
 from urllib.parse import urlencode
 
-from common import HOST, VELA, RESOURCE, free_port, otlp, query, running, send, server
+from common import HOST, VELA, RESOURCE, free_port, query, running, send, server
+import metrics_otlp as otlp
 
 
+NS = 10**9
 HOUR = 3600
 SINGLE = 'depth{lane="0"}'
 
@@ -39,7 +41,7 @@ def fixture(rng, base):
             if t == base+4*HOUR-60 and lane == 0:
                 # This sample arrives after later timestamps, before sealing.
                 batch = late
-            add(batch, "hits_total", t, value, labels)
+            add(batch, "hits_total", t, float(value), labels)
             add(batch, "depth", t, rng.randint(-90, 90)+lane/8, labels)
             t += 1 if lane == 0 else (rng.randint(4, 18) if rng.random() < .9
                                       else rng.randint(45, 80))
@@ -51,12 +53,45 @@ def fixture(rng, base):
         for le, count in [("1", n), ("2", 4*n), ("+Inf", 5*n)]:
             add(batch, "latency_bucket", base+offset, count, [("le", le)])
 
-    def encode(batch):
-        series = [otlp.metric(name, "", points, name == "hits_total")
-                  for name, points in batch.items()]
-        return otlp.metrics_request([(RESOURCE, series)])
+    boundary = base + 4*HOUR
+    shared_batch = {}
+    for i in range(190):
+        t = boundary - 1300 + 10*i
+        batch = shared_batch if t < boundary else metrics[4]
 
-    return histories, [encode(m) for m in [*metrics[:4], late]], encode(metrics[4])
+        def point(name, value, attrs=(), start=0):
+            batch.setdefault(name, []).append(otlp.number_point(t*NS, start*NS, value, attrs))
+
+        for lane in range(5):
+            attrs = [("lane", str(lane))]
+            if lane % 2:
+                attrs.append(("tag", r'a"b\c'))
+            point("signed", (lane+1)*(i-100), attrs)
+            point("linear_total", (lane+1)*(i+1), attrs, base)
+        # The first sample after restart has both a new start and a drop.
+        point("restart_total", i % 17 + 1, start=t - (i % 17)*10 - 1)
+        # No numeric drop: Vela also recognizes a reset from start_ns alone.
+        point("epoch_total", i+1, start=t - (i % 17)*10 - 1)
+        point("wide", 2**53+i)
+        point("pulse", None if i % 5 == 0 else i)
+        point("increments", i % 7 + 1, start=t-10)
+        for name in ("explicit", "exponential"):
+            batch.setdefault(name, []).append(otlp.histogram(t*NS, base*NS, i+1, name == "exponential"))
+        if t != boundary-30:
+            point("patch", i)
+    # The late point fills a hole in a sealed series. Repeat a sealed
+    # timestamp identically too (Prometheus rejects conflicting duplicates).
+    for offset in (-30, -20):
+        metrics[4]["patch"].append(otlp.number_point((boundary+offset)*NS, 0, 130+offset//10))
+
+    def encode(batch):
+        kinds = {"explicit": 9, "exponential": 10, "increments": 7}
+        return otlp.request(RESOURCE, [
+            otlp.metric(name, points, kinds.get(name, 7 if name.endswith("_total") else 5),
+                        delta=name == "increments")
+            for name, points in batch.items()])
+
+    return histories, [encode(m) for m in [*metrics[:4], shared_batch, late]], encode(metrics[4])
 
 
 def counter(history, end, width, op, prom):
@@ -65,7 +100,7 @@ def counter(history, end, width, op, prom):
     if not points:
         return None
     # Vela includes the bounded predecessor and uses actual elapsed seconds
-    # (docs/query-language.md). The fixture never has a gap longer than 300s.
+    # (specs/domains/metric-plans.md req-p2e002). The fixture never has a gap longer than 300s.
     if not prom:
         points.insert(0, max(p for p in history if p[0] <= left))
     if len(points) < 2:
@@ -103,12 +138,18 @@ def compare(expr, actual, expected):
             # A quantile between values of opposite signs can cancel to almost
             # nothing. What is left is the rounding of inputs below 1000.
             slack = 1e-12 if expr.startswith("quantile(") else 0
-            if math.isclose(actual[key], expected[key], rel_tol=1e-9, abs_tol=slack):
+            # Rate extrapolation, interpolation, variance and averaging
+            # evaluate the same expressions in different floating orders.
+            # Integer inputs, label projections and counts must match exactly.
+            rounded = any(op in expr for op in ("rate(", "increase(", "quantile(", "avg",
+                                                 "stddev_over_time(", "deriv(", "delta("))
+            if math.isclose(actual[key], expected[key],
+                            rel_tol=16*math.ulp(1.) if rounded else 0, abs_tol=slack):
                 continue
         raise AssertionError((expr, key, actual.get(key), expected.get(key)))
 
 
-def check(root, port, expr, steps, stride, model=None):
+def check(root, port, expr, steps, stride, model=None, reference=None):
     doc = query("metrics", "query", "--dir", root / "data", "--expr", expr,
                 "--from", str(steps[0]*1000), "--to", str(steps[-1]*1000),
                 "--step", f"{stride}s")
@@ -134,12 +175,12 @@ def check(root, port, expr, steps, stride, model=None):
             labels = row["labels"]
             if expr == SINGLE:
                 # Prometheus NoTranslation maps service.name to job and
-                # omits the benchmark scope. Verify it before projection.
-                if (labels.pop("__scope__"), labels.pop("__version__")) != ("vela-bench-sota", "1"):
+                # omits the fixture scope. Verify it before projection.
+                if (labels.pop("__scope__"), labels.pop("__version__")) != ("correctness", "1"):
                     raise AssertionError("wrong OTLP scope")
                 labels["job"] = labels.pop("__service__")
             put(vela, labels, step["at_ms"], value)
-    params = urlencode(dict(query=expr, start=steps[0], end=steps[-1], step=stride))
+    params = urlencode(dict(query=reference or expr, start=steps[0], end=steps[-1], step=stride))
     with contextlib.closing(HTTPConnection(HOST, port, timeout=10)) as conn:
         conn.request("GET", "/api/v1/query_range?" + params)
         reply = json.load(conn.getresponse())
@@ -148,6 +189,17 @@ def check(root, port, expr, steps, stride, model=None):
     for row in reply["data"]["result"]:
         for t, value in row["values"]:
             put(prometheus, row["metric"], t*1000, value)
+    if expr == "absent_over_time(pulse[5s])":
+        # req-p2e003: push silence is not evidence of verified absence.
+        expected = {((), t*1000): 1. for t in steps if t % 50 == steps[0] % 50}
+        compare(expr, prometheus, expected)
+        if vela or not silence or any(
+                (step["quality"]["coverage"] == "unverified") != (((), step["at_ms"]) in expected)
+                for step in doc["steps"]):
+            raise AssertionError((expr, doc["coverage"], doc["reasons"], vela))
+        return doc["steps"]
+    if reference and not prometheus:
+        raise AssertionError((reference, "missing reference"))
     if model is None:
         if expr == SINGLE and len(vela) != len(steps):
             raise AssertionError((expr, "missing dense samples"))
@@ -209,6 +261,56 @@ def cases(rng, counters):
         yield expr, None
 
 
+def shared(root, port, boundary, end):
+    # specs/domains/metric-plans.md req-p2e002. A linear counter on this
+    # regular grid gives identical extrapolated and observed increments.
+    # For resets include Vela's predecessor in the Prometheus window.
+    # Gauge delta uses five observed intervals, Prometheus extrapolates six.
+    pairs = [
+        # A numeric drop at exactly the same instants supplies Prometheus
+        # with the reset signal that its float samples lack (req-p2e002).
+        ("sum(resets(epoch_total[60s]))", "sum(resets(restart_total[61s]))"),
+        ("sum by (lane) (resets(restart_total[60s]))", "sum by (lane) (resets(restart_total[61s]))"),
+        ("sum by (lane) (delta(signed[60s]))", "sum by (lane) (delta(signed[60s])) * 5 / 6"),
+        # req-p2e002: integer differences precede float conversion. A
+        # translation by a constant preserves idelta and keeps the Prometheus
+        # input exact. Converting wide to doubles first would give 0 or 2.
+        ("sum(idelta(wide[60s]))", 'sum(idelta(signed{lane="0"}[60s]))'),
+        ("sum(histogram_quantile(0.6, explicit))",
+         "histogram_quantile(0.6, sum by (le) (explicit_bucket))"),
+        ("sum(histogram_count(explicit))", "sum(explicit_count)"),
+        # specs/domains/metrics.md req-b20004: Vela retains deltas. The receiver accumulates them.
+        ("sum(increments)", "sum(idelta(increments[20s]))"),
+    ]
+    # Include the predecessor at -60s and undo just the 1s extrapolation.
+    # At a reset, adding the first value (1) yields one more observed step.
+    pairs.extend([
+        ("sum(rate(restart_total[60s]))", "sum(rate(restart_total[61s]))"),
+        ("sum(increase(restart_total[60s]))", "sum(increase(restart_total[61s])) * 60 / 61"),
+    ])
+    for op in ("rate", "increase"):
+        pairs.append((f"sum by (lane) ({op}(linear_total[60s]))", None))
+    for op in ("changes", "idelta", "deriv", "last_over_time", "present_over_time", "stddev_over_time"):
+        pairs.append((f"sum by (lane) ({op}(signed[60s]))", None))
+    for expr in [
+        'sum by (tag) (signed{lane!="2"})', r'sum by (lane) (signed{tag="a\"b\\c"})',
+        'sum by (lane) (signed{lane=~"1|3"})', 'sum by (lane) (signed{lane!~"[02]"})',
+        "sum(irate(restart_total[60s]))", "sum(pulse)",
+        "sum(histogram_count(exponential))", "sum(histogram_quantile(0.5, exponential))",
+    ]:
+        pairs.append((expr, None))
+    steps = range(boundary-600, end, 10)
+    rows = []
+    for expr, ref in pairs:
+        result = check(root, port, expr, steps, 10, reference=ref)
+        if not any(step["rows"] for step in result):
+            raise AssertionError((expr, "empty comparison"))
+        rows.append(result)
+    rows.append(check(root, port, "absent_over_time(pulse[5s])", steps, 10))
+    rows.append(check(root, port, "absent_over_time(signed[30s])", steps, 10))
+    return rows
+
+
 def run(seed):
     rng = random.Random(seed)
     base = (int(time.time())//86400-1)*86400-2*HOUR
@@ -226,7 +328,7 @@ def run(seed):
         port = free_port()
         args = ["prometheus", f"--config.file={cfg}", f"--storage.tsdb.path={root/'tsdb'}",
                 f"--web.listen-address={HOST}:{port}", "--web.enable-otlp-receiver",
-                "--log.level=error"]
+                "--enable-feature=otlp-deltatocumulative", "--log.level=error"]
 
         def ingest(payloads):
             # Graceful shutdown seals the WAL. Use per-batch sync and
@@ -244,7 +346,7 @@ def run(seed):
             # Visit the late sample at exactly boundary - 60.
             rows.append(check(root, port, expressions[-1][0], range(boundary-600, end, 60), 60))
             rows.append(check(root, port, long, range(base+1800, end, 3*HOUR), 3*HOUR))
-            return rows
+            return rows + shared(root, port, boundary, end)
 
         with running(args, port, "/-/ready"):
             ingest(batches)
@@ -258,11 +360,16 @@ def run(seed):
             if len(list(raw.glob("block-*"))) < 2 or any(raw.glob("wal2-*")):
                 raise AssertionError("expected multiple compacted blocks")
             sealed = read(boundary)
+            patch = ("sum(patch)", "sum(count_over_time(patch[60s]))")
+            for expr in patch:
+                check(root, port, expr, range(boundary-60, boundary, 10), 10)
             ingest([tail])
             if not any(raw.glob("wal2-*")) or not any(raw.glob("block-*")):
                 raise AssertionError("missing mixed WAL and blocks")
             mixed = read(boundary+600)
-            for (expr, _), a, b, c in zip([*expressions, (long, None)], before, sealed, mixed, strict=True):
+            for expr in patch:
+                check(root, port, expr, range(boundary-60, boundary+600, 10), 10)
+            for expr, (a, b, c) in enumerate(zip(before, sealed, mixed, strict=True)):
                 # Compare the same prefix exactly, including quality and order.
                 for phase, rows in [("sealed", b), ("mixed", c)]:
                     prefix = [s for s in rows if s["at_ms"] < boundary*1000]

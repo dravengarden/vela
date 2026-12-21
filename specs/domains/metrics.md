@@ -43,7 +43,11 @@ retention.
 ### req-b20004: Collector metric ingest
 
 Store admitted OTLP gauges, delta and cumulative sums and both histogram
-kinds as individual raw samples. Retain start, event and receive times,
+kinds as individual raw samples. Unlike a Prometheus OTLP receiver with
+delta-to-cumulative conversion enabled, return the original interval
+value of a delta sum. Keep explicit histograms as distributions even
+when the corresponding Prometheus series are classic buckets.
+Retain start, event and receive times,
 monotonicity, temporality, flags and exact signed `i64` or double type.
 Reject expired samples before allocation, future skew over five minutes
 and fan-out beyond 128 service/time partitions per request. Preserve
@@ -184,6 +188,8 @@ by position after checking identity and strict order of the boundary keys.
 Serial and parallel joins preserve the order and values of the general join.
 - Verified-by: `test:rust/crates/vela-fs/src/raw/block.rs::sparse_words_match_individual_sequence_checks`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/segments.rs::aligned_columns_match_the_general_join`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/segments.rs::repeated_columns_with_a_shared_row_tail_use_general`
+- Verified-by: `test:tests/correctness/metrics_damage.rs::discontiguous_histogram_groups`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/block/canonical.rs::parts_are_those_of_a_parsed_canonical_text`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/block/canonical.rs::borrowed_labels_agree_with_parsed_filters_and_posting_bytes`
 

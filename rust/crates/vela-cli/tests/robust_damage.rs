@@ -1,6 +1,8 @@
 //! Mutate one input at a time. Compare whole answers, including record order.
 #[path = "../../../../tests/correctness/columns.rs"]
 mod columns;
+#[path = "../../../../tests/correctness/metrics_damage.rs"]
+mod metrics_damage;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -248,6 +250,7 @@ fn sweep(root: &Path, seed: u64, rounds: usize) {
                 assert!(!steps[0]["rows"].as_array().unwrap().is_empty(), "{expr}");
                 queries.push((expr, expected));
             }
+            metrics_damage::numbers(root, &clean, &queries);
         }
         for name in names {
             let mut paths: Vec<_> = fs::read_dir(&dir)
@@ -372,4 +375,30 @@ fn damaged_inputs() {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+#[ignore = "invoked by durability.py on its private store"]
+fn metric_receipts() {
+    let root = PathBuf::from(env::var_os("VELA_SNAPSHOT").unwrap());
+    let snap = raw::read_raw(&root.join("data"), 0, u64::MAX);
+    let mut rows = Vec::new();
+    for record in snap.records {
+        let s = record.sample;
+        assert_eq!(&*s.series.name, "ticket");
+        assert_eq!(s.series.kind, Kind::Gauge);
+        assert!(s.explicit_time);
+        let SampleValue::Double(bits) = s.value else {
+            panic!("wrong ticket type")
+        };
+        rows.push((
+            s.event_ns,
+            s.series.service.clone(),
+            s.series.labels.clone(),
+            f64::from_bits(bits),
+        ));
+    }
+    let doc =
+        serde_json::json!({"records": rows, "coverage": snap.coverage, "reasons": snap.reasons});
+    fs::write(root.join("receipts.json"), doc.to_string()).unwrap();
 }

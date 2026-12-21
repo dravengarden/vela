@@ -47,7 +47,7 @@ httpdate = "1"
 sha2.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
-mimalloc = { version = "0.1" }
+mimalloc = { version = "0.1", features = ["override"] }
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "musl"))'.dependencies]
 vela-observability-mem.workspace = true

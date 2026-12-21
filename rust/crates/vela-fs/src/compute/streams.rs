@@ -348,7 +348,7 @@ pub(super) fn reduce(
             |pool| {
                 let opened = discover(&mut |dir| all.with(dir, pool))?;
                 all.release(pool);
-                let _ = pool.finish(&mut |partial| all.accept(partial));
+                let _ = pool.drain(&mut |partial| all.accept(partial));
                 Ok::<_, FsError>(opened)
             },
         )?

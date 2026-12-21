@@ -233,7 +233,9 @@ Compute execution supports configurable performance ceilings in `vela.toml`
 - The adaptive pool counts the caller toward `max_threads`. Reuse idle
   helper threads without sharing query state or increasing the window of
   pending results. Each scope waits for its helpers even on early exit or
-  panic. Counted groups retain first-occurrence order and enforce admission
+  panic. When a scan declares its final batch, helpers retire as soon as
+  the queue is empty. Intermediate flushes keep helpers available for
+  further submissions. Counted groups retain first-occurrence order and enforce admission
   until every possible code has appeared. Subsequent rows can then update
   counts directly.
 - The collector and storage engine may release unused pages at the

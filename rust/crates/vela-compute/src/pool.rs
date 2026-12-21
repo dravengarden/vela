@@ -78,6 +78,7 @@ struct State<U, T> {
     idle: usize,
     /// Threads that have not taken a unit yet.
     starting: usize,
+    draining: bool,
     closed: bool,
     failed: bool,
 }
@@ -165,6 +166,9 @@ impl<U, T> Shared<'_, U, T> {
                 if std::mem::take(&mut first) {
                     state.starting -= 1;
                 }
+                if state.draining {
+                    break;
+                }
                 state.idle += 1;
                 state = self
                     .todo
@@ -194,6 +198,7 @@ pub fn with_pool<U: Send, T: Send, S, R>(
             done: BTreeMap::new(),
             idle: 0,
             starting: 0,
+            draining: false,
             closed: false,
             failed: false,
         }),
@@ -310,6 +315,16 @@ impl<U, T> Pool<'_, U, T> {
         }
     }
 
+    /// Accept the final results. Helpers can retire as soon as the queue
+    /// empties, instead of parking just to be woken again for the join.
+    pub fn drain(&mut self, accept: &mut dyn FnMut(T) -> ControlFlow<()>) -> ControlFlow<()> {
+        if self.threads > 1 || self.head < self.next {
+            self.shared.lock().draining = true;
+            self.shared.todo.notify_all();
+        }
+        self.finish(accept)
+    }
+
     /// Accept the results of all units so far.
     pub fn finish(&mut self, accept: &mut dyn FnMut(T) -> ControlFlow<()>) -> ControlFlow<()> {
         (self.more, self.expected) = (false, 0);
@@ -394,6 +409,44 @@ mod tests {
             assert_eq!(seen, (0..1000).step_by(2).collect::<Vec<_>>());
             assert!(most.load(SeqCst) <= 7);
         }
+    }
+
+    #[test]
+    fn draining_finishes_queued_units_and_releases_idle_helpers() {
+        struct Local(std::sync::mpsc::Sender<()>);
+        impl Drop for Local {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let (done, retired) = std::sync::mpsc::channel();
+        let completed = AtomicUsize::new(0);
+        let mut results = Vec::new();
+        with_pool(
+            3,
+            64,
+            &Speed::new(1 << 30),
+            || Local(done.clone()),
+            |_, n| {
+                completed.fetch_add(1, SeqCst);
+                n * 2
+            },
+            |pool| {
+                let mut accept = |n| {
+                    results.push(n);
+                    ControlFlow::Continue(())
+                };
+                for i in 0..40 {
+                    assert!(pool.push(1024, i, &mut accept).is_continue());
+                }
+                assert!(pool.drain(&mut accept).is_continue());
+                // The caller still owns its local state. A helper has
+                // released its own without waiting for the scope to end.
+                retired.recv_timeout(Duration::from_secs(5)).unwrap();
+            },
+        );
+        assert_eq!(completed.load(SeqCst), 40);
+        assert_eq!(results, (0..80).step_by(2).collect::<Vec<_>>());
     }
 
     #[test]

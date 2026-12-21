@@ -514,7 +514,7 @@ pub(crate) fn projected<T: Send, V: Visit<T>>(
                 }
                 scan.file(pool, file)?;
             }
-            pool.finish(&mut |found| scan.accept(found))
+            pool.drain(&mut |found| scan.accept(found))
         },
     );
     Gaps {

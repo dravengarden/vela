@@ -91,7 +91,10 @@ GID) are authorized when configured, and unauthorized or unverifiable peers
 are rejected immediately. Query work runs on a dedicated bounded worker pool
 (`query_max_concurrent`, isolated from OTLP ingest) enforcing
 `ReadAdmissionPolicy`, per-line size caps (`MAX_EXEC_REQUEST_BYTES`), and
-clean shutdown draining. Offline lock-free CLI diagnostics remain fully
+clean shutdown draining. A worker may attempt one nonblocking write of
+the encoded response and newline. The connection task sends any remaining
+bytes asynchronously after the worker releases its query slot.
+Offline lock-free CLI diagnostics remain fully
 supported when `vela serve` is stopped or `query_socket` is unconfigured.
 
 The compact JSON sent by a leaf is the byte sequence admitted by the

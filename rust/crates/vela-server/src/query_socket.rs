@@ -365,21 +365,48 @@ pub(crate) async fn serve_query_connection(
         let ctx = Arc::clone(&state.leaf_ctx);
         let req_line = trimmed.to_owned();
         let outcome = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _req_guard = req_guard;
-            match execute_exec_encoded(&req_line, &ctx) {
+            use std::io::IoSlice;
+            let line = match execute_exec_encoded(&req_line, &ctx) {
                 Ok((_, line)) => line,
                 Err(err) => serde_json::json!({"error": err.to_string()}).to_string(),
-            }
+            };
+            drop((permit, req_guard));
+            // A small answer usually fits in the socket immediately. Avoid
+            // putting another scheduler wake on the response path. Never
+            // wait for a slow peer on a blocking worker or with a permit.
+            let sent =
+                writer.try_write_vectored(&[IoSlice::new(line.as_bytes()), IoSlice::new(b"\n")]);
+            (writer, line, sent)
         })
         .await;
-        let Ok(response_line) = outcome else {
+        let Ok((returned, line, sent)) = outcome else {
             break;
         };
-        if write_line(&mut writer, &response_line).await.is_err() {
+        writer = returned;
+        if finish_response(&mut writer, &line, sent).await.is_err() {
             break;
         }
     }
+}
+
+/// The first write can stop inside a UTF-8 code point. Resume by byte
+/// offset, including the trailing newline exactly once.
+#[cfg(unix)]
+async fn finish_response<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    line: &str,
+    sent: std::io::Result<usize>,
+) -> std::io::Result<()> {
+    let at = match sent {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+        Err(e) => return Err(e),
+    };
+    if at <= line.len() {
+        writer.write_all(&line.as_bytes()[at..]).await?;
+        writer.write_all(b"\n").await?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -395,6 +422,38 @@ async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_writes_match_the_async_response() {
+        use std::io::ErrorKind::{BrokenPipe, WouldBlock};
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let answer = r#"{"value":"café"}"#;
+                let mut reference = Vec::new();
+                write_line(&mut reference, answer).await.unwrap();
+                let line = format!("{answer}\n");
+                for n in 0..=line.len() {
+                    let mut bytes = line.as_bytes()[..n].to_vec();
+                    finish_response(&mut bytes, answer, Ok(n)).await.unwrap();
+                    assert_eq!(bytes, reference);
+                }
+                let mut bytes = Vec::new();
+                finish_response(&mut bytes, answer, Err(WouldBlock.into()))
+                    .await
+                    .unwrap();
+                assert_eq!(bytes, reference);
+                assert_eq!(
+                    finish_response(&mut bytes, answer, Err(BrokenPipe.into()))
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    BrokenPipe
+                );
+                assert_eq!(bytes, reference);
+            });
+    }
 
     #[test]
     fn peer_cred_authorization_enforces_uid_and_optional_group() {

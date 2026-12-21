@@ -571,6 +571,17 @@ fn read_codes(input: &mut Source<'_>, count: usize, size: usize) -> io::Result<V
         }
         return Ok(codes);
     }
+    if let Some(codes) = input.packed_codes(count)? {
+        if codes
+            .iter()
+            .copied()
+            .max()
+            .is_some_and(|most| most as usize >= size)
+        {
+            return Err(damaged());
+        }
+        return Ok(codes);
+    }
     let codes = read_numbers(input, count, None)?;
     if codes.iter().any(|&code| code >= size as u64) {
         return Err(damaged());
@@ -1059,6 +1070,44 @@ mod tests {
             assert_eq!(back.get(row), text.as_slice(), "row {row}");
         }
         streams.iter().map(Vec::len).sum()
+    }
+
+    #[test]
+    fn packed_codes_match_wide_numbers_including_short_tails() {
+        for width in 1..=8 {
+            let size = 1 << width;
+            for count in 1..100 {
+                let values: Vec<_> = (0..count).map(|i| ((i * 73 + 5) % size) as u64).collect();
+                let mut out = Sink::default();
+                out.main.extend([0, 0, width]);
+                let mut bytes = vec![0; (count * width as usize).div_ceil(8)];
+                for (i, n) in values.iter().enumerate() {
+                    for j in 0..width as usize {
+                        let bit = i * width as usize + j;
+                        bytes[bit / 8] |= (((n >> j) & 1) as u8) << (bit % 8);
+                    }
+                }
+                out.blob(bytes);
+                let mut streams = out.into_streams();
+                let read = |streams: &[Vec<u8>], size| {
+                    let mut input = Source::new(streams)?;
+                    let result = read_codes(&mut input, count, size)?;
+                    input.finish()?;
+                    io::Result::Ok(result)
+                };
+                let wide = read_numbers(&mut Source::new(&streams).unwrap(), count, None).unwrap();
+                assert!(
+                    read(&streams, size)
+                        .unwrap()
+                        .into_iter()
+                        .map(u64::from)
+                        .eq(wide)
+                );
+                assert!(read(&streams, *values.iter().max().unwrap() as usize).is_err());
+                streams.last_mut().unwrap().pop();
+                assert!(read(&streams, size).is_err());
+            }
+        }
     }
 
     #[test]

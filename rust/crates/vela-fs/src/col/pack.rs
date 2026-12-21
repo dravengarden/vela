@@ -85,6 +85,37 @@ impl<'a> Source<'a> {
     pub(super) fn has_small_planes(&self) -> bool {
         matches!(self.main, [PLANES, 0, 1..=16, ..])
     }
+    /// Untransformed codes starting at zero. Eight consecutive codes
+    /// occupy exactly width bytes, with no inter-group bit offset.
+    pub(super) fn packed_codes(&mut self, count: usize) -> io::Result<Option<Vec<u32>>> {
+        let [0, 0, width @ 1..=8, ..] = self.main else {
+            return Ok(None);
+        };
+        let width = usize::from(*width);
+        self.bytes(3)?;
+        self.charge(count.checked_mul(8).ok_or_else(damaged)?)?;
+        let bytes = self.blob()?;
+        if bytes.len() != (count * width).div_ceil(8) {
+            return Err(damaged());
+        }
+        let mask = (1_u64 << width) - 1;
+        let mut codes = Vec::with_capacity(count);
+        let mut rest = bytes;
+        while codes.len() + 8 <= count && rest.len() >= 8 {
+            let word = u64::from_le_bytes(*rest.first_chunk().unwrap());
+            codes.extend((0..8).map(|i| ((word >> (i * width)) & mask) as u32));
+            rest = &rest[width..];
+        }
+        for i in codes.len()..count {
+            let bit = i * width;
+            let mut pair = [bytes[bit / 8], 0];
+            if bit % 8 + width > 8 {
+                pair[1] = bytes[bit / 8 + 1];
+            }
+            codes.push((u64::from(u16::from_le_bytes(pair)) >> (bit % 8) & mask) as u32);
+        }
+        Ok(Some(codes))
+    }
     pub(super) fn peek(&self) -> io::Result<u8> {
         self.main.first().copied().ok_or_else(damaged)
     }

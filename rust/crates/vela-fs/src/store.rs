@@ -52,16 +52,9 @@ pub(crate) fn generate_writer_epoch() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     let mut rand_bytes = [0u8; 16];
-    #[cfg(target_os = "linux")]
-    {
-        let _ = unsafe {
-            libc::getrandom(
-                rand_bytes.as_mut_ptr().cast::<libc::c_void>(),
-                rand_bytes.len(),
-                0,
-            )
-        };
-    }
+    // The `getrandom` crate issues the syscall itself. `libc::getrandom` resolves to
+    // address 0 in static musl builds, where only std's weak reference names it.
+    let _ = getrandom::getrandom(&mut rand_bytes);
     let r0 = u64::from_le_bytes(rand_bytes[..8].try_into().expect("8 bytes"));
     let r1 = u64::from_le_bytes(rand_bytes[8..16].try_into().expect("8 bytes"));
     let mix = |mut x: u64| -> u64 {

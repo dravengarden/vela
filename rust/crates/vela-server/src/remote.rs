@@ -1197,51 +1197,9 @@ fn value_to_scalar(v: &serde_json::Value) -> Option<ScalarAttr> {
 }
 
 fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut filled = 0_usize;
-        while filled < buf.len() {
-            let ret = unsafe {
-                libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0)
-            };
-            if ret < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(format!("getrandom failed: {err}"));
-            }
-            if ret == 0 {
-                return Err("getrandom returned 0 bytes".into());
-            }
-            filled += ret as usize;
-        }
-        Ok(())
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        unsafe {
-            libc::arc4random_buf(buf.as_mut_ptr().cast(), buf.len());
-        }
-        Ok(())
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    {
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(buf))
-            .map_err(|e| format!("OS CSPRNG unavailable: {e}"))
-    }
+    // The `getrandom` crate issues the syscall itself. `libc::getrandom` resolves to
+    // address 0 in static musl builds, where only std's weak reference names it.
+    getrandom::getrandom(buf).map_err(|e| format!("OS CSPRNG unavailable: {e}"))
 }
 
 /// Generate a globally unique `UUIDv4` delivery/event identifier strictly from OS CSPRNG (#39).

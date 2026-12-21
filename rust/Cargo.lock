@@ -1370,6 +1370,7 @@ version = "0.3.0"
 dependencies = [
  "bytes",
  "flate2",
+ "getrandom 0.2.17",
  "hmac",
  "http",
  "http-body-util",

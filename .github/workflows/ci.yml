@@ -62,6 +62,15 @@ jobs:
       - name: Build and verify the release archive
         run: nix build .#checks.x86_64-linux.release -L
 
+      # The build sandbox cannot host `vela serve` (see flake.nix), so the write
+      # path of the static binary is exercised here.
+      - name: Write through the static release binary
+        run: |
+          out=$(nix build .#release --print-out-paths --no-link)
+          work=$(mktemp -d -p "$RUNNER_TEMP")
+          tar -xzf "$out"/vela-*.tar.gz -C "$work"
+          TMPDIR="$RUNNER_TEMP" python3 tests/package/write-smoke.py "$work"/vela-*/vela
+
   storage-arm:
     name: Storage and golden files on arm64
     runs-on: ubuntu-24.04-arm

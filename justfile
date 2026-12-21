@@ -56,7 +56,7 @@ scan-private:
     python3 tests/package/scan-private-strings.py --tree .
 
 test-release-contracts:
-    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/create-release-archive.py scripts/build-site tests/package/scan-private-strings.py
+    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/create-release-archive.py scripts/build-site tests/package/scan-private-strings.py tests/package/write-smoke.py
     scripts/release-version >/dev/null
     tests/release/workflows.sh
     tests/release/render-notes.sh

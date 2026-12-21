@@ -3,7 +3,8 @@
 #   run-acceptance.sh RELEASE_DIRECTORY VERSION TRIPLE ELF_MACHINE [RUNNER]
 # Verifies the checksum, the exact bundle layout, static-binary hygiene, the
 # ELF architecture, private strings (when python3 is available), and runs
-# `vela --version` natively or through RUNNER (for example qemu-aarch64).
+# `vela --version` and one OTLP write natively or through RUNNER (for example
+# qemu-aarch64). VELA_ACCEPTANCE_SKIP_WRITE=1 skips the write inside a build sandbox.
 set -eu
 export LC_ALL=C
 
@@ -67,5 +68,13 @@ fi
   printf 'unexpected vela --version output: %s\n' "$actual_version" >&2
   exit 1
 }
+if [ "${VELA_ACCEPTANCE_SKIP_WRITE:-}" = 1 ]; then
+  # The Nix build sandbox has no directory whose ancestors Vela trusts (its root
+  # belongs to uid 65534), so its checks cannot run the write smoke test.
+  echo 'release write smoke skipped inside the build sandbox'
+elif command -v python3 >/dev/null 2>&1; then
+  # shellcheck disable=SC2086 # RUNNER is empty or a single program path.
+  python3 "$script_dir/write-smoke.py" "$bundle/vela" $runner
+fi
 
 echo "release archive acceptance OK: $archive_name"

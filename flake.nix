@@ -126,6 +126,9 @@
             ++ lib.optional (runner != "") pkgs.qemu;
           }
           ''
+            # No sandbox directory passes Vela's ancestor checks; CI and
+            # `just release-verify` run the write smoke test outside it.
+            export VELA_ACCEPTANCE_SKIP_WRITE=1
             sh ${./tests/package}/run-acceptance.sh ${bundle} ${velaVersion} ${triple} '${elfMachine}' ${runner}
             touch "$out"
           '';

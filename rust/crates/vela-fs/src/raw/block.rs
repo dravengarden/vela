@@ -461,7 +461,7 @@ impl Read for Positioned {
         Ok(n)
     }
 }
-type Footer = io::BufReader<io::Take<zstd::Decoder<'static, io::BufReader<io::Take<Positioned>>>>>;
+type Footer<'a> = io::BufReader<io::Take<zstd::Decoder<'a, io::BufReader<io::Take<Positioned>>>>>;
 /// A footer up to this size is decompressed at once.
 const MAX_DIRECTORY: u64 = 4 << 20;
 /// Input that ends with what was read.
@@ -488,7 +488,7 @@ impl Whole for &[u8] {
         Ok(self.is_empty())
     }
 }
-impl Whole for Footer {
+impl Whole for Footer<'_> {
     fn is_over(&mut self) -> io::Result<bool> {
         Ok(
             self.read(&mut [0])? == 0 && self.get_ref().limit() == 1 && {
@@ -498,9 +498,20 @@ impl Whole for Footer {
         )
     }
 }
-fn footer(file: &File, offset: u64, len: u64, decoded: u64) -> io::Result<Footer> {
+fn footer<'a>(
+    file: &File,
+    offset: u64,
+    len: u64,
+    decoded: u64,
+    context: Option<&'a mut zstd::zstd_safe::DCtx<'static>>,
+) -> io::Result<Footer<'a>> {
     let input = Positioned(file.try_clone()?, offset);
-    let mut z = zstd::Decoder::new(input.take(len))?.single_frame();
+    let input = io::BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), input.take(len));
+    let mut z = match context {
+        Some(context) => zstd::Decoder::with_context(input, context),
+        None => zstd::Decoder::with_buffer(input)?,
+    }
+    .single_frame();
     z.window_log_max(20)?;
     Ok(io::BufReader::new(
         z.take(decoded.checked_add(1).ok_or_else(invalid)?),
@@ -853,7 +864,8 @@ pub(super) struct Cursor {
     file: File,
     /// The dictionary after the entry `id`, or after none. Opened when an
     /// entry is needed.
-    dict: Option<Footer>,
+    // Suspended between groups, so this cursor owns its streaming decoder.
+    dict: Option<Footer<'static>>,
     /// Where it is.
     footer: [u64; 3],
     groups: std::vec::IntoIter<Group>,
@@ -962,7 +974,7 @@ impl Index {
             let mut h = Sha256::new();
             h.update(head);
             let whole = len.max(size) <= MAX_DIRECTORY;
-            let mut content = inflate::lease()?;
+            let mut content = inflate::lease();
             let mut at = offset;
             while at < f.len - 24 {
                 let n = (f.len - 24 - at).min(if whole { len } else { 65536 });
@@ -988,8 +1000,10 @@ impl Index {
                     span,
                 )?
             } else {
-                let mut content = footer(file, offset, len, size)?;
-                index(&mut content, f, offset, len, size, depth, build_cache, span)?
+                crate::codec::decode(|context| {
+                    let mut content = footer(file, offset, len, size, Some(context))?;
+                    index(&mut content, f, offset, len, size, depth, build_cache, span)
+                })?
             };
             if let (Some((_, key)), Some(parsed)) = (&cache_key, &directory.cached) {
                 cache::insert(key.clone(), Arc::clone(parsed));
@@ -1133,9 +1147,9 @@ impl View {
         from: u64,
         to: u64,
         full: bool,
-    ) -> io::Result<impl Iterator<Item = io::Result<Vec<Record>>> + use<>> {
-        let mut cursor = self.cursor(f, from, to, full)?;
-        Ok(std::iter::from_fn(move || cursor.next_rows().transpose()))
+    ) -> impl Iterator<Item = io::Result<Vec<Record>>> + use<> {
+        let mut cursor = self.cursor(f, from, to, full);
+        std::iter::from_fn(move || cursor.next_rows().transpose())
     }
     /// Split a multi-group view into up to `max_shards` independent group-range views
     /// along clean series boundaries so `segments::read` can decompress and decode groups
@@ -1234,35 +1248,33 @@ impl View {
         f: &Frame,
         from: u64,
         to: u64,
-    ) -> io::Result<impl Iterator<Item = io::Result<Part>> + use<>> {
+    ) -> impl Iterator<Item = io::Result<Part>> + use<> {
         let selected = self.index.selected.take();
-        let mut cursor = self.cursor(f, from, to, false)?;
+        let mut cursor = self.cursor(f, from, to, false);
         cursor.selected = selected;
-        Ok(std::iter::from_fn(move || {
-            cursor.next_part(from, to).transpose()
-        }))
+        std::iter::from_fn(move || cursor.next_part(from, to).transpose())
     }
-    fn cursor(mut self, f: &Frame, from: u64, to: u64, full: bool) -> io::Result<Cursor> {
+    fn cursor(mut self, f: &Frame, from: u64, to: u64, full: bool) -> Cursor {
         let total = self.index.total_groups;
         self.index
             .groups
             .retain(|g| full || !g.excluded && g.min <= to && g.max >= from);
         let selected = (self.partial_selection || self.index.groups.len() != total)
             .then(|| self.index.groups.clone());
-        let mut cursor = Cursor::indexed(self.file, f, self.index)?;
+        let mut cursor = Cursor::indexed(self.file, f, self.index);
         if let Some(groups) = selected {
             cursor.selection = Some((groups, self.spans));
         }
-        Ok(cursor)
+        cursor
     }
 }
 
 impl Cursor {
     pub(super) fn open(file: File, f: &Frame) -> io::Result<Self> {
         let index = Index::read(&file, f, Check::All(None), |_, _| Ok(()))?;
-        Self::indexed(file, f, index)
+        Ok(Self::indexed(file, f, index))
     }
-    fn indexed(file: File, f: &Frame, index: Index) -> io::Result<Self> {
+    fn indexed(file: File, f: &Frame, index: Index) -> Self {
         let Index {
             offset,
             len,
@@ -1272,14 +1284,14 @@ impl Cursor {
             cached_footer,
             ..
         } = index;
-        Ok(Self {
+        Self {
             file,
             dict: None,
             footer: [offset, len, size],
             groups: groups.into_iter(),
             expected: Group::default(),
             actual: Group::default(),
-            group: inflate::lease()?,
+            group: inflate::lease(),
             pos: 0,
             chunks: 0,
             rows: vec![].into_iter(),
@@ -1302,13 +1314,13 @@ impl Cursor {
             low_page: 0,
             next_page: u64::MAX,
             selection: None,
-        })
+        }
     }
     /// The next entry of the dictionary.
     fn read_name(&mut self) -> io::Result<()> {
         if self.dict.is_none() {
             let [offset, len, size] = self.footer;
-            let mut dict = footer(&self.file, offset, len, size)?;
+            let mut dict = footer(&self.file, offset, len, size, None)?;
             for _ in 0..6 {
                 number(&mut dict)?;
             }
@@ -1531,7 +1543,7 @@ impl Cursor {
             if let Some((groups, _)) = &selection {
                 index.groups.clone_from(groups);
             }
-            *self = Self::indexed(file, &self.frame, index)?;
+            *self = Self::indexed(file, &self.frame, index);
             self.selection = selection;
             self.low_page = low;
             let mut scanned = 0u64;
@@ -1888,7 +1900,7 @@ impl Builder<'_> {
             }
         }
         let zstd_level = if self.f.level >= 1 { 3 } else { 1 };
-        let compressed = zstd::bulk::compress(&data, zstd_level)?;
+        let compressed = crate::codec::encode(zstd_level, |encoder| encoder.compress(&data))?;
         g.offset = self.output.written;
         g.len = compressed.len() as u64;
         g.decoded = data.len() as u64;
@@ -1942,26 +1954,29 @@ impl Builder<'_> {
         self.output.hash = Sha256::new().chain_update(head);
         let left = self.output.left;
         let zstd_level = if self.f.level >= 1 { 3 } else { 1 };
-        let mut z = zstd::Encoder::new(&mut self.output, zstd_level)?;
-        z.window_log(if self.f.level == 0 {
-            SEAL_WINDOW.ilog2()
-        } else {
-            20
+        let size = crate::codec::encode(zstd_level, |encoder| {
+            let mut z = zstd::Encoder::with_context(&mut self.output, encoder.context_mut());
+            z.window_log(if self.f.level == 0 {
+                SEAL_WINDOW.ilog2()
+            } else {
+                20
+            })?;
+            let mut out = Count { inner: z, n: 0 };
+            for x in bounds(&self.f) {
+                var(&mut out, x)?;
+            }
+            var(&mut out, n)?;
+            io::copy(&mut secure::open_regular_file_read(dict)?, &mut out)?;
+            posts.write(&mut out, self.root, left)?;
+            var(&mut out, self.groups.len() as u64)?;
+            for g in self.groups {
+                g.write(&mut out)?;
+            }
+            self.seen.write(&mut out, self.root, left)?;
+            let size = out.n;
+            out.inner.finish()?;
+            Ok(size)
         })?;
-        let mut out = Count { inner: z, n: 0 };
-        for x in bounds(&self.f) {
-            var(&mut out, x)?;
-        }
-        var(&mut out, n)?;
-        io::copy(&mut secure::open_regular_file_read(dict)?, &mut out)?;
-        posts.write(&mut out, self.root, left)?;
-        var(&mut out, self.groups.len() as u64)?;
-        for g in self.groups {
-            g.write(&mut out)?;
-        }
-        self.seen.write(&mut out, self.root, left)?;
-        let size = out.n;
-        out.inner.finish()?;
         for x in [offset, self.output.written - offset, size as u64] {
             self.output.write_all(&x.to_le_bytes())?;
         }

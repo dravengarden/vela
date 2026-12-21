@@ -313,10 +313,7 @@ impl Catalog {
     pub(super) fn load(path: &Path, meta: &SegmentMeta, pace: &super::Pacer) -> Option<Self> {
         let (file, footer) = meta.columns_of(path)?;
         let footer = crate::col::file::Footer::decode(footer).ok()?;
-        let raw = crate::col::file::Reader::new(file)
-            .ok()?
-            .catalog(&footer)
-            .ok()?;
+        let raw = crate::col::file::Reader::new(file).catalog(&footer).ok()?;
         pace.batch(raw.len());
         let c: Self = serde_json::from_slice(&raw).ok()?;
         (c.total == meta.record_count && c.fields.len() <= 518).then_some(c)

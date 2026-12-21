@@ -1,6 +1,6 @@
 //! Compressed ranges of files that are read at once. Threads that read are
-//! short-lived, so contexts and buffers stay with the process: a new context
-//! and its memory cost more than most ranges.
+//! short-lived, so buffers stay with the process. Codec contexts
+//! stay on the calling thread.
 use super::{File, invalid, io, pread_into};
 use std::{
     ops::{Deref, DerefMut},
@@ -13,7 +13,6 @@ const IDLE: usize = 4;
 const KEEP: usize = 1 << 20;
 
 pub(super) struct Inflate {
-    context: zstd::bulk::Decompressor<'static>,
     pub compressed: Vec<u8>,
     pub data: Vec<u8>,
 }
@@ -25,9 +24,7 @@ impl Inflate {
     pub fn run(&mut self, size: usize) -> io::Result<()> {
         self.data.clear();
         self.data.reserve_exact(size);
-        self.context
-            .decompress_to_buffer(&self.compressed, &mut self.data)
-            .map_err(|_| invalid())?;
+        crate::codec::decompress(&self.compressed, &mut self.data, None).map_err(|_| invalid())?;
         if self.data.len() == size {
             Ok(())
         } else {
@@ -40,16 +37,15 @@ static POOL: Mutex<Vec<Inflate>> = Mutex::new(Vec::new());
 
 /// Returns to the pool when it is dropped. The buffers are empty at first.
 pub(super) struct Lease(Option<Inflate>);
-pub(super) fn lease() -> io::Result<Lease> {
+pub(super) fn lease() -> Lease {
     let idle = POOL.lock().unwrap_or_else(PoisonError::into_inner).pop();
-    Ok(Lease(Some(match idle {
+    Lease(Some(match idle {
         Some(idle) => idle,
         None => Inflate {
-            context: zstd::bulk::Decompressor::new()?,
             compressed: vec![],
             data: vec![],
         },
-    })))
+    }))
 }
 impl Deref for Lease {
     type Target = Inflate;

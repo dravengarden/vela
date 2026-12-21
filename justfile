@@ -18,9 +18,11 @@ check-spec:
     python3 scripts/check-openapi-contract.py
     vasco check --strict --require-specs --allow-warning=STALE_CHANGE --allow-warning=OVERLAPPING_CHANGES
 
+# The executable used in the Linux release archive.
 cli-path:
-    @echo "$(cd rust && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug/vela"
+    @out=$(nix build .#vela-static --no-link --print-out-paths) && echo "$out/bin/vela"
 
+# Native Cargo build for local development.
 build-cli:
     cd rust && cargo build --release -p vela-observability
 
@@ -112,7 +114,9 @@ release-smoke version:
 
 # Benchmark gates: log p99, writer CPU, write amplification (Linux).
 bench seconds="10":
-    cd rust && cargo run -q --release -p vela-observability-fs --example bench -- {{seconds}}
+    "$(nix build .#logger-bench --no-link --print-out-paths)/bin/bench" {{quote(seconds)}}
+
+alias sota := bench-sota
 
 # SOTA comparison against VictoriaLogs/Traces/Metrics, ClickHouse and
 # Prometheus on the same data and limits (bench/sota/README.md). Heavy and
@@ -120,7 +124,6 @@ bench seconds="10":
 # 15-30 min. Exits non-zero when Vela is more than 1.10x worse than the best
 # baseline on a metric that bench/sota/allowlist.json does not cover.
 bench-sota scratch *args:
-    cd rust && cargo build --release -p vela-observability
     nix develop .#bench -c python3 bench/sota/sota.py run --scratch {{scratch}} {{args}}
 
 # Re-evaluate the gate for an existing results.json (no baselines needed).
@@ -132,7 +135,8 @@ correctness seed="501" minutes="10":
     #!/usr/bin/env bash
     set -euo pipefail
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
-    export VELA="${VELA:-$(just cli-path)}"
+    VELA="${VELA:-$(just cli-path)}"
+    export VELA
     export GOMAXPROCS=2
     run=(python3 -B tests/correctness/run.py {{quote(seed)}} {{quote(minutes)}})
     if ! command -v prometheus >/dev/null; then
@@ -141,5 +145,9 @@ correctness seed="501" minutes="10":
     exec "${run[@]}"
 
 # Differential CLI reads. STORE selects an existing, read-only data root.
-correctness-compare old new seed="501" minutes="10":
-    python3 -B tests/correctness/compare.py {{quote(old)}} {{quote(new)}} {{quote(seed)}} {{quote(minutes)}}
+correctness-compare old new="" seed="501" minutes="10":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    new={{quote(new)}}
+    new="${new:-$(just cli-path)}"
+    exec python3 -B tests/correctness/compare.py {{quote(old)}} "$new" {{quote(seed)}} {{quote(minutes)}}

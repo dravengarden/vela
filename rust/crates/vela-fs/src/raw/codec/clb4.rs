@@ -367,6 +367,12 @@ fn skip_u64_blocks(b: &mut &[u8], n: usize) -> io::Result<()> {
     Ok(())
 }
 
+// Keep the caller's running delta and sample index in registers.
+#[expect(
+    clippy::inline_always,
+    reason = "avoid spilling the delta accumulator between samples"
+)]
+#[inline(always)]
 fn unpack_u64_blocks(
     b: &mut &[u8],
     n: usize,
@@ -474,7 +480,7 @@ fn decode_decimal_tag2(
             }
             if n > 1 {
                 let mut i = 1usize;
-                unpack_u64_blocks(b, n - 1, end.saturating_sub(1), |u| {
+                unpack_u64_blocks(b, n - 1, end.saturating_sub(1), move |u| {
                     x = x.wrapping_add(unzig(u));
                     emit(i, (x as f64 / factor).to_bits());
                     i += 1;
@@ -494,7 +500,7 @@ fn decode_decimal_tag2(
                 }
                 if n > 2 {
                     let mut i = 2usize;
-                    unpack_u64_blocks(b, n - 2, end.saturating_sub(2), |u| {
+                    unpack_u64_blocks(b, n - 2, end.saturating_sub(2), move |u| {
                         delta = delta.wrapping_add(unzig(u));
                         x = x.wrapping_add(delta);
                         emit(i, (x as f64 / factor).to_bits());

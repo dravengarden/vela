@@ -24,6 +24,8 @@ GitHub Release binary archives only.
 | `aarch64-unknown-linux-musl` | static Linux ELF, no dynamic libc |
 | `aarch64-apple-darwin` | macOS 11+, Apple silicon |
 
+The Nix default package and the x86_64 archive use the same static musl
+executable (`nix build .#vela-static`). Cargo builds are for development.
 The Linux binaries run on any glibc or musl distribution. Other platforms can
 build from source with Cargo.
 

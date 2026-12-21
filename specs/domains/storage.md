@@ -12,6 +12,11 @@ The [record identity contract](records.md) specifies file-local epoch markers. T
 
 ### req-5v9k2h: Exclusive ownership and independent reads
 
+Keep at most one idle zstd encoder and decoder per thread. Reset the frame,
+parameters and dictionary before reuse, including after errors. A streaming
+reader owns its live context until it finishes or is dropped. Reuse must
+preserve frame boundaries, window and output limits, and corruption errors.
+
 Only the writer or explicit ingestion/maintenance owns a stream's
 `owner.lock`; a second owner is refused. Read-side scans work with the
 owner running or absent and do not lock the stream.

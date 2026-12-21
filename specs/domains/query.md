@@ -8,6 +8,11 @@ description: Diagnostic selection, retained ordering, coverage and ordinary aggr
 
 ### req-m5h8z2: Row predicates
 
+Measure Linux CLI queries and check their answers with the same static musl
+[release build](distribution.md). Repeated queries may reuse thread-local
+codec workspaces. Each query still reads and validates its own inputs,
+including after a failed or interrupted scan.
+
 Apply inclusive effective-time bounds, minimum severity, service (optional
 systemd .service suffix is equivalent), exact code, case-insensitive ASCII
 substring in message/code/string fields, and field equality (string value

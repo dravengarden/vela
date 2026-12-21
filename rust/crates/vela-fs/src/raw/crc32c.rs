@@ -72,11 +72,57 @@ fn crc32c_sw(crc: u32, mut bytes: &[u8]) -> u32 {
     !c
 }
 
+// A single hardware CRC chain is latency bound. Run three independent
+// chains on long inputs. To concatenate two, advance the first by LANE
+// zero bytes, then XOR in the second (which started at zero). Tabulate
+// the contribution of each byte of the uncomplemented accumulator.
+#[cfg(target_arch = "x86_64")]
+const LANE: usize = 512;
+
+#[cfg(target_arch = "x86_64")]
+fn advance(crc: u32) -> u32 {
+    static SHIFT: [[u32; 256]; 4] = {
+        let mut table = [[0; 256]; 4];
+        let mut bit = 0;
+        while bit < 32 {
+            let mut c = 1_u32 << bit;
+            let mut left = LANE;
+            while left > 0 {
+                c = (c >> 8) ^ TABLES[0][(c & 255) as usize];
+                left -= 1;
+            }
+            let mut byte = 0;
+            while byte < 256 {
+                if byte & (1 << (bit % 8)) != 0 {
+                    table[bit / 8][byte] ^= c;
+                }
+                byte += 1;
+            }
+            bit += 1;
+        }
+        table
+    };
+    let [a, b, c, d] = crc.to_le_bytes().map(usize::from);
+    SHIFT[0][a] ^ SHIFT[1][b] ^ SHIFT[2][c] ^ SHIFT[3][d]
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_sse42(crc: u32, mut bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut c = u64::from(!crc);
+    while let Some((block, rest)) = bytes.split_first_chunk::<{ 3 * LANE }>() {
+        let (words, _) = block.as_chunks::<8>();
+        let mut middle = 0;
+        let mut last = 0;
+        for i in 0..LANE / 8 {
+            c = _mm_crc32_u64(c, u64::from_le_bytes(words[i]));
+            middle = _mm_crc32_u64(middle, u64::from_le_bytes(words[i + LANE / 8]));
+            last = _mm_crc32_u64(last, u64::from_le_bytes(words[i + 2 * LANE / 8]));
+        }
+        c = u64::from(advance(advance(c as u32) ^ middle as u32)) ^ last;
+        bytes = rest;
+    }
     while bytes.len() >= 8 {
         let word = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         c = _mm_crc32_u64(c, word);
@@ -92,6 +138,25 @@ unsafe fn crc32c_sse42(crc: u32, mut bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_crc_matches_software_at_lane_boundaries() {
+        let mut state = 19_u32;
+        let data: Vec<_> = (0..65536)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        for start in 0..8 {
+            for boundary in [1536, 3072, 6144, 49152] {
+                for len in boundary - 1..=boundary + 8 {
+                    let input = &data[start..start + len];
+                    assert_eq!(crc32c_append(state, input), crc32c_sw(state, input));
+                }
+            }
+        }
+    }
 
     #[test]
     fn rfc3720_check_vector_and_hw_sw_parity() {

@@ -31,7 +31,11 @@ archive metadata from that version. See `scripts/release-version`.
 ### req-b20034: Native executable distinction
 
 Linux release archives contain stripped static musl ELF executables without a
-dynamic interpreter or needed libraries. Apple silicon releases contain an
+dynamic interpreter or needed libraries. The x86_64 flake package, release
+archive, SOTA measurements and CLI correctness campaigns use the same
+`.#vela-static` build by default. It links bundled zstd, mimalloc with C
+allocation overrides and the x86_64 vela-mem routines. Native glibc builds
+are for development only. Apple silicon releases contain an
 arm64 Mach-O executable targeting macOS 11.0, with system-library dependencies
 only, no DWARF segment or `LC_RPATH`. See
 `tests/package/check-artifact-hygiene.sh`.
@@ -46,7 +50,8 @@ verifies byte stability when input mtimes change. Do not generalize these
 proofs to native executables.
 
 For reader compatibility, `just correctness-compare` compares cold CLI,
-`vela exec` and resident answers. With `OWN=1` each build writes its own
+`vela exec` and resident answers. Omit the second executable to compare an
+older release with the current static build. With `OWN=1` each build writes its own
 store. For damaged inputs each reader must reproduce its clean answer or
 report partial or unavailable coverage. The Rust damage test also checks
 short column streams with repaired checksums on Linux.

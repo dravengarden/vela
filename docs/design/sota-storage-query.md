@@ -13,7 +13,7 @@ Vela targets three domain-neutral workloads from one single-owner Rust binary:
 2. **Full-sequence AI agent execution tracing** (`traces.mode = "full"`, canonical `records`, running-span lifecycles, exact `i128` token/cost sums, $O(N)$ multi-turn payload deduplication).
 3. **Evaluation analytics** (fast cohort filtering/group-by over immutable traces, late grader/human annotations, long-horizon per-stream retention and export).
 
-On `just bench-sota` (4 cores, 8 GiB memory cap, identical OTLP datasets, tested on the **shipped static musl binary** as well as glibc), the target is **parity with or faster/smaller than the best production baseline**:
+On `just bench-sota` (4 cores, 8 GiB memory cap, identical OTLP datasets, tested on the **shipped static musl binary**), the target is **parity with or faster/smaller than the best production baseline**:
 - **Structured logs** (5,000 logical streams, ~930 B raw JSON): `<= 57 B/line` (VictoriaLogs bar), ingest `>= 25k lines/s/core`.
 - **Unstructured / semi-structured logs** (Loghub-2.0): beat VictoriaLogs (`13.3 B/line`) and ClickHouse via Phase E2 deterministic CLP template splitting (`<= 8–10 B/line`).
 - **Traces** (Jaeger/OTel spans): `<= 76 B/span`, trace-by-ID lookup `<= 1 ms` via resident Unix socket.
@@ -104,7 +104,7 @@ Therefore:
 ## 5. Honest `bench/sota` Harness Improvements
 
 1. **Validate every timed query answer** outside the timed window against ground truth, requiring `coverage == complete` and failing on exit 3, silent truncation, or ingest/seal errors.
-2. **Measure the real shipped static musl binary** (with `mimalloc`), not only glibc debug/release builds.
+2. **Measure the real shipped static musl binary** (with `mimalloc`) for every comparison.
 3. **Report both steady-state (including uncompacted journal, no forced `maintain`) and post-merge footprints**, plus **both offline CLI and resident Unix socket** query latencies, resident peak RSS, compaction write amplification, and forced-scan differential / crash-recovery gates.
 
 ---

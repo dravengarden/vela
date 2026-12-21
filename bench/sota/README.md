@@ -19,9 +19,11 @@ nix develop -c just bench-sota "$(mktemp -d -p "${TMPDIR:-/tmp}")" --cpus 4-7
 nix develop -c just bench-sota-compare /path/to/scratch/out/results.json
 ```
 
-The recipe builds `vela` in release mode, enters the `bench` dev shell
+The recipe (also `just sota`) enters the `bench` dev shell
 (`nix develop .#bench`, which adds the pinned baselines) and runs
-`bench/sota/sota.py run --scratch DIR`. Everything it downloads, generates or
+`bench/sota/sota.py run --scratch DIR`. The runner builds `nix build .#vela-static`
+and measures the static musl executable packaged by `.#release`. Pass
+`--vela PATH` to reuse an existing static build. Everything it downloads, generates or
 stores goes under `DIR`; the results are `DIR/out/results.json` and
 `DIR/out/summary.md`. Delete `DIR` afterwards.
 

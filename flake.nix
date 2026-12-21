@@ -67,18 +67,26 @@
               };
             }
           );
-      # Primary Nix package ships `bin/vela` plus a transition `bin/clio -> vela`
-      # compatibility symlink; static release archives ship strictly `vela`.
-      vela = velaFor pkgs {
-        cargoTestFlags = [ "--workspace" ];
-        postInstall = ''
-          ln -s vela "$out/bin/clio"
-        '';
-      };
+      # Keep the profile's compatibility name without building a second CLI.
+      vela = pkgs.runCommand "vela-${velaVersion}" {
+        meta = vela-static.meta;
+      } ''
+        mkdir -p "$out/bin"
+        ln -s ${vela-static}/bin/vela "$out/bin/vela"
+        ln -s vela "$out/bin/clio"
+      '';
       vela-static = velaFor pkgs.pkgsCross.musl64 {
         doCheck = false;
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = releaseRustFlags;
       };
+      # In-process Logger API gates need a Rust caller. Link that caller
+      # with the same musl target, allocator and memory routines as the CLI.
+      logger-bench = vela-static.overrideAttrs (old: {
+        cargoBuildFlags = old.cargoBuildFlags ++ [ "--example" "bench" ];
+        installPhase = ''
+          install -Dm755 target/x86_64-unknown-linux-musl/release/examples/bench "$out/bin/bench"
+        '';
+      });
       vela-static-aarch64 = velaWith rustReleaseToolchain pkgs.pkgsCross.aarch64-multiplatform-musl {
         doCheck = false;
         CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = releaseRustFlags;
@@ -137,6 +145,7 @@
       packages.${system} = {
         default = vela;
         clio = vela;
+        inherit logger-bench;
         inherit
           vela
           vela-static
@@ -146,6 +155,7 @@
           ;
       };
       checks.${system} = {
+        workspace = velaFor pkgs { cargoTestFlags = [ "--workspace" ]; };
         release =
           releaseCheck "vela-release-check" release "x86_64-unknown-linux-musl"
             "Advanced Micro Devices X86-64"

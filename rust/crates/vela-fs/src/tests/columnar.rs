@@ -146,7 +146,7 @@ fn no_footer_makes_a_reader_panic() {
         accepted += 1;
         // Blocks are read slowly without optimization.
         if round % 8 == 0 {
-            let mut reader = Reader::new(File::open(&path).unwrap()).unwrap();
+            let mut reader = Reader::new(File::open(&path).unwrap());
             for block in 0..footer.blocks.len() {
                 let _ = reader.lines(&footer, block, &mut Vec::new());
             }

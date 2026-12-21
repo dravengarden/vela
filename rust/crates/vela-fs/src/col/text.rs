@@ -140,6 +140,7 @@ impl Texts {
     pub(crate) fn code(&self, row: usize) -> u32 {
         self.codes.as_ref().map_or(row as u32, |codes| codes[row])
     }
+    #[inline]
     pub(crate) fn get(&self, row: usize) -> &[u8] {
         self.distinct.get(self.code(row) as usize)
     }
@@ -543,25 +544,35 @@ fn read_codes(input: &mut Source<'_>, count: usize, size: usize) -> io::Result<V
     // vector of wide integers for short dictionary and template codes.
     if input.has_small_planes() {
         let (low, high) = super::pack::small_planes(input, count)?.ok_or_else(damaged)?;
-        let codes: Vec<u32> = if high.is_empty() {
-            low.iter().map(|&lo| u32::from(lo)).collect()
-        } else {
-            low.iter()
-                .zip(high)
-                .map(|(&lo, &hi)| u32::from(u16::from_le_bytes([lo, hi])))
-                .collect()
-        };
+        if high.is_empty() {
+            // Reduce bytes before widening. Even the discarded rows count.
+            if low
+                .iter()
+                .copied()
+                .max()
+                .is_some_and(|most| usize::from(most) >= size)
+            {
+                return Err(damaged());
+            }
+            return Ok(low.iter().map(|&lo| u32::from(lo)).collect());
+        }
+        let codes: Vec<_> = low
+            .iter()
+            .zip(high)
+            .map(|(&lo, &hi)| u32::from(u16::from_le_bytes([lo, hi])))
+            .collect();
         if codes
             .iter()
+            .copied()
             .max()
-            .is_some_and(|&most| most as usize >= size)
+            .is_some_and(|most| most as usize >= size)
         {
             return Err(damaged());
         }
         return Ok(codes);
     }
     let codes = read_numbers(input, count, None)?;
-    if codes.iter().max().is_some_and(|&most| most >= size as u64) {
+    if codes.iter().any(|&code| code >= size as u64) {
         return Err(damaged());
     }
     Ok(codes.into_iter().map(|code| code as u32).collect())
@@ -894,11 +905,24 @@ pub(super) fn excludes(input: &mut Source<'_>, count: usize, wanted: &[&str]) ->
     Ok(true)
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "avoid a call for every template separator"
+)]
+#[inline(always)]
 fn append(out: &mut Vec<u8>, text: &[u8]) -> io::Result<()> {
     if out.len() + text.len() > MAX_DECODED {
         return Err(damaged());
     }
-    out.extend_from_slice(text);
+    // Most template separators and decimal fields are only a few bytes.
+    match text {
+        [] => (),
+        &[a] => out.push(a),
+        &[a, b] => out.extend_from_slice(&[a, b]),
+        &[a, b, c] => out.extend_from_slice(&[a, b, c]),
+        &[a, b, c, d] => out.extend_from_slice(&[a, b, c, d]),
+        _ => out.extend_from_slice(text),
+    }
     Ok(())
 }
 
@@ -933,9 +957,16 @@ fn read_template(
     }
     let mut columns = Vec::with_capacity(size);
     let mut shared_len = 0_usize;
+    let mut literals = 0_usize;
     for (shape, &uses) in shapes.iter_mut().zip(&uses) {
         let width = memchr::memchr_iter(PLACE, shape).count();
         if width > MAX_PLACES {
+            return Err(damaged());
+        }
+        // The literal portion alone is a lower bound on the output size.
+        // Reserve it once instead of repeatedly copying the growing column.
+        literals = literals.saturating_add(uses.saturating_mul(shape.len() - width));
+        if literals > MAX_DECODED {
             return Err(damaged());
         }
         let own = if uses < OWN_PLACES {
@@ -961,6 +992,7 @@ fn read_template(
         *out = flat(std::mem::take(values))?;
         return Ok(());
     }
+    out.bytes.reserve_exact(literals);
     // Rows use up their places in order, except that shared ones are stored
     // template by template.
     let mut next_shared = vec![0_usize; size];

@@ -5170,11 +5170,7 @@ fn cached_runs_match_random_sequences_and_do_not_replace_dictionary_checks() {
             .unwrap();
             assert_eq!(found, expected);
             if intersects {
-                let decoded: Vec<_> = view
-                    .parts(&frame, 0, 199)
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect();
+                let decoded: Vec<_> = view.parts(&frame, 0, 199).map(Result::unwrap).collect();
                 assert_eq!(decoded.len(), 1);
             }
         }
@@ -5383,7 +5379,7 @@ fn unfiltered_parts_pass_over_exponential_histograms_out_of_range() {
     )
     .unwrap();
     // After an error it would go on without end.
-    let parts: Vec<_> = view.parts(&frame, 50, 150).unwrap().take(2).collect();
+    let parts: Vec<_> = view.parts(&frame, 50, 150).take(2).collect();
     assert_eq!(parts.len(), 1);
     assert!(parts.iter().all(Result::is_ok));
 }

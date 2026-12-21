@@ -596,12 +596,13 @@ Use a private temporary directory on local disk and a Linux host with
 CPU PSI enabled. Run both stages from the repository root.
 
 ```bash
-nix develop -c bash -c 'cd rust && cargo build --release -p vela-observability && python3 -u crates/vela-observability-fs/examples/metric_sizing.py target/release/vela'
+out=$(nix build .#vela-static --no-link --print-out-paths)
+nix develop -c python3 -u rust/crates/vela-fs/examples/metric_sizing.py "$out/bin/vela"
 ```
 
 The reference host used Linux x86-64, an Intel Core Ultra 7 270K Plus,
-98,200,548 KiB RAM and NVMe storage. The harness sets two Tokio workers,
-one glibc arena per process and 64 KiB trim and mmap thresholds. It uses
+98,200,548 KiB RAM and NVMe storage. The harness sets two Tokio workers. Its legacy
+glibc settings have no effect on mimalloc in the static build. It uses
 the default one-hour window, 128 GiB for metrics and 160 GiB globally.
 
 #### Dense retention

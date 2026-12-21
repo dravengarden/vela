@@ -10,6 +10,7 @@
 mod blocks;
 mod cache;
 mod checks;
+mod codec;
 mod col;
 pub mod compute;
 mod discovery;
@@ -365,7 +366,7 @@ impl SegmentMeta {
             return Ok(false);
         };
         let footer = col::file::Footer::decode(footer)?;
-        let read = col::file::Reader::new(file)?.extras(&footer)?;
+        let read = col::file::Reader::new(file).extras(&footer)?;
         Ok(pace.is_none_or(|pace| pace.batch(read)))
     }
 
@@ -374,7 +375,7 @@ impl SegmentMeta {
     pub(crate) fn sealed_text(&self, path: &Path) -> io::Result<col::file::Text> {
         let (file, footer) = self.columns_of(path).ok_or_else(col::damaged)?;
         let footer = col::file::Footer::decode(footer)?;
-        col::file::Text::new(footer.into(), file)
+        Ok(col::file::Text::new(footer.into(), file))
     }
 
     /// Whether [`Self::trust_for`] trusts this.

@@ -41,7 +41,10 @@ CLI. Individual gates: `just check-rust`, `just check-ts`, `just check-go`,
 
 ### Correctness campaigns
 
-Run all three checks for ten minutes with the Prometheus binary in the bench shell:
+Linux correctness campaigns and `just sota` build the static musl CLI
+(`nix build .#vela-static`) packaged by `.#release`. Reserve native Cargo
+builds for development. Run all three checks for ten minutes with the
+Prometheus binary in the bench shell:
 
 ```bash
 nix develop .#bench -c just correctness 501 10

@@ -279,7 +279,7 @@ impl Blocks {
         if file.metadata()?.len() != self.payload_len {
             return Err(damaged());
         }
-        ColumnReader::new(file)
+        Ok(ColumnReader::new(file))
     }
 
     /// One record for every service and level in `block`, with its count. Only

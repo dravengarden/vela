@@ -6,8 +6,10 @@
 //! - bytes written per stored line byte (write amplification) ≤ 1.2; the
 //!   size of `record` lines relative to legacy rows is reported too.
 //!
-//! `cargo run --release -p vela-fs --example bench [-- <seconds>]`; exits 1
-//! when a gate fails.
+//! `just bench [seconds]` exits 1 when a gate fails.
+
+#[path = "../src/memory.rs"]
+mod memory;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -67,6 +69,8 @@ fn record(i: u64) -> Row {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    memory::tune_allocator();
     let seconds: u64 = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())

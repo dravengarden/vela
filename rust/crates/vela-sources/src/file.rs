@@ -162,12 +162,17 @@ impl NdjsonFileSource {
         let mut bad_lines = 0_usize;
         let mut failed_paths: Vec<String> = Vec::new();
         let mut decoders_unresolved = 0_usize;
+        let mut zstd_context = None;
         for path in &self.paths {
-            let opened = File::open(path).and_then(|file| -> std::io::Result<Box<dyn Read>> {
+            let opened = File::open(path).and_then(|file| -> std::io::Result<Box<dyn Read + '_>> {
                 if path.extension().is_some_and(|e| e == "col") {
                     vela_fs::read_columnar_segment(path)
                 } else if path.extension().is_some_and(|e| e == "zst") {
-                    Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
+                    let input = BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), file);
+                    Ok(Box::new(zstd::Decoder::with_context(
+                        input,
+                        zstd_context.get_or_insert_default(),
+                    )))
                 } else {
                     Ok(Box::new(file))
                 }
@@ -426,6 +431,31 @@ fn level_of(v: &Value) -> Option<Severity> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn zstd_files_recover_after_a_truncated_frame() {
+        let dir = std::env::temp_dir().join(format!("vela-zstd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.zst");
+        let bad = dir.join("short.zst");
+        let row = b"{\"ts_ms\":1000,\"level\":\"error\",\"service\":\"api\",\"msg\":\"test\"}\n";
+        let frame = zstd::bulk::compress(row, 1).unwrap();
+        std::fs::write(&path, frame.repeat(2)).unwrap();
+        std::fs::write(&bad, &frame[..5]).unwrap();
+        let read = |paths| {
+            NdjsonFileSource::new("f", paths, FieldMap::default())
+                .query_ex(&QuerySpec::default())
+                .unwrap()
+        };
+        let (fresh, _, incomplete) = read(vec![path.clone()]);
+        assert!(!incomplete);
+        assert_eq!(fresh.len(), 2);
+        let (rows, truncated, incomplete) = read(vec![path.clone(), bad, path]);
+        assert!(incomplete && !truncated);
+        assert_eq!(rows.len(), fresh.len() * 2);
+        assert!(rows.iter().all(|row| row.msg == fresh[0].msg));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reads_legacy_record_and_mapped_lines_and_counts_bad_ones() {

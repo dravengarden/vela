@@ -39,6 +39,8 @@ or symlink-skipped children as partial and keep readable evidence.
 ### req-3z7h9n: Foreign NDJSON
 
 Read plain or zstd NDJSON, with a separate definition decoder per file.
+Read all concatenated zstd frames. A truncated frame makes coverage partial
+and must not prevent decoding later files in the same scan.
 Accept legacy rows, record/definition lines, OTLP JSON log requests, and
 foreign JSON mapped into rows. Optional field mappings select time, level,
 msg, service and code. Bad lines, unresolved definitions or failed input

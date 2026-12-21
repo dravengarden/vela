@@ -120,7 +120,7 @@ impl Read {
             && !self.full
             && let Some(index) = self.binary.take()
         {
-            return Ok(Box::new(index.parts(f, from, to)?));
+            return Ok(Box::new(index.parts(f, from, to)));
         }
         let chunks = self.chunks(f, from, to)?;
         Ok(Box::new(chunks.map(|rows| rows.map(block::Part::Rows))))
@@ -136,7 +136,7 @@ impl Read {
             return Err(invalid());
         }
         if let Some(index) = self.binary.take() {
-            Ok(Box::new(index.chunks(f, from, to, self.full)?))
+            Ok(Box::new(index.chunks(f, from, to, self.full)))
         } else {
             let (_, file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
             let cursor = block::Cursor::open(file.try_clone()?, f)?;

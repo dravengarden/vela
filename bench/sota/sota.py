@@ -281,6 +281,10 @@ def cmd_run(args) -> int:
     scale = pins["scales"][args.scale]
     limits = Limits(cpus=args.cpus, cpu_quota_pct=100 * Limits(cpus=args.cpus).cores, memory_max=args.memory,
                     use_scope=not args.no_scope and bool(which("systemd-run")))
+    if args.vela is None:
+        out = subprocess.check_output(
+            ["nix", "build", ".#vela-static", "--no-link", "--print-out-paths"], cwd=repo, text=True)
+        args.vela = Path(out.strip()) / "bin/vela"
     bins = {"vela": str(Path(args.vela).resolve())}
     for b in ("victoria-logs", "victoria-traces", "victoria-metrics", "clickhouse", "prometheus"):
         bins[b] = which(b)
@@ -379,7 +383,7 @@ def main() -> int:
     r = sub.add_parser("run")
     r.add_argument("--scratch", required=True, help="work directory outside the repository")
     r.add_argument("--scale", default="default", choices=["default", "smoke"])
-    r.add_argument("--vela", default=str(HERE.parent.parent / "rust/target/release/vela"))
+    r.add_argument("--vela", help="existing executable (default: build .#vela-static)")
     r.add_argument("--datasets", default="struct,loghub,traces,metrics")
     r.add_argument("--engines", default="", help="comma list to restrict engines")
     r.add_argument("--cpus", default="0-3", help="taskset CPU list shared by every system")

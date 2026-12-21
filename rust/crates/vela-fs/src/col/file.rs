@@ -178,7 +178,7 @@ pub(crate) struct Footer {
 struct Output<W> {
     out: W,
     at: u64,
-    encoder: zstd::bulk::Compressor<'static>,
+    level: i32,
     packed: Vec<u8>,
 }
 
@@ -196,7 +196,10 @@ impl<W: Write> Output<W> {
         if pack {
             self.packed
                 .reserve(zstd::zstd_safe::compress_bound(bytes.len()));
-            self.encoder.compress_to_buffer(bytes, &mut self.packed)?;
+            crate::codec::encode(self.level, |encoder| {
+                encoder.set_parameter(zstd::zstd_safe::CParameter::WindowLog(WINDOW_LOG))?;
+                encoder.compress_to_buffer(bytes, &mut self.packed)
+            })?;
         }
         let packed = pack && self.packed.len() < bytes.len();
         let at = self.at;
@@ -266,12 +269,10 @@ impl<W: Write> Writer<W> {
     }
 
     pub(crate) fn new(out: W, generation: u64, id: [u8; 16], level: i32) -> io::Result<Self> {
-        let mut encoder = zstd::bulk::Compressor::new(level)?;
-        encoder.set_parameter(zstd::zstd_safe::CParameter::WindowLog(WINDOW_LOG))?;
         let mut output = Output {
             out,
             at: 0,
-            encoder,
+            level,
             packed: Vec::new(),
         };
         output.write(&header(generation))?;
@@ -458,9 +459,10 @@ impl<W: Write> Writer<W> {
         out.extend(catalog.crc.to_le_bytes());
         put(&mut out, u64::from(self.block_count));
         out.extend(&self.blocks);
-        let mut encoder = zstd::bulk::Compressor::new(FOOTER_LEVEL)?;
-        encoder.set_parameter(zstd::zstd_safe::CParameter::WindowLog(WINDOW_LOG))?;
-        let footer = encoder.compress(&out)?;
+        let footer = crate::codec::encode(FOOTER_LEVEL, |encoder| {
+            encoder.set_parameter(zstd::zstd_safe::CParameter::WindowLog(WINDOW_LOG))?;
+            encoder.compress(&out)
+        })?;
         if out.len() as u64 > MAX_FOOTER || footer.len() as u64 > MAX_FOOTER_STORED {
             return Err(io::Error::other("the footer is too large"));
         }
@@ -582,34 +584,20 @@ pub(crate) fn read_footer(file: &mut std::fs::File) -> io::Result<(Trailer, Vec<
 }
 
 /// Decompress exactly `len` bytes.
-fn unpack(
-    decoder: &mut zstd::bulk::Decompressor<'_>,
-    packed: &[u8],
-    len: usize,
-) -> io::Result<Vec<u8>> {
+fn unpack(packed: &[u8], len: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(len).map_err(|_| damaged())?;
-    decoder.decompress_to_buffer(packed, &mut out)?;
+    crate::codec::decompress(packed, &mut out, Some(WINDOW_LOG))?;
     if out.len() == len {
         Ok(out)
     } else {
         Err(damaged())
     }
 }
-fn decoder() -> io::Result<zstd::bulk::Decompressor<'static>> {
-    let mut decoder = zstd::bulk::Decompressor::new()?;
-    decoder.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(WINDOW_LOG))?;
-    Ok(decoder)
-}
-
 impl Footer {
     /// Decode a footer whose checksum the caller compares.
     pub(crate) fn decode((trailer, stored, _): (Trailer, Vec<u8>, [u8; 32])) -> io::Result<Self> {
-        let bytes = [unpack(
-            &mut decoder()?,
-            &stored,
-            trailer.footer_len as usize,
-        )?];
+        let bytes = [unpack(&stored, trailer.footer_len as usize)?];
         let mut source = Source::new(&bytes)?;
         let input = &mut source;
         let raw_len = input.number()?;
@@ -832,18 +820,16 @@ pub(crate) struct Selection {
 /// Reads the chunks of one open segment.
 pub(crate) struct Reader {
     file: std::fs::File,
-    decoder: zstd::bulk::Decompressor<'static>,
     packed: Vec<u8>,
 }
 
 impl Reader {
     /// `file` has to be the one whose footer was read.
-    pub(crate) fn new(file: std::fs::File) -> io::Result<Self> {
-        Ok(Self {
+    pub(crate) fn new(file: std::fs::File) -> Self {
+        Self {
             file,
-            decoder: decoder()?,
             packed: Vec::new(),
-        })
+        }
     }
 
     /// The content of adjacent chunks, from one read.
@@ -863,7 +849,7 @@ impl Reader {
                 let (stored, after) = rest.split_at(chunk.stored as usize);
                 rest = after;
                 let bytes = if chunk.packed {
-                    unpack(&mut self.decoder, stored, chunk.len as usize)?
+                    unpack(stored, chunk.len as usize)?
                 } else {
                     stored.to_vec()
                 };
@@ -1197,14 +1183,14 @@ impl RowTest {
 pub(crate) fn unverified_text(path: &std::path::Path) -> io::Result<Text> {
     let mut file = crate::fs_security::open_regular_file_read(path)?;
     let footer = Footer::decode(read_footer(&mut file)?)?;
-    Text::new(footer.into(), file)
+    Ok(Text::new(footer.into(), file))
 }
 
 /// Check the filters and the catalog of the segment at `path`.
 pub(crate) fn extras_of(path: &std::path::Path) -> io::Result<usize> {
     let mut file = crate::fs_security::open_regular_file_read(path)?;
     let footer = Footer::decode(read_footer(&mut file)?)?;
-    Reader::new(file)?.extras(&footer)
+    Reader::new(file).extras(&footer)
 }
 
 /// The text of a whole segment, block by block.
@@ -1216,14 +1202,14 @@ pub(crate) struct Text {
     at: usize,
 }
 impl Text {
-    pub(crate) fn new(footer: std::sync::Arc<Footer>, file: std::fs::File) -> io::Result<Self> {
-        Ok(Self {
+    pub(crate) fn new(footer: std::sync::Arc<Footer>, file: std::fs::File) -> Self {
+        Self {
             footer,
-            reader: Reader::new(file)?,
+            reader: Reader::new(file),
             block: 0,
             lines: Vec::new(),
             at: 0,
-        })
+        }
     }
 }
 impl Read for Text {

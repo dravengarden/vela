@@ -931,11 +931,58 @@ pub struct StreamManager {
     write_errors: AtomicU64,
 }
 
-/// Each with its record, if something needs that once the line is stored.
-type GroupedLogs =
-    BTreeMap<Arc<str>, Vec<(Arc<Definition>, StoredLine, Option<(Arc<str>, LogRecord)>)>>;
+/// One destination in a request. Build the writer's vector directly and
+/// allocate the parallel record vector only if a consumer needs it.
+struct Destination<'a, T> {
+    policy: &'a Policy,
+    lines: Vec<(Arc<Definition>, StoredLine)>,
+    records: Vec<T>,
+    bytes: u64,
+    // The arcs in lines keep every definition alive until the write.
+    definitions: HashMap<usize, (u64, u64)>,
+}
 
-type GroupedSpans = BTreeMap<Arc<str>, Vec<(Arc<Definition>, StoredLine, Option<LogRecord>)>>;
+impl<'a, T> Destination<'a, T> {
+    fn new(policy: &'a Policy) -> Self {
+        Self {
+            policy,
+            lines: vec![],
+            records: vec![],
+            bytes: 0,
+            definitions: HashMap::new(),
+        }
+    }
+
+    fn push(&mut self, def: Arc<Definition>, line: StoredLine, def_bytes: u64) {
+        self.bytes = self.bytes.saturating_add(line.max_disk_bytes());
+        let entry = self
+            .definitions
+            .entry(Arc::as_ptr(&def) as usize)
+            .or_insert((def_bytes, 0));
+        entry.1 = entry.1.saturating_add(1);
+        self.lines.push((def, line));
+    }
+
+    // Reserve the first copy of each definition and every possible re-emit
+    // after a byte or definition-count rotation, plus sidecars.
+    fn reservation(&self) -> u64 {
+        let bytes = self
+            .definitions
+            .values()
+            .fold(self.bytes, |n, &(size, _)| n.saturating_add(size));
+        let byte_rots = bytes / self.policy.segment_bytes.max(1);
+        let def_rots = (self.definitions.len() / 256) as u64;
+        let rotations = (self.lines.len() as u64)
+            .saturating_sub(1)
+            .min(byte_rots.max(def_rots).saturating_add(1));
+        let with_copies = self.definitions.values().fold(bytes, |n, &(size, uses)| {
+            n.saturating_add(size.saturating_mul(uses.saturating_sub(1).min(rotations)))
+        });
+        with_copies
+            .saturating_add(82_u64.saturating_mul(rotations.saturating_add(1)))
+            .saturating_add(512)
+    }
+}
 
 /// Incremental in-memory index of retained OTLP metric interval files so ingestion does NOT
 /// walk and sort the entire metrics directory tree per bucket under `metrics_state` (R14#19).
@@ -1949,13 +1996,8 @@ impl StreamManager {
         let max_record_bytes = WriterOptions::default().max_record_bytes;
         let max_def_bytes = max_record_bytes as u64;
         let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
-        let mut dest_policies: HashMap<Arc<str>, Policy> = HashMap::new();
         let mut provisional_slugs: Vec<String> = Vec::new();
-        let mut stream_def_uses: HashMap<(Arc<str>, usize), (u64, u64)> = HashMap::new();
-        let mut stream_bytes: HashMap<Arc<str>, (u64, u64, u64)> = HashMap::new();
-        let mut stream_def_counts: HashMap<Arc<str>, usize> = HashMap::new();
-        let mut grouped: GroupedLogs = BTreeMap::new();
-        let mut exact_growth = 0_u64;
+        let mut grouped = BTreeMap::new();
         let mut eligible_count = 0_u64;
 
         let mut batch = batch;
@@ -2024,38 +2066,22 @@ impl StreamManager {
             };
             match prepared {
                 Ok((dest_key, line)) => {
-                    dest_policies
-                        .entry(Arc::clone(&dest_key))
-                        .or_insert_with(|| {
-                            if dest_key.as_ref() == "_other" {
-                                self.logs_policy.clone()
-                            } else {
-                                self.effective_logs_policy(service).clone()
-                            }
-                        });
-                    let rec_bytes = line.max_disk_bytes();
                     pull_gap |= unix && dest_key.as_ref() == "journald" && is_gap;
-                    let entry = stream_bytes
-                        .entry(Arc::clone(&dest_key))
-                        .or_insert((0, 0, 0));
-                    let def_use = stream_def_uses
-                        .entry((Arc::clone(&dest_key), def_ptr))
-                        .or_insert_with(|| {
-                            exact_growth = exact_growth.saturating_add(def_bytes);
-                            entry.1 = entry.1.saturating_add(def_bytes);
-                            *stream_def_counts.entry(Arc::clone(&dest_key)).or_insert(0) += 1;
-                            (def_bytes, 0)
-                        });
-                    def_use.1 = def_use.1.saturating_add(1);
-                    exact_growth = exact_growth.saturating_add(rec_bytes);
-                    entry.0 = entry.0.saturating_add(rec_bytes);
-                    entry.2 = entry.2.saturating_add(1);
-                    let record = record.filter(|_| keep_records);
-                    let record = record.map(|record| (Arc::clone(service), record));
-                    grouped
+                    let group = grouped
                         .entry(dest_key)
-                        .or_default()
-                        .push((def, line, record));
+                        .or_insert_with_key(|key: &Arc<str>| {
+                            Destination::new(if key.as_ref() == "_other" {
+                                &self.logs_policy
+                            } else {
+                                self.effective_logs_policy(service)
+                            })
+                        });
+                    if keep_records {
+                        group.records.push(
+                            record.map(|record| (Arc::clone(service), Arc::clone(&def), record)),
+                        );
+                    }
+                    group.push(def, line, def_bytes);
                     eligible_count += 1;
                 }
                 Err(RecordPrepError::Rejected) => {
@@ -2071,41 +2097,10 @@ impl StreamManager {
             }
         }
 
-        let mut per_stream_reserved: HashMap<Arc<str>, u64> = HashMap::new();
-        for (dest_key, (rec_sum, unique_def_sum, rec_count)) in &stream_bytes {
-            let seg_bytes = dest_policies
-                .get(dest_key)
-                .unwrap_or(&self.logs_policy)
-                .segment_bytes
-                .max(1);
-            let byte_rots = rec_sum.saturating_add(*unique_def_sum) / seg_bytes;
-            let def_rots = (*stream_def_counts.get(dest_key).unwrap_or(&0) / 256) as u64;
-            let max_mid_rotations = rec_count
-                .saturating_sub(1)
-                .min(byte_rots.max(def_rots).saturating_add(1));
-            let reemit_def_bytes: u64 = if max_mid_rotations == 0 {
-                0
-            } else {
-                stream_def_uses
-                    .iter()
-                    .filter(|((dk, _), _)| dk == dest_key)
-                    .map(|(_, &(db, uses))| {
-                        db.saturating_mul(uses.saturating_sub(1).min(max_mid_rotations))
-                    })
-                    .sum()
-            };
-            let sidecar_rots = max_mid_rotations.saturating_add(1);
-            let overhead = reemit_def_bytes
-                .saturating_add(82_u64.saturating_mul(sidecar_rots))
-                .saturating_add(512);
-            exact_growth = exact_growth.saturating_add(overhead);
-            per_stream_reserved.insert(
-                Arc::clone(dest_key),
-                rec_sum
-                    .saturating_add(*unique_def_sum)
-                    .saturating_add(overhead),
-            );
-        }
+        let mut exact_growth = grouped
+            .values()
+            .map(Destination::reservation)
+            .fold(0_u64, u64::saturating_add);
 
         if eligible_count == 0 {
             self.release_provisional_stream_slots(&self.log_streams, "logs", &provisional_slugs);
@@ -2118,8 +2113,8 @@ impl StreamManager {
         } else {
             // Slow/evicting path: pin healthy destination writers before eviction (R14#2, R15#2).
             let mut unwritable: Vec<(Arc<str>, String)> = Vec::new();
-            for dest_key in grouped.keys() {
-                let policy = dest_policies.get(dest_key).unwrap_or(&self.logs_policy);
+            for (dest_key, group) in &grouped {
+                let policy = group.policy;
                 match self.pin_stream_dest_writer(&self.log_streams, "logs", dest_key, policy) {
                     Ok(Some(pinned)) => {
                         pinned_writers.insert(Arc::clone(dest_key), pinned);
@@ -2130,9 +2125,9 @@ impl StreamManager {
             }
             for (bad_key, err) in unwritable {
                 if let Some(bad_group) = grouped.remove(&bad_key) {
-                    let n = bad_group.len() as u64;
+                    let n = bad_group.lines.len() as u64;
                     eligible_count = eligible_count.saturating_sub(n);
-                    let freed_res = per_stream_reserved.remove(&bad_key).unwrap_or(0);
+                    let freed_res = bad_group.reservation();
                     exact_growth = exact_growth.saturating_sub(freed_res);
                     if let Some(pos) = provisional_slugs.iter().position(|x| x == bad_key.as_ref())
                     {
@@ -2185,17 +2180,11 @@ impl StreamManager {
 
         let mut observer_events: Vec<(Arc<str>, PathBuf, Arc<Definition>, LogRecord)> = Vec::new();
         for (dest_key, group) in grouped {
-            let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
-            let (records, lines): (Vec<_>, Vec<_>) = group
-                .into_iter()
-                .map(|(def, line, record)| {
-                    let record =
-                        record.map(|(service, record)| (service, Arc::clone(&def), record));
-                    (record, (def, line))
-                })
-                .unzip();
-            let count = records.len() as u64;
-            let policy = dest_policies.get(&dest_key).unwrap_or(&self.logs_policy);
+            let stream_res = group.reservation();
+            let policy = group.policy;
+            let lines = group.lines;
+            let count = lines.len() as u64;
+            let mut records = group.records.into_iter();
             let commit = CommitGuard::enter(&self.disk_acct);
             if let Ok((stream_dir, outcomes, written_bytes, open_freed, log_pos)) = self
                 .write_batch_to_pool(
@@ -2217,7 +2206,8 @@ impl StreamManager {
                     &mut disk_guard,
                 );
                 let mut all_group_accepted = true;
-                for (record, item_out) in records.into_iter().zip(outcomes) {
+                for item_out in outcomes {
+                    let record = records.next().flatten();
                     if item_out == WriteOutcome::Unsynced {
                         all_group_accepted = false;
                         outcome.set_unsynced("log");
@@ -2420,14 +2410,9 @@ impl StreamManager {
         let max_record_bytes = WriterOptions::default().max_record_bytes;
         let max_def_bytes = max_record_bytes as u64;
         let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
-        let mut dest_policies: HashMap<Arc<str>, Policy> = HashMap::new();
         let mut provisional_slugs: Vec<String> = Vec::new();
-        let mut stream_def_uses: HashMap<(Arc<str>, usize), (u64, u64)> = HashMap::new();
-        let mut stream_bytes: HashMap<Arc<str>, (u64, u64, u64)> = HashMap::new();
-        let mut stream_def_counts: HashMap<Arc<str>, usize> = HashMap::new();
-        let mut grouped: GroupedSpans = BTreeMap::new();
+        let mut grouped = BTreeMap::new();
         let mut kept_count = 0_u64;
-        let mut exact_growth = 0_u64;
 
         for ((((def, span), keep), tier), mode) in spans.into_iter().zip(keep).zip(tiers).zip(modes)
         {
@@ -2485,36 +2470,19 @@ impl StreamManager {
                 store_record(&mut record, max_record_bytes),
             ) {
                 Ok((dest_key, line)) => {
-                    dest_policies
-                        .entry(Arc::clone(&dest_key))
-                        .or_insert_with(|| {
-                            if dest_key.as_ref() == "_other" {
-                                self.traces_policy.clone()
+                    let group = grouped
+                        .entry(dest_key)
+                        .or_insert_with_key(|key: &Arc<str>| {
+                            Destination::new(if key.as_ref() == "_other" {
+                                &self.traces_policy
                             } else {
-                                self.effective_traces_policy(service).clone()
-                            }
+                                self.effective_traces_policy(service)
+                            })
                         });
-                    let rec_bytes = line.max_disk_bytes();
-                    let entry = stream_bytes
-                        .entry(Arc::clone(&dest_key))
-                        .or_insert((0, 0, 0));
-                    let def_use = stream_def_uses
-                        .entry((Arc::clone(&dest_key), def_ptr))
-                        .or_insert_with(|| {
-                            exact_growth = exact_growth.saturating_add(def_bytes);
-                            entry.1 = entry.1.saturating_add(def_bytes);
-                            *stream_def_counts.entry(Arc::clone(&dest_key)).or_insert(0) += 1;
-                            (def_bytes, 0)
-                        });
-                    def_use.1 = def_use.1.saturating_add(1);
-                    exact_growth = exact_growth.saturating_add(rec_bytes);
-                    entry.0 = entry.0.saturating_add(rec_bytes);
-                    entry.2 = entry.2.saturating_add(1);
-                    grouped.entry(dest_key).or_default().push((
-                        def,
-                        line,
-                        self.compute.is_some().then_some(record),
-                    ));
+                    if self.compute.is_some() {
+                        group.records.push((Arc::clone(&def), record));
+                    }
+                    group.push(def, line, def_bytes);
                     kept_count += 1;
                 }
                 Err(RecordPrepError::Rejected) => {
@@ -2530,41 +2498,10 @@ impl StreamManager {
             }
         }
 
-        let mut per_stream_reserved: HashMap<Arc<str>, u64> = HashMap::new();
-        for (dest_key, (rec_sum, unique_def_sum, rec_count)) in &stream_bytes {
-            let seg_bytes = dest_policies
-                .get(dest_key)
-                .unwrap_or(&self.traces_policy)
-                .segment_bytes
-                .max(1);
-            let byte_rots = rec_sum.saturating_add(*unique_def_sum) / seg_bytes;
-            let def_rots = (*stream_def_counts.get(dest_key).unwrap_or(&0) / 256) as u64;
-            let max_mid_rotations = rec_count
-                .saturating_sub(1)
-                .min(byte_rots.max(def_rots).saturating_add(1));
-            let reemit_def_bytes: u64 = if max_mid_rotations == 0 {
-                0
-            } else {
-                stream_def_uses
-                    .iter()
-                    .filter(|((dk, _), _)| dk == dest_key)
-                    .map(|(_, &(db, uses))| {
-                        db.saturating_mul(uses.saturating_sub(1).min(max_mid_rotations))
-                    })
-                    .sum()
-            };
-            let sidecar_rots = max_mid_rotations.saturating_add(1);
-            let overhead = reemit_def_bytes
-                .saturating_add(82_u64.saturating_mul(sidecar_rots))
-                .saturating_add(512);
-            exact_growth = exact_growth.saturating_add(overhead);
-            per_stream_reserved.insert(
-                Arc::clone(dest_key),
-                rec_sum
-                    .saturating_add(*unique_def_sum)
-                    .saturating_add(overhead),
-            );
-        }
+        let mut exact_growth = grouped
+            .values()
+            .map(Destination::reservation)
+            .fold(0_u64, u64::saturating_add);
 
         if kept_count == 0 {
             self.release_provisional_stream_slots(
@@ -2580,8 +2517,8 @@ impl StreamManager {
         } else {
             // Slow/evicting path: pin healthy destination writers before eviction (R14#2, R15#2).
             let mut unwritable: Vec<(Arc<str>, String)> = Vec::new();
-            for dest_key in grouped.keys() {
-                let policy = dest_policies.get(dest_key).unwrap_or(&self.traces_policy);
+            for (dest_key, group) in &grouped {
+                let policy = group.policy;
                 match self.pin_stream_dest_writer(&self.trace_streams, "traces", dest_key, policy) {
                     Ok(Some(pinned)) => {
                         pinned_writers.insert(Arc::clone(dest_key), pinned);
@@ -2592,9 +2529,9 @@ impl StreamManager {
             }
             for (bad_key, err) in unwritable {
                 if let Some(bad_group) = grouped.remove(&bad_key) {
-                    let n = bad_group.len() as u64;
+                    let n = bad_group.lines.len() as u64;
                     kept_count = kept_count.saturating_sub(n);
-                    let freed_res = per_stream_reserved.remove(&bad_key).unwrap_or(0);
+                    let freed_res = bad_group.reservation();
                     exact_growth = exact_growth.saturating_sub(freed_res);
                     if let Some(pos) = provisional_slugs.iter().position(|x| x == bad_key.as_ref())
                     {
@@ -2640,16 +2577,11 @@ impl StreamManager {
         };
 
         for (dest_key, group) in grouped {
-            let (records, lines): (Vec<_>, Vec<_>) = group
-                .into_iter()
-                .map(|(def, line, record)| {
-                    let record = record.map(|record| (Arc::clone(&def), record));
-                    (record, (def, line))
-                })
-                .unzip();
-            let count = records.len() as u64;
-            let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
-            let policy = dest_policies.get(&dest_key).unwrap_or(&self.traces_policy);
+            let stream_res = group.reservation();
+            let policy = group.policy;
+            let lines = group.lines;
+            let count = lines.len() as u64;
+            let mut records = group.records.into_iter();
             let commit = CommitGuard::enter(&self.disk_acct);
             if let Ok((_, outcomes, written_bytes, open_freed, _)) = self.write_batch_to_pool(
                 &self.trace_streams,
@@ -2667,7 +2599,8 @@ impl StreamManager {
                     stream_res.max(written_bytes),
                     &mut disk_guard,
                 );
-                for (item_out, record) in outcomes.into_iter().zip(records) {
+                for item_out in outcomes {
+                    let record = records.next();
                     if item_out == WriteOutcome::Unsynced {
                         outcome.set_unsynced("trace");
                     }
@@ -5559,6 +5492,45 @@ fn oldest_record_ms_in_dir(data_dir: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     use vela_fs::ensure_otlp_job_record;
+
+    #[test]
+    fn destination_reserves_like_separate_per_stream_counts() {
+        let definitions: Vec<_> = (0..300)
+            .map(|_| Arc::new(Definition::service("test")))
+            .collect();
+        for segment_bytes in [1, 8192, u64::MAX] {
+            let policy = Policy {
+                segment_bytes,
+                ..Policy::default()
+            };
+            let mut dest = Destination::<()>::new(&policy);
+            let mut uses = [0_u64; 300];
+            let mut bytes = 0;
+            for n in 1..=1200 {
+                let id = if n % 2 == 0 { n / 2 % 300 } else { 3 };
+                let line = StoredLine::new(&LogRecord::default(), 4096).unwrap();
+                let size = 100 + id as u64;
+                bytes += line.max_disk_bytes();
+                if uses[id] == 0 {
+                    bytes += size;
+                }
+                uses[id] += 1;
+                dest.push(Arc::clone(&definitions[id]), line, size);
+
+                let unique = uses.iter().filter(|&&u| u > 0).count() as u64;
+                let rotations = (n as u64 - 1).min(1 + (bytes / segment_bytes).max(unique / 256));
+                let copies: u64 = uses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, u)| (100 + i as u64) * u.saturating_sub(1).min(rotations))
+                    .sum();
+                assert_eq!(
+                    dest.reservation(),
+                    bytes + copies + 82 * (rotations + 1) + 512
+                );
+            }
+        }
+    }
 
     fn test_cfg(dir: &Path) -> VelaConfig {
         VelaConfig {

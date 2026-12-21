@@ -67,7 +67,8 @@ Vela is distributed via GitHub Release binary archives (`x86_64-unknown-linux-mu
 nix profile install github:dravengarden/vela
 ```
 
-Or build from source with Rust 1.97 or newer and a C compiler:
+On Linux the Nix package uses the same static musl executable as the release
+archive. For development, build from source with Rust 1.97 or newer and a C compiler:
 
 ```bash
 cargo install --locked --git https://github.com/dravengarden/vela vela-observability

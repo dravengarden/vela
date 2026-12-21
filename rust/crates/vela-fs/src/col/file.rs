@@ -295,6 +295,14 @@ impl<W: Write> Writer<W> {
         })
     }
 
+    /// Reuse one input buffer across blocks without copying successively
+    /// larger prefixes while the first block fills. The final line may
+    /// still cross the target, just as for a growing buffer.
+    pub(crate) fn reserve_block(&mut self, raw_bytes: u64) {
+        self.text
+            .reserve_exact(raw_bytes.min(TARGET_RAW_BYTES as u64) as usize);
+    }
+
     /// A definition, before its line.
     pub(crate) fn definition(&mut self, id: u32, line: &str) {
         let next = self.definitions.len() as u32;

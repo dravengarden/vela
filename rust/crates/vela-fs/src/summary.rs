@@ -85,8 +85,9 @@ pub(crate) struct Written {
 
 impl SummaryBuilder {
     /// Write a columnar segment while reading its lines.
-    pub(crate) fn with_columns(raw_bytes: u64, writer: Writer<Target>) -> Self {
+    pub(crate) fn with_columns(raw_bytes: u64, mut writer: Writer<Target>) -> Self {
         let mut builder = Self::new(raw_bytes);
+        writer.reserve_block(raw_bytes);
         builder.columns = Some(Columns {
             writer,
             index: Index::default(),

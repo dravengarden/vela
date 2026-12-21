@@ -46,7 +46,11 @@ environment settings take precedence over defaults. Other library callers
 retain their allocator policy.
 
 Blocking ingest threads collect at request completion after accumulating
-2 MiB of input. Sealers collect between large index and column workspaces,
+2 MiB of input. At most three generations seal concurrently, also
+bounded by available parallelism. Each sealer initially reserves the smaller
+of the committed input size and one raw block target for its reusable line
+buffer. A final line may cross the target. A large generation occupies
+one slot regardless of size. Sealers collect between large index and column workspaces,
 after each block, before verification, every 2 MiB of that comparison and
 at seal completion. Maintenance collects after metric promotion work and
 on idle ticks. The Logger caller never invokes the hook.

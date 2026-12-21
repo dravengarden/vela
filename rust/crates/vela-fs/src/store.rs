@@ -1371,7 +1371,7 @@ const MAX_SEALED_IN_MEMORY: u64 = 64 * 1024 * 1024;
 
 /// How many generations are sealed at once. Each takes some blocks of memory,
 /// and those of many streams often fill up together.
-const MAX_SEALING: usize = 4;
+const MAX_SEALING: usize = 3;
 
 /// One of a few places to seal a generation, until it is dropped.
 struct Sealing;

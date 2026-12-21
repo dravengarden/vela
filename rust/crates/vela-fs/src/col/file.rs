@@ -321,14 +321,25 @@ impl<W: Write> Writer<W> {
         Ok(full)
     }
 
-    fn end_block(&mut self, mut summary: Summary) -> io::Result<()> {
+    fn end_block(&mut self, summary: Summary) -> io::Result<()> {
+        // Index construction has just released its maps. A large block can
+        // need as much space again to split the rows into columns.
+        if self.text.len() >= 1 << 20 {
+            vela_compute::memory::release();
+        }
+        self.write_block(summary)?;
+        vela_compute::memory::release();
+        Ok(())
+    }
+
+    fn write_block(&mut self, mut summary: Summary) -> io::Result<()> {
         if self.block_count >= MAX_BLOCKS {
             return Err(io::Error::other("too many blocks"));
         }
         let first = self.output.at;
         let definitions = &self.definitions;
         let mut others = 0_u64;
-        let columns = shred::encode(&self.text, &mut self.names, &mut |line| {
+        let columns = shred::encode(&self.text, self.lines, &mut self.names, &mut |line| {
             others += 1;
             definitions.get(std::str::from_utf8(line).ok()?).copied()
         });

@@ -3345,10 +3345,11 @@ impl StreamManager {
             return Slice::Waits;
         };
         let cpu = vela_compute::cpu_time(true);
-        if self
-            .with_raw_budget(true, |w, b| Ok(w.maintain(b)?))
-            .is_err()
-        {
+        let result = self.with_raw_budget(true, |w, b| Ok(w.maintain(b)?));
+        // A burst can run many slices without another idle tick. Return
+        // the merge workspace after releasing the writer and its budget.
+        vela_compute::memory::release();
+        if result.is_err() {
             return Slice::Failed;
         }
         let cpu = vela_compute::cpu_time(true).saturating_sub(cpu);

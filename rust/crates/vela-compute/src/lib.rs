@@ -3,6 +3,8 @@ mod burn;
 pub use burn::*;
 #[doc(hidden)]
 pub mod fold;
+#[doc(hidden)]
+pub mod memory;
 pub mod metric;
 #[doc(hidden)]
 pub mod pool;

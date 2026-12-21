@@ -34,8 +34,31 @@ Linux release archives contain stripped static musl ELF executables without a
 dynamic interpreter or needed libraries. The x86_64 flake package, release
 archive, SOTA measurements and CLI correctness campaigns use the same
 `.#vela-static` build by default. It links bundled zstd, mimalloc with C
-allocation overrides and the x86_64 vela-mem routines. Native glibc builds
-are for development only. Apple silicon releases contain an
+allocation overrides and the x86_64 vela-mem routines.
+
+The static Linux CLI and Logger benchmark commit arenas on demand and
+default to a one-second purge delay. The CLI registers a collection hook
+with the compute library. The hook calls mimalloc v3 `mi_collect(true)`,
+which collects the calling heap and can purge free slices across process
+arenas. An explicit `MIMALLOC_PURGE_DELAY` (including its legacy alias
+`MIMALLOC_RESET_DELAY`) disables these forced collections. Allocator
+environment settings take precedence over defaults. Other library callers
+retain their allocator policy.
+
+Blocking ingest threads collect at request completion after accumulating
+2 MiB of input. Sealers collect between large index and column workspaces,
+after each block, before verification, every 2 MiB of that comparison and
+at seal completion. Maintenance collects after metric promotion work and
+on idle ticks. The Logger caller never invokes the hook.
+
+The adaptive compute pool lends a thread exclusively to each helper and
+joins its work even on early return or panic. It retains at most one idle
+helper per available CPU, capped at 63. A helper collects after a second
+of inactivity. Only the thread and its thread-local workspaces survive
+between jobs. Query state, admission, ordering, limits and results remain
+local to each invocation.
+
+Native glibc builds are for development only. Apple silicon releases contain an
 arm64 Mach-O executable targeting macOS 11.0, with system-library dependencies
 only, no DWARF segment or `LC_RPATH`. See
 `tests/package/check-artifact-hygiene.sh`.

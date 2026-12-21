@@ -561,6 +561,7 @@ fn near_time(span: bool, name: &str) -> bool {
 /// lack the member is left out.
 pub(crate) fn encode(
     text: &[u8],
+    lines: usize,
     names: &mut Names,
     definition: &mut impl FnMut(&[u8]) -> Option<u32>,
 ) -> Vec<Encoded> {
@@ -568,7 +569,10 @@ pub(crate) fn encode(
     let mut is_other = Vec::new();
     let mut others: Vec<&[u8]> = Vec::new();
     let mut references = Vec::new();
-    let mut records: Vec<Record<'_>> = Vec::new();
+    let mut records: Vec<Record<'_>> = Vec::with_capacity(lines);
+    // Give dense columns room to finish without repeatedly copying the
+    // same values. Cap all speculative space together at one input block.
+    let mut spare = text.len() / size_of::<(u32, Value<'_>)>();
     let mut attributes: Map<(bool, &str), Vec<(u32, Value<'_>)>> = Map::default();
     let mut fields = Vec::new();
     let mut start = 0;
@@ -590,10 +594,15 @@ pub(crate) fn encode(
             let row = records.len() as u32;
             records.push(record);
             for &(span, name, value) in &fields {
-                attributes
-                    .entry((span, name))
-                    .or_default()
-                    .push((row, value));
+                let column = attributes.entry((span, name)).or_default();
+                if column.len() == 128 && row < 256 {
+                    let remaining = lines.saturating_sub(column.len());
+                    if remaining <= spare {
+                        spare -= remaining;
+                        column.reserve_exact(remaining);
+                    }
+                }
+                column.push((row, value));
             }
         } else {
             let known = definition(whole);
@@ -1872,14 +1881,14 @@ fn close(out: &mut Vec<u8>) {
 pub(crate) fn round_trip(text: &[u8]) -> (Vec<Encoded>, usize) {
     let mut names = Names::default();
     let mut definitions: Vec<Box<str>> = Vec::new();
-    let encoded = encode(text, &mut names, &mut |line| {
+    let lines = text.split_inclusive(|&b| b == b'\n').count();
+    let encoded = encode(text, lines, &mut names, &mut |line| {
         let line = std::str::from_utf8(line).unwrap();
         line.contains("\"vela_def\":\"res\"").then(|| {
             definitions.push(line.into());
             definitions.len() as u32 - 1
         })
     });
-    let lines = text.split_inclusive(|&b| b == b'\n').count();
     let mut others = 0;
     let mut columns: Vec<(ColumnId, Column)> = Vec::new();
     if encoded[0].id.0 == Part::Other {

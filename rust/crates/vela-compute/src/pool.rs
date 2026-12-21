@@ -4,8 +4,11 @@
 //! work, so it is measured. `n` threads need `r / n` for what takes one thread
 //! `r`, and another one saves `r / (n * (n + 1))` of it. It starts once that is
 //! twice what starting a thread has cost lately, which includes the caches that
-//! it begins without. A busy machine takes longer to start one and gets fewer. Threads take one unit after the other, so that slow
-//! cores get fewer of them.
+//! it begins without. This includes waking a reused worker. A busy machine
+//! takes longer to start one and gets fewer. Threads take one unit after the
+//! other, so that slow cores get fewer of them.
+
+mod workers;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
@@ -125,7 +128,7 @@ impl<U, T> Shared<'_, U, T> {
     }
 
     /// What a thread does that was started at `spawned`.
-    fn serve(&self, spawned: Instant, mut work: impl FnMut(U) -> T) {
+    fn serve<S>(&self, spawned: Instant, start: impl FnOnce() -> S, work: impl Fn(&mut S, U) -> T) {
         struct Failed<'a, 's, U, T>(&'a Shared<'s, U, T>);
         impl<U, T> Drop for Failed<'_, '_, U, T> {
             fn drop(&mut self) {
@@ -136,6 +139,8 @@ impl<U, T> Shared<'_, U, T> {
             }
         }
         let _failed = Failed(self);
+        let mut local = start();
+        let mut work = |unit| work(&mut local, unit);
         let mut first = true;
         let mut state = self.lock();
         while !state.closed {
@@ -197,32 +202,27 @@ pub fn with_pool<U: Send, T: Send, S, R>(
         speed,
         here: (AtomicU64::new(0), AtomicU64::new(0)),
     };
-    std::thread::scope(|scope| {
-        let mut own = None;
-        let mut spawn = || {
-            let spawned = Instant::now();
-            let (shared, start, work) = (&shared, &start, &work);
-            scope.spawn(move || {
-                let mut state = start();
-                shared.serve(spawned, |unit| work(&mut state, unit));
-            });
-        };
-        let mut work_here = |unit| work(own.get_or_insert_with(&start), unit);
-        let mut pool = Pool {
-            shared: &shared,
-            spawn: &mut spawn,
-            work: &mut work_here,
-            threads: 1,
-            max: threads.max(1),
-            window: if threads < 2 { 1 } else { window.max(1) },
-            next: 0,
-            head: 0,
-            begun: Instant::now(),
-            more: true,
-            expected: 0,
-        };
-        body(&mut pool)
-    })
+    workers::scope(
+        |spawned| shared.serve(spawned, &start, &work),
+        |spawn| {
+            let mut own = None;
+            let mut work_here = |unit| work(own.get_or_insert_with(&start), unit);
+            let mut pool = Pool {
+                shared: &shared,
+                spawn,
+                work: &mut work_here,
+                threads: 1,
+                max: threads.max(1),
+                window: if threads < 2 { 1 } else { window.max(1) },
+                next: 0,
+                head: 0,
+                begun: Instant::now(),
+                more: true,
+                expected: 0,
+            };
+            body(&mut pool)
+        },
+    )
 }
 
 pub struct Pool<'p, U, T> {

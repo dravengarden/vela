@@ -673,7 +673,8 @@ impl Groups {
     ) -> Option<Vec<(u32, u64)>> {
         let mut counts = vec![0_u32; size];
         let mut first = Vec::new();
-        for (group, row) in groups {
+        let mut groups = groups;
+        for (group, row) in groups.by_ref() {
             let count = &mut counts[group as usize];
             if *count == 0 {
                 if first.len() == limit {
@@ -682,6 +683,14 @@ impl Groups {
                 first.push((row, group));
             }
             *count += 1;
+            // All possible codes now have a first row, so the remaining
+            // rows cannot change admission or order.
+            if first.len() == size {
+                break;
+            }
+        }
+        for (group, _) in groups {
+            counts[group as usize] += 1;
         }
         let counted = |(row, group): (u32, u32)| (row, u64::from(counts[group as usize]));
         Some(first.into_iter().map(counted).collect())
@@ -1407,6 +1416,29 @@ mod tests {
                 first_ms: 0,
             };
             assert_eq!(block.valid(&Definitions::default()), valid);
+        }
+    }
+
+    #[test]
+    fn bounded_counts_match_first_occurrences() {
+        let codes = [2, 0, 2, 1, 1, 2, 0, 0, 2];
+        for end in 0..=codes.len() {
+            let mut expected = Vec::new();
+            for (i, code) in codes[..end].iter().enumerate() {
+                if !codes[..i].contains(code) {
+                    let count = codes[..end].iter().filter(|&c| c == code).count();
+                    expected.push((i as u32 * 3, count as u64));
+                }
+            }
+            for limit in 0..=4 {
+                for size in [3, 5] {
+                    let groups = codes[..end].iter().copied().zip((0..).step_by(3));
+                    assert_eq!(
+                        Groups::bounded(size, limit, groups).as_ref(),
+                        (expected.len() <= limit).then_some(&expected)
+                    );
+                }
+            }
         }
     }
 

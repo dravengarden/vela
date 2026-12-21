@@ -1237,12 +1237,17 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
     let Ok(raw_f) = fs_security::open_private_file_read(active_path) else {
         return false;
     };
-    same_text(seg_path, raw_f.take(prefix_len), prefix_len)
+    compare_text(seg_path, raw_f.take(prefix_len), prefix_len, true)
 }
 
 /// Whether a segment has the text of `raw`, which has `prefix_len` bytes, and
 /// is intact.
-pub(crate) fn same_text(seg_path: &Path, mut raw: impl Read, prefix_len: u64) -> bool {
+pub(crate) fn same_text(seg_path: &Path, raw: impl Read, prefix_len: u64) -> bool {
+    compare_text(seg_path, raw, prefix_len, false)
+}
+
+fn compare_text(seg_path: &Path, mut raw: impl Read, prefix_len: u64, sealing: bool) -> bool {
+    const RELEASE_INTERVAL: u64 = 2 << 20;
     let Ok(mut dec) = crate::col::file::unverified_text(seg_path) else {
         return false;
     };
@@ -1269,7 +1274,13 @@ pub(crate) fn same_text(seg_path: &Path, mut raw: impl Read, prefix_len: u64) ->
         if rbuf[..rn] != dbuf[..rn] {
             return false;
         }
+        // Bound retention on the seal verification pass. Readers can
+        // compare duplicate generations too and keep their buffers warm.
+        let previous = total;
         total += rn as u64;
+        if sealing && total / RELEASE_INTERVAL != previous / RELEASE_INTERVAL {
+            vela_compute::memory::release();
+        }
     }
 }
 
@@ -1418,7 +1429,11 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
         return Ok(false);
     }
     let _place = Sealing::wait();
-    let seal = || seal_prefix(dir, n, &active, prefix_len, zstd_level, disk_budget, access);
+    let seal = || {
+        let result = seal_prefix(dir, n, &active, prefix_len, zstd_level, disk_budget, access);
+        vela_compute::memory::release();
+        result
+    };
     // A thread of its own gives its memory back when it ends. The caller is one
     // of many that live as long as their streams.
     std::thread::scope(|scope| {
@@ -1518,6 +1533,7 @@ fn seal_prefix(
         }
         out.sync_all()?;
         drop(out);
+        vela_compute::memory::release();
         // Every chunk has to be intact, and the lines the same as the raw ones (R16#18).
         if !compressed_matches_committed_raw(&pinned.path, active) {
             return Err(FsError::Io(io::Error::other("columnar segment mismatch")));

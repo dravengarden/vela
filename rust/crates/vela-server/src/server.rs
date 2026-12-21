@@ -579,6 +579,7 @@ async fn start_server_inner(
             let mut resting = tokio::time::Instant::now();
             let mut burst_raw = false;
             while !*rx.borrow() {
+                let periodic = !burst_raw;
                 let now = if burst_raw {
                     burst_raw = false;
                     tokio::task::yield_now().await;
@@ -607,12 +608,18 @@ async fn start_server_inner(
                     break;
                 }
                 let m = Arc::clone(&mgr);
+                // Forced arena purges can also evict another thread's free
+                // buffers. Skip this tick during requests or a compaction burst.
+                let idle = periodic && active_m.load(Ordering::Acquire) == 0;
                 let guard = CounterGuard::enter(&active_m, &drained_m);
                 let waited = waiting
                     .get_or_insert_with(std::time::Instant::now)
                     .elapsed();
                 let slice = tokio::task::spawn_blocking(move || {
                     let _guard = guard;
+                    if idle {
+                        vela_compute::memory::release();
+                    }
                     if raw_sync_due {
                         m.sync_raw_wal();
                     }
@@ -1900,6 +1907,7 @@ async fn handle_otlp(
     let ingest_res = tokio::task::spawn_blocking(move || {
         let _permit = (budget_permit, memory, slot, limits.work());
         let _guard = req_guard;
+        let _release = vela_compute::memory::Request(collected.len());
 
         let payload = if is_gzip {
             let expanded = match decompress_gzip_bounded(&collected, expand_cap) {

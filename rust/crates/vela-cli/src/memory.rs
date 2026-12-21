@@ -25,26 +25,33 @@ mod fast_memory {
     static COMPARE: [Compare; 2] = [m::memcmp, m::bcmp];
 }
 
-/// Commit arenas on demand. Retain free pages for a few milliseconds so
-/// adjacent column reads can reuse them without refaulting every buffer,
-/// while bounding how long sealing workspaces contribute to resident memory.
-/// An explicit MIMALLOC_* setting for either option takes precedence.
+/// The CLI owns the allocator. Library users keep their own policy.
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 pub(crate) fn tune_allocator() {
     unsafe extern "C" {
-        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
     }
-    // Values of `mi_option_t`, the same in mimalloc 2 and 3.
+    // mi_option_t in libmimalloc-sys. Explicit environment options win.
     const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
     const PURGE_DELAY: std::ffi::c_int = 15;
-    for (option, name, value) in [
-        (ARENA_EAGER_COMMIT, "MIMALLOC_ARENA_EAGER_COMMIT", 0),
-        (PURGE_DELAY, "MIMALLOC_PURGE_DELAY", 4),
-    ] {
-        if std::env::var_os(name).is_none() {
-            // SAFETY: setting a documented option is always allowed; it only
-            // changes how later allocations obtain and return memory.
-            unsafe { mi_option_set(option, value) };
-        }
+    // SAFETY: both are documented options and affect future allocations only.
+    unsafe {
+        mi_option_set_default(ARENA_EAGER_COMMIT, 0);
+        mi_option_set_default(PURGE_DELAY, 1000);
     }
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
+        && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
+    {
+        vela_compute::memory::install(collect);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn collect() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: mimalloc operates on the current thread's heap and synchronizes
+    // the process-wide purge of free arena slices internally.
+    unsafe { mi_collect(true) };
 }

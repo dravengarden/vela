@@ -230,6 +230,16 @@ Compute execution supports configurable performance ceilings in `vela.toml`
   boundaries (for example 64 KiB read chunks or batch windows), never inside
   the per-record scalar evaluation loop; unthrottled settings (`max_cpu_ratio =
   1.0`, unlimited read rate) take a zero-overhead fast path.
+- The adaptive pool counts the caller toward `max_threads`. Reuse idle
+  helper threads without sharing query state or increasing the window of
+  pending results. Each scope waits for its helpers even on early exit or
+  panic. Counted groups retain first-occurrence order and enforce admission
+  until every possible code has appeared. Subsequent rows can then update
+  counts directly.
+- The collector and storage engine may release unused pages at the
+  [allocator boundaries](distribution.md#req-b20034-native-executable-distinction)
+  for ingestion, sealing, maintenance and idle helpers. Reclamation never
+  grants extra budget or replaces any reader or seal integrity check.
 - Exhausting `max_wall_ms` stops cleanly and degrades output explicitly
   (`coverage = "partial"`, reason `"compute_budget_exceeded"`).
 - `vela capabilities`, `plan explain`, and execution results report active

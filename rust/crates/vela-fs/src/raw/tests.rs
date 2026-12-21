@@ -2086,10 +2086,21 @@ fn a_store_of_another_version_is_refused_and_stays_as_it_is() {
     let root = dir.0.join(ROOT);
     assert!(has_format(&dir.0));
     let m = dir.manifest();
-    for (version, other_members) in [(1, false), (3, false), (1, true)] {
+    // Version 2 with format-3 frames is a store of the CLB3 releases.
+    for (version, other_members, clb3) in [
+        (1, false, false),
+        (2, false, true),
+        (4, false, false),
+        (1, true, false),
+    ] {
         let mut json = serde_json::to_value(&m).unwrap();
         if other_members {
             json = serde_json::json!({"frames": "other"});
+        }
+        if clb3 {
+            for frame in json["frames"].as_array_mut().unwrap() {
+                frame["format"] = 3.into();
+            }
         }
         json["version"] = version.into();
         install_bytes(&root, &m, &serde_json::to_vec(&json).unwrap());

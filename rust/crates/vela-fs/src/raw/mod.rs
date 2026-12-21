@@ -195,8 +195,8 @@ impl ActiveWal {
     }
 }
 
-/// Of the manifest.
-const VERSION: u32 = 2;
+/// Of the manifest. Version 3 holds `CLB4` blocks; version 2 held `CLB3`.
+const VERSION: u32 = 3;
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Manifest {
     version: u32,

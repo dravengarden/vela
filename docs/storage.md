@@ -230,7 +230,7 @@ frame integrity and pin a consistent snapshot without an owner lock.
 
 ### Blocks and indexes
 
-The manifest has version 2. `format: 4` (`CLB4`) is the only kind of block, and
+The manifest has version 3. `format: 4` (`CLB4`) is the only kind of block, and
 `WAL2` the only kind of active segment. Blocks
 are complete immutable columnar files at offset zero, with level (`0..=2`),
 exact length, decoded size, sequence and event extrema, sample count and

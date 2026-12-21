@@ -10,7 +10,7 @@ description: Wire formats of columnar segments and raw metric blocks, and the se
 
 ### req-p2b004: Compact raw metric block wire format
 
-Within `raw-metrics-v1/`, the manifest has `version: 2`. Refuse a manifest of another version before reading or changing anything else. Immutable blocks have the frame `format` `4` (`CLB4`), and active WAL segments use `WAL2` framing. Reject a manifest with a frame of any other format. Require offset zero and `level` in `0..=2`. Reject inconsistent magic. Keep the frame limits; `len` is exact file length and `decoded` sums raw group and footer sizes. Check all arithmetic before seeking, allocating or converting to host sizes.
+Within `raw-metrics-v1/`, the manifest has `version: 3`. Refuse a manifest of another version before reading or changing anything else. Immutable blocks have the frame `format` `4` (`CLB4`), and active WAL segments use `WAL2` framing. Reject a manifest with a frame of any other format. Require offset zero and `level` in `0..=2`. Reject inconsistent magic. Keep the frame limits; `len` is exact file length and `decoded` sums raw group and footer sizes. Check all arithmetic before seeking, allocating or converting to host sizes.
 
 Use little-endian fixed integers, shortest unsigned LEB128 `V`, ZigZag `i64` as `S`, `V`-prefixed variable bytes/lists, UTF-8 strings, one-byte tags/booleans, 32-byte SHA-256 digests, and raw IEEE binary64 bits. Reject overflow, noncanonical encodings, unknown tags, trailing data and inconsistent lengths.
 

@@ -21,10 +21,35 @@ use vela_sources::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Naming the routines makes the linker take them, and with them their
+/// `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp` symbols, before it would
+/// pull the slower ones of musl from libc. Release acceptance checks that the
+/// binary has this module.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    target_env = "musl",
+    target_feature = "crt-static"
+))]
+mod fast_memory {
+    use std::ffi::{c_int, c_void};
+    use vela_mem::exported as m;
+    type Copy = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void;
+    type Compare = unsafe extern "C" fn(*const c_void, *const c_void, usize) -> c_int;
+    #[used]
+    static COPY: [Copy; 2] = [m::memcpy, m::memmove];
+    #[used]
+    static FILL: unsafe extern "C" fn(*mut c_void, c_int, usize) -> *mut c_void = m::memset;
+    #[used]
+    static COMPARE: [Compare; 2] = [m::memcmp, m::bcmp];
+}
+
 /// With its defaults, mimalloc commits whole arenas and returns freed memory late:
-/// ingest then peaked at 2 to 4 times the resident memory of the glibc build. Freeing
-/// at once and committing on demand brings it back to that of glibc. A `MIMALLOC_*`
-/// variable of the same option still wins.
+/// ingest then peaked at 2 to 4 times the resident memory of the glibc build.
+/// Arenas are committed on demand, and freed memory goes back after 10 ms. At once
+/// would match the memory of glibc but fault pages back in on every query
+/// (`phrase` 33 ms against 21 ms); 10 ms keeps ingest at 1.5 to 1.8 times the glibc
+/// peak. A `MIMALLOC_*` variable of the same option still wins.
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 fn tune_allocator() {
     unsafe extern "C" {
@@ -33,14 +58,14 @@ fn tune_allocator() {
     // Values of `mi_option_t`, the same in mimalloc 2 and 3.
     const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
     const PURGE_DELAY: std::ffi::c_int = 15;
-    for (option, name) in [
-        (ARENA_EAGER_COMMIT, "MIMALLOC_ARENA_EAGER_COMMIT"),
-        (PURGE_DELAY, "MIMALLOC_PURGE_DELAY"),
+    for (option, name, value) in [
+        (ARENA_EAGER_COMMIT, "MIMALLOC_ARENA_EAGER_COMMIT", 0),
+        (PURGE_DELAY, "MIMALLOC_PURGE_DELAY", 10),
     ] {
         if std::env::var_os(name).is_none() {
             // SAFETY: setting a documented option is always allowed; it only
             // changes how later allocations obtain and return memory.
-            unsafe { mi_option_set(option, 0) };
+            unsafe { mi_option_set(option, value) };
         }
     }
 }

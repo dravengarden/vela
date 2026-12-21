@@ -13,6 +13,7 @@ members = [
     "crates/vela-query",
     "crates/vela-mcp",
     "crates/vela-cli",
+    "crates/vela-mem",
 ]
 
 [workspace.package]
@@ -58,6 +59,7 @@ vela-observability-sources = { path = "crates/vela-sources", version = "=0.3.0" 
 vela-observability-server = { path = "crates/vela-server", version = "=0.3.0" }
 vela-observability-query = { path = "crates/vela-query", version = "=0.3.0" }
 vela-observability-mcp = { path = "crates/vela-mcp", version = "=0.3.0" }
+vela-observability-mem = { path = "crates/vela-mem", version = "=0.3.0" }
 
 [profile.release]
 codegen-units = 1

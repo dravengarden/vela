@@ -53,6 +53,16 @@ readelf -h "$bundle/vela" | grep -F "Machine:" | grep -Fq "$elf_machine" || {
   echo "release binary has the wrong ELF architecture (expected $elf_machine)" >&2
   exit 1
 }
+# On x86_64 the binary brings its own memcpy and friends (crate vela-mem); if
+# the linker took those of musl instead, ingest needs 1.6 to 2 times the CPU.
+case $triple in
+  x86_64-*-musl)
+    readelf -sW "$bundle/vela" | grep -q 'fast_memory' || {
+      echo 'release binary lacks the vela-mem routines (fast_memory)' >&2
+      exit 1
+    }
+    ;;
+esac
 if command -v python3 >/dev/null 2>&1; then
   python3 "$script_dir/scan-private-strings.py" "$release_dir/$archive_name"
 fi

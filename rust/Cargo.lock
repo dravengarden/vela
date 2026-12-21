@@ -1252,6 +1252,7 @@ dependencies = [
  "vela-observability-core",
  "vela-observability-fs",
  "vela-observability-mcp",
+ "vela-observability-mem",
  "vela-observability-otlp",
  "vela-observability-promql",
  "vela-observability-query",
@@ -1323,6 +1324,10 @@ dependencies = [
  "vela-observability-fs",
  "vela-observability-query",
 ]
+
+[[package]]
+name = "vela-observability-mem"
+version = "0.3.0"
 
 [[package]]
 name = "vela-observability-otlp"

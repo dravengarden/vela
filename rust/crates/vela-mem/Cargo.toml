@@ -1,0 +1,17 @@
+[package]
+name = "vela-observability-mem"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Memory copy, fill and compare routines for the static musl build of Vela"
+
+[lib]
+name = "vela_mem"
+
+[lints]
+workspace = true

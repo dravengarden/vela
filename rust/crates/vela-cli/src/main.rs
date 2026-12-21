@@ -21,6 +21,30 @@ use vela_sources::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// With its defaults, mimalloc commits whole arenas and returns freed memory late:
+/// ingest then peaked at 2 to 4 times the resident memory of the glibc build. Freeing
+/// at once and committing on demand brings it back to that of glibc. A `MIMALLOC_*`
+/// variable of the same option still wins.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn tune_allocator() {
+    unsafe extern "C" {
+        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // Values of `mi_option_t`, the same in mimalloc 2 and 3.
+    const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
+    const PURGE_DELAY: std::ffi::c_int = 15;
+    for (option, name) in [
+        (ARENA_EAGER_COMMIT, "MIMALLOC_ARENA_EAGER_COMMIT"),
+        (PURGE_DELAY, "MIMALLOC_PURGE_DELAY"),
+    ] {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: setting a documented option is always allowed; it only
+            // changes how later allocations obtain and return memory.
+            unsafe { mi_option_set(option, 0) };
+        }
+    }
+}
+
 mod compute;
 mod errors;
 mod metric;
@@ -479,6 +503,8 @@ fn compact_metrics(config: &Path, target: &Path, json: bool) -> anyhow::Result<(
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    tune_allocator();
     run(Cli::parse())
 }
 fn run(cli: Cli) -> Result<()> {

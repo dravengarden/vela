@@ -158,7 +158,9 @@ origin identity on append, and expose a bounded canonical `records` read path:
   `cursor_expired` on pruned generations, `incompatible_peer` on peers lacking
   `records_cursor_v1`, or typed errors on target membership change / overflow
   so late inserts never drift across pages even at 5,000+ streams), strict
-  `max_rows` / `max_bytes` ceilings, and `telemetry_untrusted: true`.
+  `max_rows` / `max_bytes` ceilings (a page with more than one row ends where
+  it would with every `scope.targets[].latency_ms` at its widest, so timing
+  never moves a page boundary), and `telemetry_untrusted: true`.
 - Support unambiguous, token-saving projection on `OperationV1::Records`:
   - `select`: optional bounded allowlist of at most **32** projected paths
     (each at most **128 bytes**), supporting exact paths (`origin`,

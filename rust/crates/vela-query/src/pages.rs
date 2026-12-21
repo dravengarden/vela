@@ -692,6 +692,14 @@ pub(super) fn finish(
         .remove("_more")
         .and_then(|v| v.as_bool())
         .unwrap_or(result.truncated);
+    // Where a page ends must not depend on how long the query took. Fit as
+    // if every target latency had the most digits a u64 can have.
+    let timing_slack: usize = result
+        .scope
+        .targets
+        .iter()
+        .map(|t| u64::MAX.to_string().len() - t.latency_ms.to_string().len())
+        .sum();
     loop {
         if key == "spans" {
             let visible: BTreeSet<String> = ["spans", "logs"]
@@ -723,7 +731,8 @@ pub(super) fn finish(
             }
         }
         let line = serde_json::to_string(&result)?;
-        if line.len() <= budget.max_bytes as usize {
+        let slack = if n > 1 { timing_slack } else { 0 };
+        if line.len() + slack <= budget.max_bytes as usize {
             return Ok((result, line));
         }
         result.truncated = true;
@@ -1232,6 +1241,70 @@ mod tests {
             "target_membership_changed"
         );
     }
+    #[test]
+    fn page_length_does_not_depend_on_query_latency() {
+        use vela_core::{
+            Coverage,
+            protocol::{
+                PROTOCOL_VERSION, QueryBudget, Resolution, ResultV1, Scope, ScopeBasis,
+                TargetAttempt,
+            },
+        };
+        let result = |latency_ms| {
+            let records: Vec<_> = (0..40)
+                .map(|i| json!({"i": i, "msg": "x".repeat(i % 7)}))
+                .collect();
+            let order: Vec<_> = (0..40_u64).map(|i| json!([i, 0, "api"])).collect();
+            ResultV1 {
+                v: PROTOCOL_VERSION,
+                op: "records".into(),
+                query_hash: "q".into(),
+                coverage: Coverage::Complete,
+                resolution: Resolution::L0,
+                as_of_ms: 0,
+                population: "logs".into(),
+                truncated: false,
+                telemetry_untrusted: true,
+                authority: None,
+                scope: Scope {
+                    basis: ScopeBasis::Explicit,
+                    expected: 1,
+                    answered: 1,
+                    missing: vec![],
+                    targets: vec![TargetAttempt {
+                        target: "local".into(),
+                        via: "local".into(),
+                        coverage: Coverage::Complete,
+                        resolution: Resolution::L0,
+                        as_of_ms: 0,
+                        latency_ms,
+                        reason: None,
+                    }],
+                },
+                reasons: vec![],
+                data: json!({"records": records, "_order": order, "_more": false, "_as_of": "1", "_fences": []}),
+                next: None,
+            }
+        };
+        let kept = |latency_ms, max_bytes| {
+            let budget = QueryBudget {
+                max_bytes,
+                ..Default::default()
+            };
+            let (page, line) = finish(result(latency_ms), budget).unwrap();
+            assert!(line.len() <= max_bytes as usize);
+            page.data["records"].as_array().unwrap().len()
+        };
+        let mut cut = 0;
+        for max_bytes in 700..2400 {
+            let fast = kept(5, max_bytes);
+            assert_eq!(fast, kept(154, max_bytes), "max_bytes {max_bytes}");
+            assert_eq!(fast, kept(u64::MAX, max_bytes), "max_bytes {max_bytes}");
+            cut += usize::from(fast < 40);
+        }
+        assert!(cut > 0);
+    }
+
     #[test]
     fn oversized_or_tampered_cursors_are_typed_errors() {
         let mut q = query(&json!({"op":"records"}));

@@ -4,6 +4,7 @@ mod catalog;
 pub(crate) mod columns;
 mod project;
 mod streams;
+pub mod views;
 use super::{
     FsError,
     blocks::{Block, Blocks},
@@ -21,7 +22,8 @@ pub use vela_compute::{EXHAUSTED, Limits, Pacer};
 use vela_compute::{Engine, Output, PhysicalPlan, RowSlots};
 use vela_core::{QuerySpec, Row};
 
-fn reasons(dir: &Path, unreadable: usize, from: u64) -> Vec<String> {
+/// `view` is one that has some of what the stream has no longer.
+fn reasons(dir: &Path, unreadable: usize, from: u64, view: Option<&Path>) -> Vec<String> {
     let mut issues = vec![];
     if super::has_pull_gap(dir) {
         issues.push(super::PULL_GAP_REASON.into());
@@ -29,9 +31,13 @@ fn reasons(dir: &Path, unreadable: usize, from: u64) -> Vec<String> {
     if unreadable > 0 {
         issues.push(format!("{unreadable} unreadable or damaged files"));
     }
-    match pruned_watermark_checked(dir) {
+    let missing = match view {
+        Some(view) => views::uncovered(view),
+        None => pruned_watermark_checked(dir).map_err(drop),
+    };
+    match missing {
         Ok(Some(t)) if from <= t => issues.push("requested range overlaps pruned data".into()),
-        Err(_) => issues.push("unreadable retention watermark".into()),
+        Err(()) => issues.push("unreadable retention watermark".into()),
         _ => {}
     }
     issues
@@ -294,7 +300,7 @@ pub fn filtered_schema(
         fields.merge(c.finish());
         unreadable += usize::from(!ok && !pace.expired());
     }
-    Ok((fields, reasons(dir, unreadable, lower)))
+    Ok((fields, reasons(dir, unreadable, lower, None)))
 }
 pub fn history(
     dir: &Path,
@@ -428,7 +434,7 @@ fn matching_history(
         );
         unreadable += usize::from(!ok && !pace.expired());
     }
-    reasons(dir, unreadable, lower)
+    reasons(dir, unreadable, lower, None)
 }
 pub fn reference_scan(dir: &Path, p: &PhysicalPlan) -> Result<Output, FsError> {
     dir.read_dir()?;
@@ -453,7 +459,7 @@ pub fn reference_scan(dir: &Path, p: &PhysicalPlan) -> Result<Output, FsError> {
         engine.push(row.ts_ms, &mut slots);
     })?
     .unreadable;
-    Ok(engine.finish(reasons(dir, unreadable, from(p))))
+    Ok(engine.finish(reasons(dir, unreadable, from(p), None)))
 }
 fn from(p: &PhysicalPlan) -> u64 {
     p.logical.ranges.values().map(|r| r.0).min().unwrap()
@@ -840,7 +846,7 @@ pub fn visit_committed_matching(
         }
         bad += usize::from(!ok?);
     }
-    let mut reasons = reasons(dir, bad, from);
+    let mut reasons = reasons(dir, bad, from, None);
     pace.report(&mut reasons);
     Ok(reasons)
 }

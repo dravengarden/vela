@@ -202,7 +202,7 @@ fn list_stable(
 const LIST_RETRIES: usize = 3;
 
 /// The generations of `dir` and their indexes.
-fn store_names(dir: &Path) -> io::Result<std::collections::BTreeSet<(u64, u8)>> {
+pub(crate) fn store_names(dir: &Path) -> io::Result<std::collections::BTreeSet<(u64, u8)>> {
     let mut names = std::collections::BTreeSet::new();
     let entries = match fs::read_dir(dir) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(names),

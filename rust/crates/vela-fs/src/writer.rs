@@ -78,6 +78,8 @@ pub struct WriterOptions {
     /// the same stream never invert `received_unix_nano` on disk. Defaults to `false` so offline
     /// and replay tests with explicit timestamps remain unchanged; `vela serve` enables it.
     pub monotonic_received: bool,
+    /// The views of the stream. `None` leaves them as they are.
+    pub views: Option<Vec<crate::compute::views::View>>,
     #[cfg(test)]
     pub(crate) sync_hook: Option<crate::store::SyncHook>,
 }
@@ -112,6 +114,7 @@ impl Default for WriterOptions {
             channel_capacity: 65_536,
             evidence_access: EvidenceAccess::Private,
             monotonic_received: false,
+            views: None,
             #[cfg(test)]
             sync_hook: None,
         }
@@ -589,6 +592,9 @@ impl AsyncLogWriter {
         )?;
         #[cfg(not(test))]
         let mut core = StreamCore::open_with_access(dir.as_ref(), policy, options.evidence_access)?;
+        if let Some(views) = &options.views {
+            crate::compute::views::declare(core.dir(), views, options.evidence_access)?;
+        }
         let open_added_bytes = core.open_added_bytes;
         let open_freed_bytes = core.open_freed_bytes;
         let open_sync_error = core.open_sync_error.take();
@@ -1783,6 +1789,31 @@ impl Background {
         }
     }
 
+    /// Bring the views of the stream up to date. What fails is tried again later, and
+    /// its records are read from their segment until then.
+    fn run_views(&self) {
+        let guard = match self
+            .disk_budget
+            .as_deref()
+            .map(|h| h.begin_mutation(1 << 20))
+        {
+            Some(None) => return,
+            Some(guard) => guard,
+            None => None,
+        };
+        // Old segments are done bit by bit, as nothing is sealed meanwhile.
+        let started = Instant::now();
+        let stop = || self.stopping() || started.elapsed() >= Duration::from_secs(2);
+        let result =
+            crate::compute::views::maintain(&self.dir, self.evidence_access, now_epoch_ms(), &stop);
+        if let Some(guard) = guard {
+            match result {
+                Ok((added, removed)) => guard.settle(added, removed),
+                Err(_) => guard.mark_dirty(),
+            }
+        }
+    }
+
     /// Compress one file, reserving a checked upper bound for both compressed output and sidecar
     /// index BEFORE touching disk and settling net deltas atomically (R10#19, R11#7, R11#8).
     fn compress_throttled(&self, n: u64) {
@@ -1832,6 +1863,7 @@ impl Background {
                 self.disk_budget.as_deref(),
                 self.evidence_access,
             );
+            self.run_views();
             self.run_retain();
         }
         drop(turn);
@@ -1870,6 +1902,7 @@ impl Background {
                         .retain_lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.run_views();
                     self.run_retain();
                 }
                 next_sweep = Instant::now() + self.interval;

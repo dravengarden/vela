@@ -3,11 +3,11 @@
 //! The files are in the order of the streams and of their age. Partial states
 //! are merged in this order, so that the answer does not depend on threads.
 use super::columns::{self, Columnar};
-use super::{Reduce, Scope, bounds, from, has_filters, project_file, reasons, windows};
+use super::{Reduce, Scope, bounds, from, has_filters, project_file, reasons, views, windows};
 use crate::blocks::Blocks;
 use crate::discovery::Opened;
 use crate::{FsError, SegmentMeta, layout};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
@@ -91,7 +91,16 @@ pub(super) struct Source<'a> {
     keep: &'a [bool],
     blocks: Range<usize>,
 }
-impl Source<'_> {
+impl<'a> Source<'a> {
+    /// All blocks of a segment that `keep` has.
+    pub(super) fn new(path: &'a Path, meta: &'a SegmentMeta, keep: &'a [bool]) -> Self {
+        Self {
+            path,
+            meta: Some(meta),
+            keep,
+            blocks: 0..keep.len(),
+        }
+    }
     pub(super) fn wants(&self, block: usize) -> bool {
         self.blocks.contains(&block) && self.keep[block]
     }
@@ -151,6 +160,13 @@ struct Stream<'s> {
     /// Files that were not listed, and the numbers of those with a damaged index.
     unlisted: usize,
     damaged: BTreeSet<usize>,
+    history: History,
+}
+/// What a view has added to the files of a stream.
+#[derive(Default)]
+struct History {
+    view: Option<PathBuf>,
+    reasons: Vec<String>,
 }
 impl<'s> Stream<'s> {
     /// Accounts for all that the index of a block tells.
@@ -162,13 +178,14 @@ impl<'s> Stream<'s> {
         engine: &mut Engine<'_>,
     ) -> Result<Self, FsError> {
         dir.read_dir()?;
-        let listing = layout::list_for_query(dir, Some(pace))?;
+        let mut listing = layout::list_for_query(dir, Some(pace))?;
         // A condition on anything but service, level and time needs the records.
         let counted = uses_counts(p, engine)
             && spec.contains.is_none()
             && spec.code.is_none()
             && spec.field_equals.is_empty()
             && spec.filter.is_none();
+        let history = History::of(dir, &mut listing, p, pace, spec, engine, counted)?;
         if counted {
             push_counts(&listing.segments, p, spec, engine);
         }
@@ -223,6 +240,52 @@ impl<'s> Stream<'s> {
             what,
             unlisted: listing.unreadable,
             damaged,
+            history,
+        })
+    }
+}
+
+impl History {
+    /// Account for what a view of the stream has, and take it off the listing.
+    fn of(
+        dir: &Path,
+        listing: &mut layout::Listing,
+        p: &PhysicalPlan,
+        pace: &Pacer,
+        spec: &QuerySpec,
+        engine: &mut Engine<'_>,
+        counted: bool,
+    ) -> Result<Self, FsError> {
+        let Some(view) = views::Chosen::find(dir, p, engine, spec) else {
+            return Ok(Self::default());
+        };
+        let mut present: BTreeSet<u64> = listing
+            .segments
+            .iter()
+            .map(|(path, _)| path)
+            .chain(&listing.actives)
+            .filter_map(|path| views::generation(path))
+            .collect();
+        // One that went away since is in the listing, and one that is new is not.
+        present.extend(layout::store_names(dir)?.into_iter().map(|(n, _)| n));
+        let segments: BTreeMap<u64, &SegmentMeta> = listing
+            .segments
+            .iter()
+            .filter_map(|(path, meta)| Some((views::generation(path)?, meta)))
+            .collect();
+        let stream = views::Listed {
+            segments,
+            present,
+            history_only: counted,
+        };
+        let used = view.push(p, spec, pace, engine, &stream);
+        listing.unreadable += used.damaged;
+        listing.segments.retain(|(path, _)| {
+            views::generation(path).is_none_or(|n| !used.generations.contains(&n))
+        });
+        Ok(Self {
+            view: Some(view.dir()),
+            reasons: used.reasons,
         })
     }
 }
@@ -278,6 +341,7 @@ pub(super) struct Pending {
     dir: PathBuf,
     stream: usize,
     unlisted: usize,
+    history: History,
 }
 
 struct Reduction<'r, 'a> {
@@ -357,7 +421,10 @@ pub(super) fn reduce(
     let mut issues = opened.issues(|stream| {
         let files = (stream.stream, 0)..=(stream.stream, usize::MAX);
         let damaged = stream.unlisted + all.damaged.range(files).count();
-        reasons(&stream.dir, damaged, lower)
+        let history = &stream.history;
+        let mut issues = reasons(&stream.dir, damaged, lower, history.view.as_deref());
+        issues.extend(history.reasons.iter().cloned());
+        issues
     });
     pace.report(&mut issues);
     Ok(all.engine.finish(issues))
@@ -365,7 +432,7 @@ pub(super) fn reduce(
 
 impl<'r, 'a> Reduction<'r, 'a> {
     fn list(&mut self, dir: &Path) -> Result<(Pending, Stream<'r>), FsError> {
-        let stream = Stream::list(dir, self.p, self.pace, self.spec, &mut self.engine)?;
+        let mut stream = Stream::list(dir, self.p, self.pace, self.spec, &mut self.engine)?;
         let number = self.streams;
         self.streams += 1;
         let damaged = stream.damaged.iter().map(|&file| (number, file));
@@ -374,6 +441,7 @@ impl<'r, 'a> Reduction<'r, 'a> {
             dir: dir.to_path_buf(),
             stream: number,
             unlisted: stream.unlisted,
+            history: std::mem::take(&mut stream.history),
         };
         Ok((pending, stream))
     }

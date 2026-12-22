@@ -543,7 +543,8 @@ impl StreamCore {
             }
         }
         sync_dir(&self.dir);
-        self.next_n = max_n.checked_add(1);
+        let viewed = crate::compute::views::last_generation(&self.dir);
+        self.next_n = max_n.max(viewed.unwrap_or(0)).checked_add(1);
         // Keep appending to the newest raw file if it ends cleanly and is small,
         // so short-lived owners (one `vela emit` per call) do not create one
         // segment per run.
@@ -1648,6 +1649,7 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
     let mut freed = 0_u64;
 
     if let Some(StoreName::Segment(n)) = parse_store_name(name) {
+        crate::compute::views::before_removal(dir, n)?;
         let dup_raw = dir.join(active_name(n));
         if dup_raw.exists() && compressed_matches_committed_raw(payload, &dup_raw) {
             freed = freed.saturating_add(remove_active_and_sidecar(&dup_raw)?);
@@ -1682,6 +1684,18 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
         }
     }
     Ok(freed)
+}
+
+/// Remove a raw generation that retention no longer keeps, once the watermark says so.
+fn remove_pruned_raw(dir: &Path, path: &Path) -> Result<u64, FsError> {
+    if let Some(StoreName::Active(n)) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_store_name)
+    {
+        crate::compute::views::before_removal(dir, n)?;
+    }
+    Ok(remove_active_and_sidecar(path)?)
 }
 
 /// Delete the oldest segments past `retain_seconds` or while over `max_bytes`.
@@ -1836,7 +1850,7 @@ pub(crate) fn retain_with_delta_with_access(
         }
     }
     for path in to_remove_raw {
-        freed_bytes = freed_bytes.saturating_add(remove_active_and_sidecar(&path)?);
+        freed_bytes = freed_bytes.saturating_add(remove_pruned_raw(dir, &path)?);
         by_bytes += 1;
     }
     if by_age + by_bytes > 0 {
@@ -2404,7 +2418,7 @@ pub(crate) fn evict_raw_if_oldest_with_delta_access(
         return Ok((0, 0));
     }
     let (added, wm_freed) = record_pruned_with_delta_with_access(dir, eff_max, access)?;
-    let freed = remove_active_and_sidecar(&dir.join(&name))?;
+    let freed = remove_pruned_raw(dir, &dir.join(&name))?;
     sync_dir_checked(dir)?;
     Ok((added, freed.saturating_add(wm_freed)))
 }
@@ -2492,7 +2506,7 @@ pub(crate) fn evict_sealed_raw_if_oldest_in_with_delta_access(
     }
     let path = dir.join(&name);
     let (added, wm_freed) = record_pruned_with_delta_with_access(dir, eff_max, access)?;
-    let freed = remove_active_and_sidecar(&path)?;
+    let freed = remove_pruned_raw(dir, &path)?;
     sync_dir_checked(dir)?;
     Ok((added, freed.saturating_add(wm_freed)))
 }
@@ -2749,7 +2763,7 @@ pub fn retain_unopened_age_only_with_access(
                     record_pruned_with_delta_with_access(dir, max_ts, access)?;
                 added = added.saturating_add(wm_added);
                 freed = freed.saturating_add(wm_freed);
-                freed = freed.saturating_add(remove_active_and_sidecar(&raw_path)?);
+                freed = freed.saturating_add(remove_pruned_raw(dir, &raw_path)?);
                 sync_dir_checked(dir)?;
                 by_age += 1;
             }
@@ -2987,6 +3001,7 @@ impl LogFsStore {
         let access = self.core.access;
         let (a1, b1) = retain_with_access(self.core.dir(), self.core.policy(), now_ms, access)?;
         self.compress_finished();
+        crate::compute::views::maintain(self.core.dir(), access, now_ms, &|| false)?;
         let (a2, b2) = retain_with_access(self.core.dir(), self.core.policy(), now_ms, access)?;
         let (pruned_by_age, pruned_by_bytes) = (a1 + a2, b1 + b2);
         Ok(MaintainReport {

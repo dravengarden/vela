@@ -15,8 +15,10 @@ pub use limits::*;
 mod live;
 pub use live::*;
 mod reduce;
+mod summary;
 mod vm;
 pub use reduce::*;
+pub use summary::*;
 pub use vm::*;
 
 use serde::{Deserialize, Serialize};

@@ -1,4 +1,4 @@
-use crate::{Op, PhysicalPlan, Policy, Registers, RowSlots, Scalar as S, Type};
+use crate::{Op, PhysicalPlan, Policy, Registers, RowSlots, Scalar as S, Summary, Type};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -113,6 +113,28 @@ impl State {
                 None => self.failed = true,
             },
             (_, v) => self.fold(op, t, v),
+        }
+    }
+    /// [`Self::add`] for `count` values, of which a summary has what `op` needs.
+    fn add_summary(&mut self, op: Op, values: &Summary<'_>, bounds: &[f64], count: u64) {
+        self.pop.observe_many(values.min, count);
+        match op {
+            Op::Histogram => {
+                for (i, n) in values.counts.iter().enumerate() {
+                    // Each of the wanted bounds is one of those of the summary.
+                    let upper = values.bounds.get(i);
+                    let index =
+                        upper.map_or(bounds.len(), |upper| bounds.partition_point(|b| b < upper));
+                    self.buckets[index] += n;
+                }
+            }
+            Op::Sum => match values.sum {
+                Some(sum) => self.add_exact(sum),
+                None => self.failed = true,
+            },
+            Op::Min => self.fold(op, 0, values.min.clone()),
+            Op::Max => self.fold(op, 0, values.max.clone()),
+            _ => self.failed = true,
         }
     }
     fn count(&mut self, op: Op, t: u64, one: i64, count: u64) {
@@ -295,15 +317,33 @@ impl<'a> Engine<'a> {
         }
     }
     pub fn push(&mut self, t: u64, row: &mut RowSlots) {
-        self.push_weighted(t, row, 1);
+        self.push_weighted(t, row, 1, &[]);
     }
     /// [`Self::push`] for `n` equal rows, when the engine [ignores](Self::ignores_time)
     /// their times.
     pub fn push_many(&mut self, t: u64, row: &mut RowSlots, n: u64) {
         debug_assert!(n == 1 || self.ignores_time());
-        self.push_weighted(t, row, n);
+        self.push_weighted(t, row, n, &[]);
     }
-    fn push_weighted(&mut self, t: u64, row: &mut RowSlots, n: u64) {
+    /// [`Self::push_many`] for rows that can differ in slots with a summary. Such a
+    /// slot has one of the values, and the plan [allows](PhysicalPlan::summarizes) it.
+    pub fn push_summary(
+        &mut self,
+        t: u64,
+        row: &mut RowSlots,
+        n: u64,
+        summaries: &[Option<Summary<'_>>],
+    ) {
+        debug_assert!(self.ignores_time());
+        self.push_weighted(t, row, n, summaries);
+    }
+    fn push_weighted(
+        &mut self,
+        t: u64,
+        row: &mut RowSlots,
+        n: u64,
+        summaries: &[Option<Summary<'_>>],
+    ) {
         let p = self.plan;
         if !p.intersects(t, t) {
             return;
@@ -316,6 +356,8 @@ impl<'a> Engine<'a> {
             self.expire(t);
         }
         let mut missing = 0_u64;
+        // Slots whose values are not as they were stored. Their summary is void.
+        let mut replaced = 0_u64;
         for (i, ((slot, b), drift)) in row
             .0
             .iter_mut()
@@ -335,6 +377,7 @@ impl<'a> Engine<'a> {
                 drift.invalid += n;
                 b.invalid
             };
+            replaced |= 1 << i;
             match policy {
                 Policy::Default => *slot = S::from_json(b.default.as_ref().unwrap()).typed(b.ty),
                 Policy::Exclude => *slot = S::Excluded,
@@ -364,11 +407,11 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.reduce(t, row, missing, n);
+        self.reduce(t, row, missing, n, summaries, replaced);
     }
     fn expire(&mut self, t: u64) {
         while let Some((time, row, missing)) = self.tracker.expire(t) {
-            self.reduce(time, &row, missing, 1);
+            self.reduce(time, &row, missing, 1, &[], 0);
         }
     }
 
@@ -422,7 +465,15 @@ impl<'a> Engine<'a> {
             merge(p, self.overflow.get_or_insert_with(|| group(p)), g);
         }
     }
-    fn reduce(&mut self, t: u64, row: &RowSlots, missing: u64, count: u64) {
+    fn reduce(
+        &mut self,
+        t: u64,
+        row: &RowSlots,
+        missing: u64,
+        count: u64,
+        summaries: &[Option<Summary<'_>>],
+        replaced: u64,
+    ) {
         let p = self.plan;
         let mut key = Key(Vec::with_capacity(p.keys.len()));
         for &i in &p.keys {
@@ -465,7 +516,17 @@ impl<'a> Engine<'a> {
                 .enumerate()
             {
                 let old = s.pop;
-                s.add_many(r.op, t, v.clone(), &r.bounds, count);
+                let summary = if summaries.is_empty() {
+                    None
+                } else {
+                    p.plain(i)
+                        .filter(|slot| replaced & (1 << slot) == 0)
+                        .and_then(|slot| summaries[slot].as_ref())
+                };
+                match summary {
+                    Some(values) => s.add_summary(r.op, values, &r.bounds, count),
+                    None => s.add_many(r.op, t, v.clone(), &r.bounds, count),
+                }
                 if old.unknown != s.pop.unknown {
                     unknown |= 1 << i;
                 }

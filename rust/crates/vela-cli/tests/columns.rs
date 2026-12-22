@@ -918,3 +918,225 @@ fn projected_filters_and_aggregates_equal_the_original_rows() {
         assert_eq!(before, &after);
     }
 }
+
+fn view(step_ms: u64) -> vela_fs::compute::views::View {
+    vela_fs::compute::views::View {
+        name: "all".into(),
+        fields: [
+            "service",
+            "level",
+            "event_name",
+            "attributes.cache",
+            "attributes.status",
+            "attributes.mixed",
+            "attributes.never",
+            "attributes.resource.zone",
+        ]
+        .map(String::from)
+        .into(),
+        measures: [
+            ("attributes.size".to_owned(), vec![0.5, 1.0, 2.0, 1e9]),
+            ("attributes.time".to_owned(), vec![-1.0, 0.0, 10.0, 100.0]),
+        ]
+        .into(),
+        step_ms,
+        retain_seconds: 0,
+        max_bytes: 64 << 20,
+        max_rows: 100_000,
+    }
+}
+
+/// Uses of measures, with every way to treat what is not a number.
+fn measured() -> Vec<PhysicalPlan> {
+    let mut plans = Vec::new();
+    for policy in ["unknown", "exclude", "default"] {
+        for (attr, kind, reduce) in [
+            (
+                "attributes.size",
+                "int",
+                json!({"sum": {"op": "sum", "expr": "m"}, "h": {"op": "histogram", "expr": "m", "bounds": [1.0, 1e9]},
+                    "least": {"op": "min", "expr": "m"}, "most": {"op": "max", "expr": "m"}, "n": {"op": "count"}}),
+            ),
+            (
+                "attributes.time",
+                "double",
+                json!({"h": {"op": "histogram", "expr": "m", "bounds": [0.0, 100.0]},
+                    "least": {"op": "min", "expr": "m"}, "most": {"op": "max", "expr": "m"}, "n": {"op": "count"},
+                    "errors": {"op": "count_if", "expr": "s >= 500"}}),
+            ),
+        ] {
+            let mut field = json!({"attr": attr, "type": kind});
+            if policy != "unknown" {
+                field["missing"] = json!(policy);
+                field["invalid"] = json!(policy);
+            }
+            if policy == "default" {
+                field["default"] = if kind == "int" { json!(7) } else { json!(7.5) };
+            }
+            for group in [json!([]), json!(["c"])] {
+                let plan = json!({"version": 1, "group_by": group, "reduce": reduce,
+                    "fields": {"m": field, "c": {"attr": "attributes.cache", "type": "string"},
+                        "s": {"attr": "attributes.status", "type": "int"}},
+                    "select": "c != 'bypass'", "post": {"span": "most - least"}});
+                plans.push(vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap());
+            }
+        }
+    }
+    plans
+}
+
+/// Whether the view has all that a plan needs.
+fn answered(plan: &PhysicalPlan) -> bool {
+    let view = view(1000);
+    let logical = &plan.logical.plan;
+    let fields = logical.fields.values();
+    let reducers = logical.reduce.values();
+    vela_compute::Engine::new(plan).ignores_time()
+        && reducers.clone().count() > 0
+        && fields.clone().all(|field| {
+            view.fields.contains(&field.attr) || view.measures.contains_key(&field.attr)
+        })
+}
+
+#[test]
+fn a_view_answers_as_the_records_do_after_they_are_gone() {
+    let raw = Temp::new("view-raw");
+    let viewed = Temp::new("view-only");
+    let mut random = Random(0x5DEE_CE66_D1CE_4E5B);
+    let definitions = definitions();
+    let policy = || {
+        Some(vela_fs::Policy {
+            segment_bytes: 32 << 10,
+            retain_seconds: 3600,
+            ..Default::default()
+        })
+    };
+    let mut stores = [&raw.0, &viewed.0].map(|dir| LogFsStore::open(dir, policy()).unwrap());
+    vela_fs::compute::views::declare(&viewed.0, &[view(1000)], vela_fs::EvidenceAccess::Private)
+        .unwrap();
+    for i in 0..1500 {
+        let mut rec = record(&mut random, i, false);
+        if random.below(4) > 0 {
+            let n = random.below(1000) as i64;
+            let size = random.one(&[
+                json!(n),
+                json!(1_i64 << 53),
+                json!(1),
+                json!(1.5),
+                json!("x"),
+            ]);
+            rec.attributes.insert("size".into(), size);
+        }
+        if random.below(4) > 0 {
+            let x = random.below(100_000) as f64 / 700.0 - 5.0;
+            let time = random.one(&[json!(x), json!(0.0), json!(100.0), json!(3), json!(null)]);
+            rec.attributes.insert("time".into(), time);
+        }
+        let definition = random.one(&definitions);
+        for store in &mut stores {
+            store.write(&rec, definition.as_ref()).unwrap();
+        }
+    }
+    let [mut raw_store, mut viewed_store] = stores;
+    raw_store.maintain_report(T0, true).unwrap();
+    viewed_store.maintain_report(T0, true).unwrap();
+    let specs = [
+        QuerySpec::default(),
+        QuerySpec {
+            from_ms: Some(T0),
+            to_ms: Some(T0 + 999),
+            ..Default::default()
+        },
+        QuerySpec {
+            service: Some("api".into()),
+            min_level: Some(Severity::Warning),
+            ..Default::default()
+        },
+        // Not on whole steps.
+        QuerySpec {
+            from_ms: Some(T0 + 300),
+            ..Default::default()
+        },
+    ];
+    let threads = |max_threads| Limits {
+        profile: Some("performance".into()),
+        max_threads: Some(max_threads),
+        ..Default::default()
+    };
+    let scan = |dir: &PathBuf, plan: &PhysicalPlan, spec: &QuerySpec, n| {
+        let pace = Pacer::new(threads(n).resolve().unwrap(), false);
+        json!(filtered_scan(dir, plan, &pace, spec).unwrap())
+    };
+    // Those that a view cannot answer all take the same path.
+    let plans: Vec<_> = plans()
+        .into_iter()
+        .chain(measured())
+        .enumerate()
+        .filter(|(i, plan)| answered(plan) || i % 5 == 0)
+        .map(|(_, plan)| plan)
+        .collect();
+    let mut wanted = Vec::new();
+    for (i, plan) in plans.iter().enumerate() {
+        for (j, spec) in specs.iter().enumerate() {
+            let expected = scan(&raw.0, plan, spec, 1);
+            for n in [1, 4] {
+                assert_eq!(
+                    scan(&viewed.0, plan, spec, n),
+                    expected,
+                    "plan {i} spec {j}"
+                );
+            }
+            wanted.push(expected);
+        }
+    }
+    // Some of the records go, and then all.
+    let report = vela_fs::compute::views::report(&viewed.0);
+    assert_eq!((report.len(), report[0].skipped), (1, 0));
+    assert!(report[0].parts > 3, "{report:?}");
+    let segments = |dir: &PathBuf| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|end| end == "col"))
+            .collect();
+        names.sort();
+        names
+    };
+    let last = 1500;
+    for now in [T0 + 3_600_000 + last / 2, T0 + 7_200_000 + last] {
+        viewed_store.maintain_report(now, false).unwrap();
+        let left = segments(&viewed.0).len();
+        assert_eq!(left == 0, now > T0 + 7_200_000, "{left}");
+        let mut answers = 0;
+        let mut wanted = wanted.iter();
+        for (i, plan) in plans.iter().enumerate() {
+            for (j, spec) in specs.iter().enumerate() {
+                let expected = wanted.next().unwrap();
+                let got = scan(&viewed.0, plan, spec, 4);
+                if got != *expected && (!answered(plan) || j == 3) {
+                    // It says what is missing instead.
+                    let reasons = got["reasons"].to_string();
+                    let known = reasons.contains("pruned data") || reasons.contains("in steps of");
+                    assert!(known, "plan {i} spec {j}: {reasons}");
+                    continue;
+                }
+                answers += 1;
+                assert_eq!(&got, expected, "plan {i} spec {j}, {left} segments");
+            }
+        }
+        assert!(answers > 60, "{answers}");
+    }
+    // The next generation does not take a number that a part has.
+    drop(viewed_store);
+    let mut again = LogFsStore::open(&viewed.0, policy()).unwrap();
+    let rec = record(&mut random, 10, false);
+    again.write(&rec, None).unwrap();
+    again.maintain_report(T0, true).unwrap();
+    raw_store.write(&rec, None).unwrap();
+    raw_store.maintain_report(T0, true).unwrap();
+    let spec = QuerySpec::default();
+    assert_eq!(
+        scan(&viewed.0, &plans[0], &spec, 1),
+        scan(&raw.0, &plans[0], &spec, 1)
+    );
+}

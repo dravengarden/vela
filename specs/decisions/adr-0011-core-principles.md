@@ -1,0 +1,86 @@
+---
+type: adr
+status: accepted
+description: Set the principles that decide design questions, AI first, an API apart from its implementation, and storage that changes only for large gains.
+---
+
+# ADR 0011 — Core principles
+
+## Status
+
+Accepted. Where an older design record disagrees, this one decides.
+
+## Context
+
+Vela's main user is an AI agent that has a question about telemetry and
+cannot see a dashboard. Features now arrive faster than the first design
+expected: views, evaluations, new reducers. Without shared principles each
+one would bring its own commands and would tie callers to the way it is
+built.
+
+## Decision
+
+Apply these in order. An earlier principle wins over a later one.
+
+### 1. Answers an agent can rely on
+
+- Judge a query feature by how often an agent gets a correct answer with it,
+  in how many calls and at what cost. Measure that before and after a change.
+- The query layer may be complex inside if that makes it more correct, more
+  expressive or easier to use. Complexity a caller has to know about counts
+  against it.
+- Never present a wrong or incomplete answer as a good one. Every answer
+  states its coverage. An error says what was wrong and what would be valid.
+- An agent can find out what exists, check a plan and learn its cost without
+  running it.
+
+### 2. The API says what to compute, never how
+
+- A plan names inputs, fields, conditions, groups, measures, time and
+  ordering. It does not name files, segments, indexes, views, threads or
+  passes.
+- The same plan has the same meaning whether it is answered from raw data, a
+  view or a cache, on one host or several. An answer may describe how it was
+  produced, for diagnosis. No caller needs that to read it.
+- Resource limits and freshness are part of the question. They are stated in
+  units a caller understands, such as bytes read, rows and age.
+
+### 3. General operations before special features
+
+- Extend the plan with an operation that composes with the others. Add a
+  command for one domain only as a plan that is already written, so that its
+  definition can be shown, changed and combined.
+- Vela's core knows records, spans, samples, time and entities. Domains such
+  as releases, agents or experiments are conventions and plans on top.
+- Add operations, fields and functions without changing the meaning of a
+  plan that already works. Refuse what is unknown. Never ignore it.
+
+### 4. Storage stays, until a change is worth it
+
+- Keep the format while it serves the queries. Change it when a measurement
+  shows poor performance, or a new idea promises a large gain and a
+  benchmark confirms it. Small gains do not justify a new format.
+- Compatibility is not a goal. Do not keep readers or writers for old formats
+  in the product, and do not let an old format limit a new one.
+- Migrate data when it can be converted at a reasonable cost, with an explicit
+  one-time command that keeps the original until the result is verified. When
+  it cannot, say so in the changelog and leave the old store untouched.
+- Data derived from other data, such as views and indexes, is rebuilt and
+  never migrated.
+
+### What does not change
+
+The [honest coverage](adr-0004-offline-coverage.md),
+[single owner with independent readers](adr-0001-plain-file-storage.md) and
+[raw data stays on the host](adr-0010-cloudflare-native-hub.md) decisions
+hold. Nothing here permits deleting raw data because a view covers it.
+
+## Consequences
+
+- A proposal for a query feature shows the plan an agent would write and how
+  its correctness was tested, not only its speed.
+- Views are not addressed by name in a query. The planner chooses them, and
+  the result has to equal the one from raw data.
+- Breaking the API or the format needs no transition period before 1.0. It
+  needs a changelog entry and, where possible, a migration.
+- An agent's failure to use a feature correctly is a defect of the feature.

@@ -25,6 +25,7 @@ operational guidance and historical design records remain in
 - [ADR 0008 — Export delivery tiers](decisions/adr-0008-export-delivery-tiers.md) — Separate local retention, selective notification and full export guarantees.
 - [ADR 0009 — Opt-in L0 off-host relay](decisions/adr-0009-opt-in-l0-off-host-relay.md) — Permit raw L0 export only under explicit privacy, quota and recovery controls.
 - [ADR 0010 — Cloudflare-native Hub, no raw off-host export](decisions/adr-0010-cloudflare-native-hub.md) — Keep raw telemetry on hosts and replace all off-host export with a Cloudflare-native event Hub.
+- [ADR 0011 — Core principles](decisions/adr-0011-core-principles.md) — Set the principles that decide design questions, AI first, an API apart from its implementation, and storage that changes only for large gains.
 
 ## specs/domains
 

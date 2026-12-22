@@ -3,8 +3,8 @@
 This is the public planning surface for Vela. It describes capability
 boundaries, not delivery dates. A feature moves to **Available** only when its
 contract, failure behaviour, and tests are documented. Every item is judged
-against the design principle: very-high-probability reliability, minimal
-application impact, and no complexity for rare losses.
+against the [core principles](specs/decisions/adr-0011-core-principles.md),
+with very-high-probability reliability and minimal application impact.
 
 ## Status definitions
 
@@ -13,7 +13,7 @@ application impact, and no complexity for rare losses.
 | Available | Shipped with a documented contract and tests |
 | Planned | Direction accepted; not yet implemented |
 | Deferred | Intentionally outside the current product boundary |
-| Non-goal | Will not be built; contradicts the design principle |
+| Non-goal | Will not be built; contradicts the core principles |
 
 ## Available
 
@@ -69,6 +69,9 @@ application impact, and no complexity for rare losses.
 
 ### Store maintenance
 
+- **One-time migration of stores.** The next change of a format comes with a
+  command that converts the previous one and keeps the original until the
+  result is verified. Vela still reads and writes one format.
 - `vela maintain --verify`, renaming damaged segments with a `~` suffix
   (journald style) so they are skipped without rescanning.
 - Lower OS CPU and I/O priority for background compression.
@@ -78,7 +81,6 @@ application impact, and no complexity for rare losses.
 - Archive backfill, full export, gRPC reception and additional acquisition
   adapters. Read-only sources remain independent of acquisition.
 - **Multiple writers per stream.**
-- **Migration of stores.** Vela reads one storage format and refuses others.
 - **Windows** builds, and Intel macOS CLI builds.
 
 ## Non-goals

@@ -34,6 +34,20 @@ Operating rules for coding agents and humans working in this repository.
   | `examples/` | Reference `vela.toml` and 20-line official OTel SDK recipes |
   | `skills/vela/` | Agent skill for integrating with Vela and diagnosing production systems |
 
+## Core principles
+
+[ADR 0011](specs/decisions/adr-0011-core-principles.md) decides design
+questions, in this order:
+
+1. **Answers an agent can rely on.** Judge query features by how often an agent
+   gets a correct answer. The query layer may be complex inside.
+2. **The API says what to compute, never how.** Plans do not name files, views
+   or indexes.
+3. **General operations before special features.** A domain command is a plan
+   that is already written.
+4. **Storage stays, until a change is worth it.** Change it for a large, measured
+   gain. Migrate data where possible. Compatibility is not a goal.
+
 ## Living specifications
 
 - Use [specs/README.md](specs/README.md) for durable architecture, domain

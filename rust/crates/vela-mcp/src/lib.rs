@@ -268,6 +268,7 @@ impl McpServer {
                 .copied()
                 .filter(|f| match *f {
                     "plan_v1" => self.permits("plan"),
+                    "sql_v1" => self.permits("sql"),
                     "records_cursor_v1" => self.permits("records"),
                     "trace_cursor_v1" => self.permits("trace"),
                     _ => true,
@@ -291,8 +292,8 @@ impl McpServer {
             return Err(json!({
                 "error": format!("unknown describe topic `{topic}`"),
                 "valid_topics": [
-                    "root", "targets", "capabilities", "status", "logs", "plan", "records", "aggregate",
-                    "metrics", "trace", "errors.top", "errors.show", "errors.compare",
+                    "root", "targets", "capabilities", "status", "logs", "plan", "sql", "records",
+                    "aggregate", "metrics", "trace", "errors.top", "errors.show", "errors.compare",
                     "slow.top", "slow.show", "perf.compare", "episodes", "evidence", "job"
                 ]
             }));
@@ -665,6 +666,9 @@ fn parse_operation(
             service: svc,
             step_ms: args.get("step_ms").and_then(Value::as_u64),
         }),
+        "sql" => Ok(OperationV1::Sql {
+            sql: str_req("sql")?,
+        }),
         "records" | "plan" => {
             let mut value = args.clone();
             value["op"] = op_name.into();
@@ -742,6 +746,9 @@ fn parse_operation(
 pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
     Some(match topic {
         "plan" => r#"type PlanArgs={op:"plan",plan:object}"#,
+        "sql" => {
+            r#"type SqlArgs={op:"sql";sql:string;target?:string|string[];since?:string;from?:string;to?:string;limit?:number;max_bytes?:number;encoding?:"objects"|"rows"};// Tables: logs(ts_ms,received_ns,service,level,event_name,trace_id,span_id,body,attributes,resource,scope,vela_key), spans(ts_ms,end_ms,duration_ms,received_ns,service,name,kind,status,trace_id,span_id,parent_span_id,attributes,resource,scope,vela_key), annotations(ts_ms,service,name,score_value,score_label,explanation,trace_id,span_id,vela_key), metric_series(series_id,service,name,kind,temporality,monotonic,unit,labels,resource,scope), metrics(ts_ms,start_ms,received_ns,series_id,service,name,kind,value,value_int,hist_count,hist_sum,hist_json,flags). SQLite JSON1+REGEXP."#
+        }
         "status" => {
             "type StatusArgs={target?:string|string[];service?:string;since?:string;encoding?:\"objects\"|\"rows\";max_bytes?:number};"
         }

@@ -103,7 +103,10 @@ true` when `signals.metrics.enabled = false` or when neither global
 per-service RED caps below the reserved overflow floor.
 
 Each `[[streams]]` override may override `max_age` (including `"0"` for
-age-unlimited retention bounded by byte caps), `max_bytes`, `sync_interval`,
+age-unlimited retention bounded by byte caps), `keep` (sticky opt-in for
+permanent log/trace streams; implies `max_age = "0"`, rejected on metrics or
+with non-zero `max_age`, and preflight refuses downgrading an existing on-disk
+`keep = true` stream back to `keep = false`), `max_bytes`, `sync_interval`,
 `seal_idle`, `traces.mode` (`off | errors_slow | summary | full`), and
 `traces.slow_threshold_ms` while inheriting every omitted field from global
 defaults. Policy resolution happens per canonical `service.name` before trace
@@ -118,6 +121,7 @@ for 30 days. Surface early eviction as a gap.
 - Verified-by: `test:rust/crates/vela-server/src/config.rs::raw_budgets_and_retention_preflight`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::byte_eviction_preserves_proof_and_records_gap`
 - Verified-by: `test:rust/crates/vela-server/src/config.rs::diagnostic_and_red_preflight`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::kept_stream_config_validation_and_downgrade_refused`
 
 `[[views]]` is optional and declares what outlives the records of the streams that
 its `service` and `signal` select. The example shows it, and the skill tells agents to

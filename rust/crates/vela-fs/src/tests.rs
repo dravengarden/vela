@@ -4583,6 +4583,7 @@ fn unlimited_max_age_skips_age_pruning_but_enforces_byte_cap() {
         zstd_level: 1,
         seal_idle_seconds: 0,
         sync_interval_ms: 0,
+        keep: false,
     };
     policy
         .validate()
@@ -5065,4 +5066,251 @@ fn an_unfinished_seal_is_compared_within_the_budget() {
         assert_eq!((listing.unreadable, left), (unreadable, rest));
         assert_eq!(listing.actives.len(), 1);
     }
+}
+
+#[test]
+fn kept_stream_never_evicts_and_refuses_when_full() {
+    let tmp = TempDir::new("kept-stream-full");
+    let dir = &tmp.0;
+    let policy = Policy {
+        retain_seconds: 0,
+        rotate_seconds: 600,
+        segment_bytes: 4096,
+        max_bytes: 16 * 1024,
+        zstd_level: 1,
+        seal_idle_seconds: 0,
+        sync_interval_ms: 0,
+        keep: true,
+    };
+    policy.validate().expect("valid keep policy");
+    // keep = true with non-zero retain_seconds must fail validation.
+    let bad = Policy {
+        retain_seconds: 3600,
+        ..policy.clone()
+    };
+    assert!(bad.validate().is_err());
+
+    let mut store = LogFsStore::open(dir, Some(policy.clone())).expect("open kept");
+    let mut accepted = 0_usize;
+    let mut refused = false;
+    for i in 0..200_u64 {
+        let mut r = rec(i, T0);
+        r.msg = format!("kept-payload-{i:04}-{}", "x".repeat(180));
+        match store.write_legacy_row(&r) {
+            Ok(()) => accepted += 1,
+            Err(FsError::DiskBudgetExceeded { .. }) => {
+                refused = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    assert!(accepted > 0, "must accept records within budget");
+    assert!(
+        refused,
+        "must refuse write once kept stream exceeds max_bytes"
+    );
+    store.flush().expect("flush accepted records");
+    // Retention must never delete kept segments even with very old timestamps.
+    store
+        .maintain(T0 + 365 * 86_400_000)
+        .expect("maintain kept");
+    drop(store);
+
+    let (rows, _) = query_dir(dir, &QuerySpec::default()).expect("query kept");
+    assert_eq!(
+        rows.len(),
+        accepted,
+        "all previously accepted kept records must remain intact"
+    );
+
+    // Reopening with keep = false must be refused.
+    let downgrade = Policy {
+        keep: false,
+        ..policy
+    };
+    let err = LogFsStore::open(dir, Some(downgrade)).err();
+    assert!(
+        matches!(err, Some(FsError::InvalidPolicy(_))),
+        "clearing keep = true must fail closed: {err:?}"
+    );
+}
+
+#[test]
+fn vela_key_latest_wins_across_all_readers_and_segments() {
+    let tmp = TempDir::new("vela-key-readers");
+    let dir = &tmp.0;
+    let policy = Policy {
+        retain_seconds: 0,
+        rotate_seconds: 3600,
+        segment_bytes: 8 * 1024,
+        max_bytes: 2 * 1024 * 1024,
+        zstd_level: 1,
+        seal_idle_seconds: 0,
+        sync_interval_ms: 0,
+        keep: true,
+    };
+    let mut store = LogFsStore::open(dir, Some(policy)).expect("open");
+    let def = Arc::new(vela_core::Definition::service("evals"));
+    let mk = |ts_ms: u64, recv_ms: u64, sev: u8, msg: &str, key: Option<&str>| {
+        let mut attrs = serde_json::Map::new();
+        if let Some(k) = key {
+            attrs.insert(
+                vela_core::VELA_KEY_ATTR.into(),
+                serde_json::Value::String(k.into()),
+            );
+        }
+        attrs.insert("version".into(), serde_json::Value::String(msg.into()));
+        vela_core::LogRecord {
+            time_unix_nano: Some(ts_ms * 1_000_000),
+            received_unix_nano: recv_ms * 1_000_000,
+            severity_number: Some(sev),
+            body: Some(serde_json::Value::String(msg.into())),
+            attributes: attrs,
+            ..Default::default()
+        }
+    };
+
+    // Gen 1 (sealed VLC1): k1 = error @ T0+1000, k2 = info @ T0+1000, unkeyed = info.
+    store
+        .write(
+            &mk(T0 + 1000, T0 + 1000, 17, "k1-v1-err", Some("k1")),
+            Some(&def),
+        )
+        .unwrap();
+    store
+        .write(
+            &mk(T0 + 1000, T0 + 1001, 9, "k2-v1", Some("k2")),
+            Some(&def),
+        )
+        .unwrap();
+    store
+        .write(&mk(T0 + 1000, T0 + 1002, 9, "plain-1", None), Some(&def))
+        .unwrap();
+    store.flush().unwrap();
+    store.rotate_now(T0 + 1500).unwrap();
+
+    // Gen 2 (active): k1 corrected to INFO with EARLIER event timestamp (T0+500)!
+    // k2 updated twice in the same active file -> last write wins.
+    store
+        .write(
+            &mk(T0 + 500, T0 + 2000, 9, "k1-v2-fixed", Some("k1")),
+            Some(&def),
+        )
+        .unwrap();
+    store
+        .write(
+            &mk(T0 + 1000, T0 + 2001, 9, "k2-v2", Some("k2")),
+            Some(&def),
+        )
+        .unwrap();
+    store
+        .write(
+            &mk(T0 + 1000, T0 + 2002, 13, "k2-v3-warn", Some("k2")),
+            Some(&def),
+        )
+        .unwrap();
+    store.flush().unwrap();
+    drop(store);
+
+    // 1. query_dir_report: must see exactly 3 logical rows (k1-v2-fixed, k2-v3-warn, plain-1).
+    let rep = query_dir_report(dir, &QuerySpec::default()).unwrap();
+    assert!(!rep.incomplete() && !rep.truncated, "rep: {rep:?}");
+    let mut msgs: Vec<&str> = rep.records.iter().map(|r| r.msg.as_str()).collect();
+    msgs.sort_unstable();
+    assert_eq!(msgs, vec!["k1-v2-fixed", "k2-v3-warn", "plain-1"]);
+
+    // 2. query_dir with min_level = Error: k1-v1-err must NOT ghost-reappear!
+    let err_spec = QuerySpec {
+        min_level: Some(Severity::Error),
+        ..Default::default()
+    };
+    let (err_rows, _) = query_dir(dir, &err_spec).unwrap();
+    assert!(
+        err_rows.is_empty(),
+        "superseded error record must not ghost-reappear behind level filter: {err_rows:?}"
+    );
+
+    // 3. aggregate_dir: total count must be 3 (2 info + 1 warning, 0 error), bypassing block counts!
+    let agg = aggregate_dir(
+        dir,
+        &AggregateSpec {
+            group_by: vec!["level".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let total: u64 = agg.groups.iter().map(|g| g.count).sum();
+    assert_eq!(total, 3, "aggregate groups: {:?}", agg.groups);
+    assert!(
+        !agg.groups
+            .iter()
+            .any(|g| g.key.get("level").map(String::as_str) == Some("error")),
+        "error group must be absent after correction: {:?}",
+        agg.groups
+    );
+
+    // 4. compute::optimized_scan vs reference_scan: both see 3 rows.
+    let plan_doc = serde_json::json!({
+        "version": 1,
+        "reduce": { "n": { "op": "count" } }
+    });
+    let physical = vela_cel::check(serde_json::from_value(plan_doc).unwrap()).unwrap();
+    let opt = compute::optimized_scan(dir, &physical).unwrap();
+    let reference = compute::reference_scan(dir, &physical).unwrap();
+    assert_eq!(serde_json::json!(opt), serde_json::json!(reference));
+    assert_eq!(
+        serde_json::json!(opt)["results"][0]["values"]["n"]["value"],
+        3
+    );
+
+    // 5. compute::visit_committed_fenced: unfenced sees 3 winners; fenced at T0+1500 sees gen-1 winners!
+    let mut unfenced = Vec::new();
+    let issues = compute::visit_committed_fenced(
+        dir,
+        0,
+        false,
+        None,
+        None,
+        true,
+        &interactive(),
+        |_, rec, _| {
+            unfenced.push(
+                rec.body
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+                    .to_owned(),
+            );
+        },
+    )
+    .unwrap();
+    assert!(issues.is_empty());
+    unfenced.sort();
+    assert_eq!(unfenced, vec!["k1-v2-fixed", "k2-v3-warn", "plain-1"]);
+
+    let mut fenced = Vec::new();
+    compute::visit_committed_fenced(
+        dir,
+        0,
+        false,
+        None,
+        Some((T0 + 1500) * 1_000_000),
+        true,
+        &interactive(),
+        |_, rec, _| {
+            if rec.received_unix_nano <= (T0 + 1500) * 1_000_000 {
+                fenced.push(
+                    rec.body
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        },
+    )
+    .unwrap();
+    fenced.sort();
+    assert_eq!(fenced, vec!["k1-v1-err", "k2-v1", "plain-1"]);
 }

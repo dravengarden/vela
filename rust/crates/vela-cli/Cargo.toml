@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 vela-observability-query = { workspace = true }
+vela-observability-sql = { workspace = true }
 vela-observability-mcp = { workspace = true }
 vela-observability-cel.workspace = true
 vela-observability-compute.workspace = true

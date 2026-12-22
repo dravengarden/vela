@@ -133,3 +133,27 @@ the CLI exits 3 for partial aggregates.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::ordinary_aggregation_bounds_groups_and_reports_omitted_records`
 - Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::aggregate_group_limit_exits_partial`
+
+### req-sq4m8r: Read-only native SQL over local storage
+
+Provide `vela sql` (backed by `vela-observability-sql`) embedding a sandboxed,
+strictly read-only SQLite 3 virtual-table engine directly over Vela's lock-free
+local stores (`logs`, `spans`, `annotations` temp view over
+`event_name = 'gen_ai.evaluation.result'`, `metric_series` carrying full OTLP
+`resource` and `scope` JSON, and `metrics`) without materializing an on-disk
+SQLite database. Enforce single-statement validation, a read-only authorizer
+blocking mutations/DDL/`ATTACH`/`PRAGMA`/`load_extension`, linear-time bounded
+`REGEXP`, conservative `xBestIndex` pushdown (`omit = false`) preserving
+sub-millisecond timestamp precision, pre-SQLite secret scrubbing, `vela.key`
+latest-wins deduplication, compute-limit pacing and wall-time/memory/row/byte
+caps, duplicate-column rejection under `encoding = "objects"`, and honest
+`coverage`/`truncated`/`reasons` reporting (never silently reporting an
+inaccessible or missing data directory as empty `complete`).
+
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::sandbox_blocks_mutations_multi_statements_and_load_extension`
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::logs_annotations_vela_key_and_presqlite_redaction`
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::metric_series_preserves_resource_and_metrics_keeps_subms_samples`
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::duplicate_column_rejected_in_objects_encoding_and_allowed_in_rows`
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::spans_table_query_limit_truncation_and_inaccessible_dir_unavailable`
+- Verified-by: `test:rust/crates/vela-cli/tests/limits.rs::every_command_takes_limits_and_says_when_time_is_up`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::sql_cli_exec_and_mcp_roundtrip`

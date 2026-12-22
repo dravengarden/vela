@@ -10,6 +10,7 @@ members = [
     "crates/vela-otlp",
     "crates/vela-sources",
     "crates/vela-server",
+    "crates/vela-sql",
     "crates/vela-query",
     "crates/vela-mcp",
     "crates/vela-cli",
@@ -35,6 +36,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 thiserror = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "vtab", "hooks", "functions", "limits"] }
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
@@ -57,6 +59,7 @@ vela-observability-fs = { path = "crates/vela-fs", version = "=0.3.0" }
 vela-observability-otlp = { path = "crates/vela-otlp", version = "=0.3.0" }
 vela-observability-sources = { path = "crates/vela-sources", version = "=0.3.0" }
 vela-observability-server = { path = "crates/vela-server", version = "=0.3.0" }
+vela-observability-sql = { path = "crates/vela-sql", version = "=0.3.0" }
 vela-observability-query = { path = "crates/vela-query", version = "=0.3.0" }
 vela-observability-mcp = { path = "crates/vela-mcp", version = "=0.3.0" }
 vela-observability-mem = { path = "crates/vela-mem", version = "=0.3.0" }

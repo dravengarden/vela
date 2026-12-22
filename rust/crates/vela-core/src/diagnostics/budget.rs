@@ -21,20 +21,21 @@ fn size(v: &impl serde::Serialize) -> usize {
 
 fn priority(k: &str) -> u8 {
     match k {
-        "error.type" => 0,
-        k if exception(k) => 1,
-        "http.request.method" => 2,
-        "http.route" => 3,
-        "http.response.status_code" => 4,
-        "rpc.service" => 5,
-        "rpc.method" => 6,
-        "db.system.name" => 7,
-        "db.system" => 8,
-        "db.operation.name" => 9,
-        "server.address" => 10,
-        "url.template" => 11,
-        k if k.starts_with("code.") => 12,
-        _ => 13,
+        crate::VELA_KEY_ATTR => 0,
+        "error.type" => 1,
+        k if exception(k) => 2,
+        "http.request.method" => 3,
+        "http.route" => 4,
+        "http.response.status_code" => 5,
+        "rpc.service" => 6,
+        "rpc.method" => 7,
+        "db.system.name" => 8,
+        "db.system" => 9,
+        "db.operation.name" => 10,
+        "server.address" => 11,
+        "url.template" => 12,
+        k if k.starts_with("code.") => 13,
+        _ => 14,
     }
 }
 
@@ -66,13 +67,16 @@ fn select(input: Fields, d: &mut Drops) -> Fields {
     let mut attrs = Fields::new();
     let mut bytes = 2;
     for (k, v) in sorted {
-        if attrs.len() < 16 {
-            let cost = size(&k) + size(&v) + 1 + usize::from(!attrs.is_empty());
-            if bytes + cost <= 2048 {
-                attrs.insert(k, v);
-                bytes += cost;
-                continue;
-            }
+        // Always retain a valid `vela.key` upsert key first so diagnostic/summary
+        // projections never silently turn a correction into an append-only duplicate.
+        let is_key = k == crate::VELA_KEY_ATTR
+            && v.as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= crate::MAX_VELA_KEY_BYTES);
+        let cost = size(&k) + size(&v) + 1 + usize::from(!attrs.is_empty());
+        if is_key || (attrs.len() < 16 && bytes + cost <= 2048) {
+            attrs.insert(k, v);
+            bytes += cost;
+            continue;
         }
         d.attributes(1);
     }
@@ -578,5 +582,51 @@ pub fn project(
     r.attributes.extend(canonical);
     if span {
         r.attributes.insert("otel.span".into(), meta.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::{Projection, Signal};
+    use serde_json::json;
+
+    #[test]
+    fn vela_key_survives_diagnostic_attribute_budget_eviction() {
+        let mut r = LogRecord {
+            time_unix_nano: Some(1_700_000_000_000_000_000),
+            received_unix_nano: 1_700_000_000_000_000_000,
+            severity_number: Some(17),
+            body: Some(json!("failed span")),
+            ..Default::default()
+        };
+        r.attributes
+            .insert(crate::VELA_KEY_ATTR.into(), json!("eval:suite1:q42"));
+        // Add > 40 unrelated low-priority attributes so `select` must evict over the 32-attribute cap.
+        for i in 0..48 {
+            r.attributes
+                .insert(format!("custom.attr_{i:02}"), json!("x".repeat(120)));
+        }
+        r.attributes.insert(
+            "otel.span".into(),
+            json!({
+                "name": "eval.grade",
+                "kind": 1,
+                "status": "error",
+                "duration_ms": 2500
+            }),
+        );
+        project(
+            &mut r,
+            Signal::Span("error"),
+            Projection::Diagnostic,
+            None,
+            4096,
+        );
+        assert_eq!(
+            r.attributes.get(crate::VELA_KEY_ATTR),
+            Some(&json!("eval:suite1:q42")),
+            "vela.key must survive diagnostic attribute truncation"
+        );
     }
 }

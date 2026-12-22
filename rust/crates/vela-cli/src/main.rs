@@ -113,6 +113,43 @@ enum Commands {
         #[command(subcommand)]
         action: compute::Action,
     },
+    /// Run a read-only SQL query over local Vela logs, spans, annotations, and raw metrics.
+    Sql {
+        /// SQL SELECT statement (omit with --file or --schema).
+        query: Option<String>,
+        /// Read SQL query from file path (or `-` for stdin).
+        #[arg(long, conflicts_with = "query")]
+        file: Option<PathBuf>,
+        /// Print virtual table schemas (`logs`, `spans`, `annotations`, `metric_series`, `metrics`) and exit.
+        #[arg(long)]
+        schema: bool,
+        /// Vela data directory containing `logs/`, `traces/`, and `raw-metrics-v1/`.
+        #[arg(long, env = "VELA_DATA_DIR", conflicts_with = "dirs")]
+        data_dir: Option<PathBuf>,
+        /// Query one or more standalone stream directories directly (repeatable).
+        #[arg(long = "dir")]
+        dirs: Vec<PathBuf>,
+        /// Optional start time bound (RFC3339, epoch ms, or relative duration like `24h`).
+        #[arg(long)]
+        from: Option<String>,
+        /// Optional end time bound (RFC3339, epoch ms, or relative duration).
+        #[arg(long)]
+        to: Option<String>,
+        /// Maximum rows returned before truncating (exit code 3 on truncation).
+        #[arg(long, default_value_t = 1_000, value_parser = clap::value_parser!(u32).range(1..=100_000))]
+        limit: u32,
+        /// Maximum encoded output bytes before truncating.
+        #[arg(long, default_value_t = 1_048_576, value_parser = clap::value_parser!(u32).range(256..=4_194_304))]
+        max_bytes: u32,
+        /// Emit rows as JSON objects instead of columnar arrays.
+        #[arg(long)]
+        objects: bool,
+        /// Emit structured JSON envelope with coverage, truncated, reasons, and rows.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        limits: compute::Options,
+    },
     /// Query segmented local logs, NDJSON files, or multi-source backends.
     Query {
         #[arg(long)]
@@ -492,6 +529,131 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Rule { action } => compute::rule(action),
         Commands::Replay(args) => compute::replay(&args)?,
         Commands::Plan { action } => compute::plan(action)?,
+        Commands::Sql {
+            query,
+            file,
+            schema,
+            data_dir,
+            dirs,
+            from,
+            to,
+            limit,
+            max_bytes,
+            objects,
+            json,
+            limits,
+        } => {
+            if schema {
+                print!("{}", vela_sql::schema_ddl());
+                return Ok(());
+            }
+            let sql_text = match (query, file) {
+                (Some(q), _) => q,
+                (None, Some(f)) => read_input(Some(&f))?,
+                (None, None) => {
+                    use clap::CommandFactory;
+                    Cli::command()
+                        .error(
+                            clap::error::ErrorKind::MissingRequiredArgument,
+                            "provide a SQL query argument, --file <PATH>, or --schema",
+                        )
+                        .exit();
+                }
+            };
+            let (from_ms, to_ms) = diagnostic_window(from.as_deref(), to.as_deref(), now_ms);
+            let resolved_data_dir = if dirs.is_empty() {
+                data_dir.or_else(|| {
+                    let default = PathBuf::from("/var/lib/vela");
+                    default.is_dir().then_some(default)
+                })
+            } else {
+                None
+            };
+            let encoding = if objects {
+                vela_core::protocol::OutputEncoding::Objects
+            } else {
+                vela_core::protocol::OutputEncoding::Rows
+            };
+            let pace = limits.interactive();
+            let deadline = pace.limits.max_wall_ms.map_or(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_millis,
+            );
+            let out = vela_sql::execute_sql(vela_sql::SqlRequest {
+                sql: sql_text,
+                data_dir: resolved_data_dir,
+                log_dirs: dirs,
+                trace_dirs: Vec::new(),
+                from_ms,
+                to_ms,
+                max_rows: limit as usize,
+                max_bytes: max_bytes as usize,
+                deadline,
+                encoding,
+                force_redact: true,
+                pace,
+            })?;
+            if json || objects {
+                let payload = match out.encoding {
+                    vela_core::protocol::OutputEncoding::Rows => serde_json::json!({
+                        "coverage": out.coverage,
+                        "truncated": out.truncated,
+                        "reasons": out.reasons,
+                        "sources_tried": out.sources_tried,
+                        "cols": out.columns,
+                        "rows": out.rows,
+                    }),
+                    vela_core::protocol::OutputEncoding::Objects => serde_json::json!({
+                        "coverage": out.coverage,
+                        "truncated": out.truncated,
+                        "reasons": out.reasons,
+                        "sources_tried": out.sources_tried,
+                        "columns": out.columns,
+                        "rows": out.rows,
+                    }),
+                };
+                println!("{}", serde_json::to_string(&payload)?);
+            } else {
+                println!("{}", out.columns.join("\t"));
+                for row in &out.rows {
+                    if let Some(arr) = row.as_array() {
+                        let cells: Vec<String> = arr
+                            .iter()
+                            .map(|v| match v {
+                                serde_json::Value::Null => "NULL".into(),
+                                serde_json::Value::String(s) => s
+                                    .replace('\t', "\\t")
+                                    .replace('\n', "\\n")
+                                    .replace('\r', "\\r"),
+                                other => other.to_string(),
+                            })
+                            .collect();
+                        println!("{}", cells.join("\t"));
+                    }
+                }
+                eprintln!(
+                    "# coverage={} rows={} truncated={}",
+                    serde_json::to_value(out.coverage)?
+                        .as_str()
+                        .unwrap_or_default(),
+                    out.rows.len(),
+                    out.truncated
+                );
+                for reason in &out.reasons {
+                    eprintln!("# {reason}");
+                }
+            }
+            let code = if out.coverage == vela_core::Coverage::Unavailable {
+                1
+            } else if out.truncated || out.coverage != vela_core::Coverage::Complete {
+                3
+            } else {
+                0
+            };
+            if code != 0 {
+                crate::exit(code);
+            }
+        }
         Commands::Query {
             dir,
             data_dir,

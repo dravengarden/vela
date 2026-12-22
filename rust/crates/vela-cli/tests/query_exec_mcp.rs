@@ -106,6 +106,7 @@ fn exec_hello_policy_and_offline_roundtrip() {
     let full: Value = serde_json::from_str(&d.run(&["exec", "--hello"], "", 0)).unwrap();
     for feature in [
         "plan_v1",
+        "sql_v1",
         "records_cursor_v1",
         "trace_cursor_v1",
         "sum_exact_v1",
@@ -725,4 +726,158 @@ fn serve_query_socket_roundtrip_and_policy_enforcement() {
         !qsock.exists(),
         "query_socket should be unlinked on shutdown"
     );
+}
+
+#[test]
+fn sql_cli_exec_and_mcp_roundtrip() {
+    let d = Data::new("sql-e2e");
+
+    // 1. `vela sql --schema` prints virtual table definitions and exits 0.
+    let schema = d.run(&["sql", "--schema"], "", 0);
+    assert!(schema.contains("CREATE VIRTUAL TABLE logs"));
+    assert!(schema.contains("CREATE VIRTUAL TABLE spans"));
+    assert!(schema.contains("CREATE TEMP VIEW annotations"));
+    assert!(schema.contains("CREATE VIRTUAL TABLE metric_series"));
+    assert!(schema.contains("CREATE VIRTUAL TABLE metrics"));
+
+    // 2. `vela sql` queries local store with exit 0 (complete), 3 (truncated), 1 (unavailable/error).
+    let complete: Value = serde_json::from_str(&d.run(
+        &[
+            "sql",
+            "SELECT service, COUNT(*) AS n FROM logs GROUP BY service",
+            "--data-dir",
+            ".",
+            "--objects",
+        ],
+        "",
+        0,
+    ))
+    .unwrap();
+    assert_eq!(complete["coverage"], "complete");
+    assert_eq!(complete["truncated"], false);
+    assert_eq!(complete["rows"], json!([{ "service": "api", "n": 2 }]));
+    // Secret attributes must be scrubbed before SQLite sees them.
+    let scrub: Value = serde_json::from_str(&d.run(
+        &[
+            "sql",
+            "SELECT COUNT(*) AS n FROM logs WHERE attributes LIKE '%never-echo%'",
+            "--data-dir",
+            ".",
+            "--objects",
+        ],
+        "",
+        0,
+    ))
+    .unwrap();
+    assert_eq!(scrub["rows"], json!([{ "n": 0 }]));
+
+    // Truncated output exits 3.
+    let trunc: Value = serde_json::from_str(&d.run(
+        &[
+            "sql",
+            "SELECT ts_ms FROM logs",
+            "--data-dir",
+            ".",
+            "--limit",
+            "1",
+            "--json",
+        ],
+        "",
+        3,
+    ))
+    .unwrap();
+    assert_eq!(trunc["coverage"], "complete");
+    assert_eq!(trunc["truncated"], true);
+    assert_eq!(trunc["rows"].as_array().unwrap().len(), 1);
+
+    // Unavailable store exits 1 with honest unavailable coverage.
+    let unavail: Value = serde_json::from_str(&d.run(
+        &[
+            "sql",
+            "SELECT COUNT(*) AS n FROM logs",
+            "--data-dir",
+            "missing-store",
+            "--objects",
+        ],
+        "",
+        1,
+    ))
+    .unwrap();
+    assert_eq!(unavail["coverage"], "unavailable");
+
+    // 3. `vela exec` OperationV1::Sql respects ExecPolicy allowed_ops.
+    fs::write(
+        d.0.join("sql-policy.toml"),
+        "node='sql-node'\ndata_dir='.'\nallowed_ops=['sql']\nmax_rows=50\nmax_bytes=8192",
+    )
+    .unwrap();
+    let hello: Value =
+        serde_json::from_str(&d.run(&["exec", "--hello", "--policy", "sql-policy.toml"], "", 0))
+            .unwrap();
+    assert_eq!(hello["ops"], json!(["sql"]));
+    assert!(
+        hello["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "sql_v1")
+    );
+    let now = now_epoch_ms();
+    let sql_q = json!({
+        "v": 1,
+        "operation": {
+            "op": "sql",
+            "sql": "SELECT service, COUNT(*) AS n FROM spans GROUP BY service"
+        },
+        "range": { "from_ms": now - 60_000, "to_ms": now + 10_000 }
+    })
+    .to_string();
+    let exec_res: Value =
+        serde_json::from_str(&d.run(&["exec", "--policy", "sql-policy.toml"], &sql_q, 0)).unwrap();
+    assert_eq!(exec_res["coverage"], "complete");
+    assert_eq!(
+        exec_res["data"]["rows"],
+        json!([{ "service": "api", "n": 2 }])
+    );
+
+    // Policy excluding `sql` fails closed.
+    fs::write(
+        d.0.join("no-sql-policy.toml"),
+        "node='sql-node'\ndata_dir='.'\nallowed_ops=['status']",
+    )
+    .unwrap();
+    assert!(
+        d.run(&["exec", "--policy", "no-sql-policy.toml"], &sql_q, 1)
+            .is_empty()
+    );
+
+    // 4. `vela mcp --stdio` exposes `sql` via `vela_describe` and `vela_query` (still 5 tools).
+    let mcp_input = [
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize"}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vela_describe","arguments":{"topic":"sql"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vela_query","arguments":{"op":"sql","sql":"SELECT service, COUNT(*) AS n FROM logs GROUP BY service","since":"1h"}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let mcp_out = d.run(&["mcp", "--stdio", "--data-dir", "."], &mcp_input, 0);
+    let rpc: Vec<Value> = mcp_out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rpc.len(), 3);
+    let desc_text = rpc[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        desc_text.len() <= 1536,
+        "describe sql stub exceeded cap: {}",
+        desc_text.len()
+    );
+    assert!(desc_text.contains("SqlArgs"), "{desc_text}");
+    let q_res: Value =
+        serde_json::from_str(rpc[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(q_res["telemetry_untrusted"], true);
+    assert_eq!(q_res["coverage"], "complete");
+    assert_eq!(q_res["data"]["rows"], json!([{ "service": "api", "n": 2 }]));
 }

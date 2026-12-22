@@ -355,3 +355,34 @@ A move from 10 at second 9 to 16 at second 12 over (10,15] gives increase
 6 and rate 2/s. There is no endpoint extrapolation. Check step coverage
 and reasons, especially before interpreting `absent` or `unless`. Query
 results include labels that diagnostics hide. Treat them as local evidence.
+
+## Native read-only SQL (`vela sql`)
+
+```bash
+vela sql --schema
+vela sql "SELECT service, level, COUNT(*) AS n FROM logs GROUP BY 1, 2" --data-dir /var/lib/vela --from 1h --objects
+vela sql "SELECT name, AVG(score_value) AS avg_score FROM annotations GROUP BY name" --data-dir /var/lib/vela --objects
+vela sql "SELECT s.name, AVG(m.value) FROM metric_series s JOIN metrics m ON m.series_id = s.series_id WHERE m.ts_ms >= 1700000000000 GROUP BY 1" --data-dir /var/lib/vela --json
+```
+
+`vela sql` embeds a sandboxed, strictly read-only SQLite 3 engine (JSON1,
+window functions, CTEs, linear-time `REGEXP`) directly over Vela's lock-free
+local stores without materializing a database file:
+
+- `logs`: log records (`ts_ms`, `received_ns`, `service`, `level`, `event_name`,
+  `trace_id`, `span_id`, `body`, `attributes`, `resource`, `scope`, `vela_key`).
+- `spans`: span records (`ts_ms`, `end_ms`, `duration_ms`, `received_ns`,
+  `service`, `name`, `kind`, `status`, `trace_id`, `span_id`, `parent_span_id`,
+  `attributes`, `resource`, `scope`, `vela_key`).
+- `annotations`: temp view over `logs` where `event_name = 'gen_ai.evaluation.result'`,
+  projecting `name`, `score_value`, `score_label`, `explanation`, `trace_id`,
+  `span_id`, `vela_key`, `attributes`, and `resource`.
+- `metric_series` and `metrics`: pinned snapshot of the raw metrics store with
+  full OTLP `resource` and `scope` JSON preserved per series.
+
+`vela sql` enforces single-statement read-only authorization, pre-SQLite
+secret scrubbing, `vela.key` latest-wins deduplication, bounded memory/wall-time/row/byte
+limits, and honest `coverage`/`truncated`/`reasons` reporting (exit `0` complete,
+`3` partial/unverified/truncated, `1` error or unavailable, `2` usage error).
+It is also exposed via `QueryV1` (`op: "sql"`, capability `sql_v1`) in `vela exec`
+and `vela mcp --stdio` (`vela_query`).

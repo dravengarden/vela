@@ -6,7 +6,7 @@ description: Specify five read-only tools, progressive discovery and bounded evi
 
 # Read-only Vela MCP
 
-Discover `plan` and `records` through `vela_describe`. Send a complete QueryV1 to `vela_query` for explicit ranges and budgets. Both records and trace continuations use `vela_query`. Reuse the same explicit time bounds and budget on every page.
+Discover `plan`, `sql`, and `records` through `vela_describe`. Send a complete QueryV1 to `vela_query` for explicit ranges and budgets. Both records and trace continuations use `vela_query`. Reuse the same explicit time bounds and budget on every page.
 
 ### req-m1p001: Read-only 5-tool Vela MCP server
 

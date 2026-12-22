@@ -19,6 +19,7 @@ pub use discovery::{
     SignalFilter, check_log_root, stream_inside, visit_data_streams, visit_log_streams,
 };
 pub mod fs_security;
+pub mod keys;
 mod layout;
 mod metrics;
 pub mod node_id;
@@ -32,7 +33,7 @@ mod writer;
 
 pub use cache::{index_cache_bytes, limit_index_cache};
 pub use checks::{VerifyReport, verify_dir};
-pub use format::{UNSUPPORTED, check_stream, unsupported_stores};
+pub use format::{UNSUPPORTED, check_stream, dir_is_kept, read_stored_policy, unsupported_stores};
 pub use fs_security::EvidenceAccess;
 pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
@@ -53,8 +54,8 @@ pub use store::{
     evict_oldest_segment_with_lock, has_committed_stream_data, list_evictable_segments_dir,
     oldest_evictable_raw_dir, oldest_evictable_segment_dir, reclaimable_stream_bytes,
     reconcile_dormant_indexless_segments, retain_unopened_age_only,
-    retain_unopened_age_only_with_access, stream_has_watermark, stream_watermark_covers,
-    try_lock_stream_dir,
+    retain_unopened_age_only_with_access, stream_dir_bytes, stream_has_watermark,
+    stream_watermark_covers, try_lock_stream_dir,
 };
 pub use writer::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, StoredLine, WriteOutcome,
@@ -99,6 +100,8 @@ pub enum FsError {
     JobChanged(String),
     #[error("unsupported format: `{}` was written by another version; move it away", .0.display())]
     UnsupportedFormat(std::path::PathBuf),
+    #[error("kept stream disk budget exceeded ({used} / {limit} bytes)")]
+    DiskBudgetExceeded { used: u64, limit: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +119,10 @@ pub struct Policy {
     /// Grouped durability sync interval in milliseconds; `0` forces per-batch sync (`req-b20028`).
     #[serde(default = "default_sync_interval_ms")]
     pub sync_interval_ms: u64,
+    /// When `true`, nothing in this stream is deleted by age or size; writes that
+    /// would exceed `max_bytes` (or global disk cap) are refused instead.
+    #[serde(default)]
+    pub keep: bool,
 }
 
 /// The least raw bytes that idle sealing compresses.
@@ -139,6 +146,7 @@ impl Default for Policy {
             zstd_level: 3,
             seal_idle_seconds: default_seal_idle_seconds(),
             sync_interval_ms: default_sync_interval_ms(),
+            keep: false,
         }
     }
 }
@@ -156,6 +164,11 @@ impl Policy {
     }
 
     pub fn validate(&self) -> Result<(), FsError> {
+        if self.keep && self.retain_seconds != 0 {
+            return Err(FsError::InvalidPolicy(
+                "keep = true requires retain_seconds = 0",
+            ));
+        }
         if self.retain_seconds != 0 && self.retain_seconds < 60 {
             return Err(FsError::InvalidPolicy(
                 "retain_seconds must be 0 (unlimited) or >= 60",
@@ -951,13 +964,14 @@ impl<'a> Aggregator<'a> {
 }
 
 /// Aggregates the records of a stream, from counts in the index if possible.
-struct Aggregation<'a> {
+struct Aggregation<'a, 'k> {
     groups: Aggregator<'a>,
     use_counts: bool,
     pruned: usize,
+    keys: &'k keys::KeyResolution,
 }
 
-impl scan::Visit<Observed> for Aggregation<'_> {
+impl scan::Visit<(Observed, Option<String>)> for Aggregation<'_, '_> {
     fn select(&mut self, blocks: &blocks::Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize> {
         let selected = blocks.select(&self.groups.spec.filter, Some(pace), damaged);
         if !selected.contains(&true) {
@@ -968,7 +982,7 @@ impl scan::Visit<Observed> for Aggregation<'_> {
         for (number, (block, selected)) in blocks.parts.iter().zip(selected).enumerate() {
             if !selected {
                 self.passed(block.records);
-            } else if self.use_counts && self.groups.counts_alone(block) {
+            } else if self.use_counts && self.keys.is_unkeyed() && self.groups.counts_alone(block) {
                 for (row, n) in blocks.count_rows(block) {
                     self.passed(n);
                     if let Some(seen) = self.groups.spec.observed(&row) {
@@ -989,7 +1003,15 @@ impl scan::Visit<Observed> for Aggregation<'_> {
     fn passed(&mut self, records: u64) {
         self.groups.scanned_records += records;
     }
-    fn accept(&mut self, _: (u8, u64), _: u64, seen: Observed) -> ControlFlow<()> {
+    fn accept(
+        &mut self,
+        file: (u8, u64),
+        line: u64,
+        (seen, key): (Observed, Option<String>),
+    ) -> ControlFlow<()> {
+        if !self.keys.admit(file, line, key.as_deref()) {
+            return ControlFlow::Continue(());
+        }
         self.groups.scanned_records += 1;
         self.groups.add(seen, 1);
         ControlFlow::Continue(())
@@ -1012,34 +1034,40 @@ pub fn aggregate_dir_paced(
     let dir = dir.as_ref();
     let prefilter = LinePrefilter::from_query(&spec.filter);
     let run = |use_counts: bool| -> Result<_, FsError> {
-        let listing = layout::list_for_query(dir, Some(pace))?;
-        let unreadable = listing.unreadable;
-        let files = scan::files(listing);
+        let (files, unreadable, keys) = keys::list_and_resolve(dir, None, pace)?;
+        let unkeyed = keys.is_unkeyed();
         let mut visitor = Aggregation {
             groups: Aggregator::new(spec),
-            use_counts,
+            use_counts: use_counts && unkeyed,
             pruned: 0,
+            keys: &keys,
         };
-        let pick = |row| spec.observed(&row);
+        let pick = |row: Row| {
+            let key = vela_core::extract_vela_key(&row.fields).map(str::to_owned);
+            spec.observed(&row).map(|obs| (obs, key))
+        };
+        let proj = unkeyed.then_some(compute::columns::rows::Projection::Aggregate(spec, |obs| {
+            (obs, None)
+        }));
         let mut gaps = scan::projected(
             &files,
             Some(&prefilter),
-            Some(&compute::columns::rows::Projection::Aggregate(
-                spec,
-                std::convert::identity,
-            )),
+            proj.as_ref(),
             pace,
             pick,
             &mut visitor,
         );
         gaps.unreadable += unreadable;
-        let scanned = files.len() - visitor.pruned;
-        Ok((visitor, scanned, gaps))
+        gaps.out_of_time |= keys.out_of_time();
+        let pruned = visitor.pruned;
+        let scanned = files.len() - pruned;
+        let key_reasons = keys.reasons();
+        Ok((visitor.groups, pruned, scanned, gaps, key_reasons))
     };
-    let (mut done, mut scanned, mut gaps) = run(true)?;
-    if done.groups.dropped_group_records > 0 {
+    let (mut groups, mut pruned, mut scanned, mut gaps, mut key_reasons) = run(true)?;
+    if groups.dropped_group_records > 0 {
         // Which groups come first, and are kept, depends on every record.
-        (done, scanned, gaps) = run(false)?;
+        (groups, pruned, scanned, gaps, key_reasons) = run(false)?;
     }
     let mut reasons = Vec::new();
     if gaps.unreadable > 0 {
@@ -1048,11 +1076,16 @@ pub fn aggregate_dir_paced(
     if gaps.out_of_time {
         reasons.push(vela_compute::EXHAUSTED.into());
     }
+    for r in key_reasons {
+        if !reasons.contains(&r) {
+            reasons.push(r);
+        }
+    }
     if has_pull_gap(dir) {
         reasons.push(PULL_GAP_REASON.into());
     }
     match pruned_watermark_checked(dir) {
-        Ok(Some(pruned)) if spec.filter.from_ms.is_none_or(|from| from <= pruned) => {
+        Ok(Some(pruned_ts)) if spec.filter.from_ms.is_none_or(|from| from <= pruned_ts) => {
             reasons.push("requested range overlaps pruned data".into());
         }
         Err(_) => reasons.push("unreadable retention watermark".into()),
@@ -1060,9 +1093,9 @@ pub fn aggregate_dir_paced(
     }
     Ok(AggregateResult {
         segments_scanned: scanned,
-        segments_pruned: done.pruned,
+        segments_pruned: pruned,
         segments_unreadable: gaps.unreadable,
-        ..done.groups.finish(reasons)
+        ..groups.finish(reasons)
     })
 }
 

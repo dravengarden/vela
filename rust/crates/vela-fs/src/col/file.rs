@@ -173,6 +173,35 @@ pub(crate) struct Footer {
     pub(crate) parsed: OnceLock<Option<crate::compute::columns::Definitions>>,
 }
 
+impl Footer {
+    /// Whether any block in this segment may contain a record with attribute `path`.
+    /// Conservatively returns `true` if any block has an incomplete path directory (`None`).
+    #[must_use]
+    pub(crate) fn may_contain_path(&self, path: &str) -> bool {
+        let id = self.paths.get(path).copied();
+        self.blocks.iter().any(|(_, parts)| match &parts.paths {
+            None => true,
+            Some(ids) => id.is_some_and(|needle| ids.binary_search(&needle).is_ok()),
+        })
+    }
+
+    /// Whether block `index` may contain a record with attribute `path`.
+    /// Conservatively returns `true` when the block's path directory is incomplete (`None`).
+    #[must_use]
+    pub(crate) fn block_may_contain_path(&self, index: usize, path: &str) -> bool {
+        let Some((_, parts)) = self.blocks.get(index) else {
+            return true;
+        };
+        match &parts.paths {
+            None => true,
+            Some(ids) => self
+                .paths
+                .get(path)
+                .is_some_and(|needle| ids.binary_search(needle).is_ok()),
+        }
+    }
+}
+
 // Writing.
 
 struct Output<W> {

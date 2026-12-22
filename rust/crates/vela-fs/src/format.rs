@@ -75,6 +75,30 @@ pub(crate) fn make_stream(dir: &Path) {
     std::fs::write(dir.join(POLICY_FILE), policy).unwrap();
 }
 
+/// Read the persisted `Policy` of a format-2 stream directory without modifying it.
+/// Returns `Ok(None)` if `policy.json` does not exist; returns `Err` on unreadable,
+/// corrupt, or non-format-2 policy files so eviction paths can fail closed.
+pub fn read_stored_policy(dir: &Path) -> Result<Option<Policy>, FsError> {
+    let path = dir.join(POLICY_FILE);
+    let bytes = match fs_security::read_regular_file_bounded(&path, 64 << 10) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes?,
+    };
+    let stored: StoredPolicy<Policy> = serde_json::from_slice(&bytes)?;
+    if stored.format != FORMAT {
+        return Err(FsError::UnsupportedFormat(dir.to_path_buf()));
+    }
+    stored.policy.validate()?;
+    Ok(Some(stored.policy))
+}
+
+/// Whether `dir`'s persisted `policy.json` marks it as a kept stream (`keep = true`).
+/// Returns `Ok(false)` when no `policy.json` exists yet; returns `Err` when `policy.json`
+/// is unreadable or invalid so callers fail closed and never evict protected data.
+pub fn dir_is_kept(dir: &Path) -> Result<bool, FsError> {
+    Ok(read_stored_policy(dir)?.is_some_and(|p| p.keep))
+}
+
 /// A policy that cannot be parsed has no format.
 fn has_format(dir: &Path) -> io::Result<bool> {
     let bytes = match fs_security::read_regular_file_bounded(&dir.join(POLICY_FILE), 64 << 10) {

@@ -47,15 +47,29 @@ impl VelaConfig {
         &self,
         ov: Option<&StreamOverrideConfig>,
     ) -> Result<Policy, String> {
-        let retain_raw = ov
-            .and_then(|o| o.max_age.as_deref())
-            .unwrap_or(&self.signals.logs.max_age);
-        let retain_ms = parse_zeroable_duration_ms(retain_raw)?;
-        if retain_ms > 0 && retain_ms < 60_000 {
-            return Err(format!(
-                "max_age `{retain_raw}` ({retain_ms} ms) must be 0 (unlimited) or >= 60s"
-            ));
-        }
+        let keep = ov.is_some_and(|o| o.keep);
+        let retain_ms = if keep {
+            if let Some(explicit_age) = ov.and_then(|o| o.max_age.as_deref()) {
+                let parsed = parse_zeroable_duration_ms(explicit_age)?;
+                if parsed > 0 {
+                    return Err(format!(
+                        "keep = true stream cannot set non-zero max_age `{explicit_age}`"
+                    ));
+                }
+            }
+            0
+        } else {
+            let retain_raw = ov
+                .and_then(|o| o.max_age.as_deref())
+                .unwrap_or(&self.signals.logs.max_age);
+            let parsed = parse_zeroable_duration_ms(retain_raw)?;
+            if parsed > 0 && parsed < 60_000 {
+                return Err(format!(
+                    "max_age `{retain_raw}` ({parsed} ms) must be 0 (unlimited) or >= 60s"
+                ));
+            }
+            parsed
+        };
         let rotate_ms = parse_duration_ms(&self.signals.logs.rotate_interval)?;
         let max_bytes = parse_byte_size(
             ov.and_then(|o| o.max_bytes.as_deref())
@@ -82,6 +96,7 @@ impl VelaConfig {
             rotate_seconds: rotate_ms / 1000,
             seal_idle_seconds: seal_idle_ms / 1000,
             sync_interval_ms,
+            keep,
             ..Policy::default()
         };
         policy.validate().map_err(|e| e.to_string())?;
@@ -98,15 +113,29 @@ impl VelaConfig {
         &self,
         ov: Option<&StreamOverrideConfig>,
     ) -> Result<Policy, String> {
-        let retain_raw = ov
-            .and_then(|o| o.max_age.as_deref())
-            .unwrap_or(&self.signals.traces.max_age);
-        let retain_ms = parse_zeroable_duration_ms(retain_raw)?;
-        if retain_ms > 0 && retain_ms < 60_000 {
-            return Err(format!(
-                "max_age `{retain_raw}` ({retain_ms} ms) must be 0 (unlimited) or >= 60s"
-            ));
-        }
+        let keep = ov.is_some_and(|o| o.keep);
+        let retain_ms = if keep {
+            if let Some(explicit_age) = ov.and_then(|o| o.max_age.as_deref()) {
+                let parsed = parse_zeroable_duration_ms(explicit_age)?;
+                if parsed > 0 {
+                    return Err(format!(
+                        "keep = true stream cannot set non-zero max_age `{explicit_age}`"
+                    ));
+                }
+            }
+            0
+        } else {
+            let retain_raw = ov
+                .and_then(|o| o.max_age.as_deref())
+                .unwrap_or(&self.signals.traces.max_age);
+            let parsed = parse_zeroable_duration_ms(retain_raw)?;
+            if parsed > 0 && parsed < 60_000 {
+                return Err(format!(
+                    "max_age `{retain_raw}` ({parsed} ms) must be 0 (unlimited) or >= 60s"
+                ));
+            }
+            parsed
+        };
         let max_bytes = parse_byte_size(
             ov.and_then(|o| o.max_bytes.as_deref())
                 .unwrap_or(&self.signals.traces.max_bytes_per_stream),
@@ -140,6 +169,7 @@ impl VelaConfig {
             rotate_seconds,
             seal_idle_seconds: seal_idle_ms / 1000,
             sync_interval_ms,
+            keep,
             ..Policy::default()
         };
         policy.validate().map_err(|e| e.to_string())?;
@@ -655,6 +685,10 @@ pub struct StreamOverrideConfig {
     pub service: String,
     #[serde(default)]
     pub signal: Option<StreamSignal>,
+    /// Never evict records from this stream by age, per-stream size cap, or global disk cap.
+    /// When the disk budget is full, new writes are refused instead of deleting kept history.
+    #[serde(default)]
+    pub keep: bool,
     #[serde(default)]
     pub max_age: Option<String>,
     #[serde(default)]
@@ -1855,6 +1889,14 @@ fn validate_config_and_load_secrets(
                 Some("remove duplicate (service, signal) override entries"),
             );
         }
+        if ov.keep && ov.signal == Some(StreamSignal::Metrics) {
+            report.error(
+                format!("{prefix}.keep"),
+                "invalid_stream_keep_signal",
+                "keep = true is only valid for logs or traces streams (not metrics)",
+                Some("remove keep = true or set signal = \"logs\" / \"traces\""),
+            );
+        }
         if ov.traces.is_some()
             && matches!(ov.signal, Some(StreamSignal::Logs | StreamSignal::Metrics))
         {
@@ -1877,13 +1919,22 @@ fn validate_config_and_load_secrets(
         }
         let mut fields_ok = true;
         if let Some(age) = &ov.max_age {
-            fields_ok &= check_zeroable_min_duration_field(
+            let parsed_age = check_zeroable_min_duration_field(
                 &format!("{prefix}.max_age"),
                 age,
                 60_000,
                 report,
-            )
-            .is_some();
+            );
+            fields_ok &= parsed_age.is_some();
+            if ov.keep && parsed_age.is_some_and(|ms| ms > 0) {
+                report.error(
+                    format!("{prefix}.max_age"),
+                    "keep_conflicts_with_max_age",
+                    "keep = true streams cannot set a non-zero max_age",
+                    Some("omit max_age or set max_age = \"0\""),
+                );
+                fields_ok = false;
+            }
         }
         if let Some(bytes) = &ov.max_bytes {
             let parsed = check_size_field(
@@ -2619,6 +2670,34 @@ fn warn_shortened_max_age(cfg: &VelaConfig, data_dir: &Path, report: &mut Config
             let Ok(new_pol) = new_pol else {
                 continue;
             };
+            if old_pol.keep {
+                let still_kept = if slug.starts_with("_enc-") {
+                    cfg.streams.iter().any(|s| {
+                        s.keep
+                            && s.signal.is_none_or(|sig_ov| sig_ov == sig)
+                            && match ServiceSelector::parse(&s.service) {
+                                Ok(ServiceSelector::Exact(name)) => {
+                                    vela_core::sanitize_service_slug(&name) == slug
+                                }
+                                Ok(ServiceSelector::Prefix(_)) => true,
+                                Err(_) => false,
+                            }
+                    })
+                } else {
+                    new_pol.keep
+                };
+                if !still_kept {
+                    report.error(
+                        format!("storage.data_dir/{subdir}/{slug}"),
+                        "cannot_clear_keep",
+                        format!(
+                            "stream `{slug}` ({subdir}) is marked keep = true on disk; config cannot downgrade keep = true to keep = false"
+                        ),
+                        Some("keep = true is sticky on existing stream directories; retain the [[streams]] keep = true entry"),
+                    );
+                }
+                continue;
+            }
             let shortened = new_pol.retain_seconds > 0
                 && (old_pol.retain_seconds == 0 || new_pol.retain_seconds < old_pol.retain_seconds);
             if !shortened {

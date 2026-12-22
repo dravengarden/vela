@@ -120,6 +120,25 @@ and substring pruning. Expect full scans for short needles.
 vela agg --dir /var/lib/vela/logs/api --from 1h --group-by service --metric-field latency_ms --json
 ```
 
+### Ad-hoc cross-signal analysis with native read-only SQL (`vela sql`)
+
+For joins across logs, spans, annotations (`gen_ai.evaluation.result`), and
+metrics, window functions, JSON extraction, or arbitrary multi-step aggregations,
+use embedded read-only SQLite virtual tables directly over local Vela stores:
+
+```bash
+vela sql --schema
+vela sql "SELECT service, COUNT(*) AS n FROM logs WHERE level IN ('error','critical') GROUP BY 1" \
+  --data-dir /var/lib/vela --from 1h --objects
+vela sql "SELECT name, AVG(score_value) FROM annotations GROUP BY name" \
+  --data-dir /var/lib/vela --objects
+```
+
+Always constrain time ranges (`--from`/`--to` or `WHERE ts_ms >= ...`) and
+check `coverage`, `truncated`, and `reasons` before drawing conclusions.
+Via MCP, discover the schema with `vela_describe({topic: "sql"})` and execute
+read-only SQL with `vela_query({op: "sql", sql: "...", ...})`.
+
 ### Read local OTLP or emitted metrics
 
 ```bash

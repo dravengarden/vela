@@ -215,14 +215,42 @@ fn load_or_store_policy(
 ) -> Result<Policy, FsError> {
     let path = dir.join(POLICY_FILE);
     let policy = match policy {
-        Some(policy) => policy,
-        None if path.exists() => serde_json::from_slice(&fs_security::read_private_file(&path)?)?,
-        None => Policy::default(),
+        Some(policy) => {
+            if let Ok(Some(prev)) = crate::read_stored_policy(dir)
+                && prev.keep
+                && !policy.keep
+            {
+                return Err(FsError::InvalidPolicy(
+                    "cannot clear keep = true on an existing kept stream",
+                ));
+            }
+            policy
+        }
+        None => crate::read_stored_policy(dir)?.unwrap_or_default(),
     };
     policy.validate()?;
     // Synced before there is any generation, which would have no format else.
     crate::atomic_write_json_with_access(&path, &StoredPolicy::new(&policy), access)?;
     Ok(policy)
+}
+
+/// Total on-disk payload and sidecar bytes for a stream directory (segments + active files).
+#[must_use]
+pub fn stream_dir_bytes(dir: &Path) -> u64 {
+    let Ok(listing) = layout::list_files(dir) else {
+        return 0;
+    };
+    let active_bytes: u64 = listing
+        .actives
+        .iter()
+        .map(|p| active_generation_bytes(p))
+        .sum();
+    let seg_bytes: u64 = listing
+        .segments
+        .iter()
+        .map(|(p, _)| segment_generation_bytes(dir, p))
+        .sum();
+    active_bytes.saturating_add(seg_bytes)
 }
 
 impl StreamCore {
@@ -770,6 +798,73 @@ impl StreamCore {
     ) -> (usize, u64, Result<(), FsError>) {
         if recs.is_empty() {
             return (0, 0, Ok(()));
+        }
+        // For kept streams (`keep = true`), enforce `policy.max_bytes` as a hard write ceiling
+        // BEFORE mutating disk or creating a new generation. Never evict kept history.
+        if self.policy.keep {
+            let current_bytes = stream_dir_bytes(&self.dir);
+            let new_active_sidecar: u64 = if self.active.is_none() {
+                layout::LEN_FILE_BYTES as u64
+            } else {
+                0
+            };
+            let est_write: u64 = recs
+                .iter()
+                .map(|r| {
+                    let def_est = match &r.def {
+                        DefRef::None => 0,
+                        DefRef::Service(svc) => {
+                            Definition::service(svc).to_line(u32::MAX).len() + 1
+                        }
+                        DefRef::Def(d) => d.to_line(u32::MAX).len() + 1,
+                    };
+                    (r.line.len() + MAX_RES_SUFFIX_BYTES + def_est) as u64
+                })
+                .fold(new_active_sidecar, u64::saturating_add);
+            if current_bytes.saturating_add(est_write) > self.policy.max_bytes {
+                // Compute tighter exact byte bound when definitions are already emitted.
+                let mut exact: u64 = new_active_sidecar;
+                let mut seen_defs: HashSet<&str> = HashSet::new();
+                for r in recs {
+                    exact = exact.saturating_add((r.line.len() + 16) as u64);
+                    match &r.def {
+                        DefRef::None => {}
+                        DefRef::Service(svc) => {
+                            if !self
+                                .service_ids
+                                .get(svc)
+                                .is_some_and(|id| self.file_defs.contains(id))
+                                && seen_defs.insert(svc.as_str())
+                            {
+                                exact = exact.saturating_add(
+                                    (Definition::service(svc).to_line(u32::MAX).len() + 1) as u64,
+                                );
+                            }
+                        }
+                        DefRef::Def(d) => {
+                            let canonical = serde_json::to_string(&**d).unwrap_or_default();
+                            if !self
+                                .def_ids
+                                .get(&canonical)
+                                .is_some_and(|id| self.file_defs.contains(id))
+                            {
+                                exact =
+                                    exact.saturating_add((d.to_line(u32::MAX).len() + 1) as u64);
+                            }
+                        }
+                    }
+                }
+                if current_bytes.saturating_add(exact) > self.policy.max_bytes {
+                    return (
+                        0,
+                        0,
+                        Err(FsError::DiskBudgetExceeded {
+                            used: current_bytes.saturating_add(exact),
+                            limit: self.policy.max_bytes,
+                        }),
+                    );
+                }
+            }
         }
         // Never append new records onto a sync-poisoned generation; retire it without certifying
         // its uncertain tail and rotate to a fresh generation and writer epoch first (#3).
@@ -1509,6 +1604,22 @@ fn seal_prefix(
     };
     // As it is written below.
     let idx_len = serde_json::to_vec_pretty(&meta)?.len() as u64;
+    // For kept streams (`keep = true`), defer sealing if replacing raw bytes with `.col` +
+    // `.idx.json` would expand the stream past its hard `max_bytes` ceiling.
+    if let Ok(Some(stored_pol)) = crate::read_stored_policy(dir)
+        && stored_pol.keep
+    {
+        let raw_bytes = active_generation_bytes(active);
+        let sealed_bytes = written.len.saturating_add(idx_len);
+        if sealed_bytes > raw_bytes {
+            let projected = stream_dir_bytes(dir)
+                .saturating_sub(raw_bytes)
+                .saturating_add(sealed_bytes);
+            if projected > stored_pol.max_bytes {
+                return Ok(false);
+            }
+        }
+    }
     let budget_guard = if let Some(hook) = disk_budget {
         let Some(guard) = hook.try_reserve(written.len.saturating_add(idx_len)) else {
             return Ok(false);
@@ -1731,6 +1842,11 @@ pub(crate) fn retain_with_delta_with_access(
     now_ms: u64,
     access: fs_security::EvidenceAccess,
 ) -> Result<(usize, usize, u64, u64), FsError> {
+    // Kept streams NEVER delete data by age or size; fail closed on unreadable policy.json.
+    if policy.keep || crate::dir_is_kept(dir).unwrap_or(true) {
+        return Ok((0, 0, 0, 0));
+    }
+    let has_keys = crate::keys::dir_may_have_keys(dir);
     let listing = layout::list_files(dir)?;
     let mut to_remove_segs: Vec<(PathBuf, u64, bool)> = Vec::new();
     let mut remaining = Vec::new();
@@ -1738,21 +1854,28 @@ pub(crate) fn retain_with_delta_with_access(
 
     if policy.retain_seconds > 0 {
         let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
+        let mut stop_age_for_keys = false;
         for (path, meta) in listing.segments {
             // Trust sidecar `max_ts_ms` only when the full index checksum + payload tag verify;
             // otherwise stream-validate the payload (R13#12, R14#10, R14#17). Retention runs after
             // every seal, so a file that has not changed is not read again just to keep it. The
             // payload is always checked again before it is removed.
             let expired = |max: &u64| *max < cutoff;
-            if validated_segment_max_ts_cached(dir, &path, &meta)
-                .as_ref()
-                .is_some_and(expired)
+            if !stop_age_for_keys
+                && validated_segment_max_ts_cached(dir, &path, &meta)
+                    .as_ref()
+                    .is_some_and(expired)
                 && let Some(valid_max) = validated_segment_max_ts(&path, &meta).filter(expired)
             {
                 let obs_len = segment_generation_bytes(dir, &path);
                 pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
                 to_remove_segs.push((path, obs_len, true));
                 continue;
+            }
+            if has_keys {
+                // On keyed streams, never age-evict a newer generation while an older
+                // generation remains so a newer correction cannot disappear before its predecessor.
+                stop_age_for_keys = true;
             }
             remaining.push((path, meta));
         }
@@ -1772,8 +1895,8 @@ pub(crate) fn retain_with_delta_with_access(
             .map(|(p, _)| segment_generation_bytes(dir, p))
             .sum::<u64>();
     if total > policy.max_bytes {
-        // Rank size-eviction candidates by validated payload timestamps so a pre-upgrade or
-        // untrusted segment with a stale sidecar timestamp is ordered accurately (R12#11, R13#12, R14#10).
+        // Rank size-eviction candidates by validated payload timestamps (or strictly by ascending
+        // generation order when `vela.key` is present so corrections never evict before predecessors).
         let mut ranked: Vec<(u64, &PathBuf, &SegmentMeta)> = remaining
             .iter()
             .filter_map(|(path, meta)| {
@@ -1781,7 +1904,11 @@ pub(crate) fn retain_with_delta_with_access(
                 Some((valid_max, path, meta))
             })
             .collect();
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        if has_keys {
+            ranked.sort_by(|a, b| a.1.cmp(b.1));
+        } else {
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        }
         for (_, path, meta) in ranked {
             if total <= policy.max_bytes {
                 break;
@@ -2083,6 +2210,9 @@ fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
 /// Return all valid finalized segments in `dir` ranked ascending by `(validated_max_ts, filename)`
 /// using identity-verified caching to avoid quadratic re-hashing during bulk eviction (R17#25).
 pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>, FsError> {
+    if crate::dir_is_kept(dir).unwrap_or(true) {
+        return Ok(Vec::new());
+    }
     let listing = layout::list_files(dir)?;
     let mut out = Vec::with_capacity(listing.segments.len());
     for (path, meta) in listing.segments {
@@ -2106,6 +2236,9 @@ pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>
 fn pick_oldest_validated_segment(
     dir: &Path,
 ) -> Result<Option<(u64, u64, PathBuf, String)>, FsError> {
+    if crate::dir_is_kept(dir).unwrap_or(true) {
+        return Ok(None);
+    }
     let listing = layout::list_files(dir)?;
     let mut best: Option<(u64, u64, PathBuf, String)> = None;
     for (path, meta) in listing.segments {
@@ -2359,6 +2492,9 @@ pub fn oldest_evictable_raw_dir(
     dir: &Path,
     include_newest: bool,
 ) -> Result<Option<(u64, u64, String)>, FsError> {
+    if crate::dir_is_kept(dir).unwrap_or(true) {
+        return Ok(None);
+    }
     let listing = layout::list(dir)?;
     let mut raws: Vec<&PathBuf> = listing
         .actives
@@ -2435,6 +2571,9 @@ pub(crate) fn oldest_evictable_sealed_raw_in(
     dir: &Path,
     allowed_sealed_gens: &[u64],
 ) -> Option<(u64, String)> {
+    if crate::dir_is_kept(dir).unwrap_or(true) {
+        return None;
+    }
     let mut best: Option<(u64, String)> = None;
     for &n in allowed_sealed_gens {
         let name = active_name(n);
@@ -2574,7 +2713,7 @@ pub fn evict_oldest_raw_locked(dir: &Path, expected_name: &str) -> Result<u64, F
 /// locks, watermarks, quarantined files, corrupt raw files, and busy streams (R7#5, R14#4, R14#34).
 #[must_use]
 pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
-    if check_stream(dir).is_err() {
+    if check_stream(dir).is_err() || crate::dir_is_kept(dir).unwrap_or(true) {
         return 0;
     }
     if read_pruned_checked(dir).is_err() {
@@ -2711,7 +2850,7 @@ pub fn retain_unopened_age_only_with_access(
     now_ms: u64,
     access: fs_security::EvidenceAccess,
 ) -> Result<(usize, u64, u64), FsError> {
-    if retain_seconds == 0 {
+    if retain_seconds == 0 || crate::dir_is_kept(dir).unwrap_or(true) {
         return Ok((0, 0, 0));
     }
     let has_store_files = fs::read_dir(dir).ok().is_some_and(|entries| {
@@ -2933,6 +3072,77 @@ impl LogFsStore {
                 io::ErrorKind::InvalidInput,
                 "serialized record or definition exceeds maximum on-disk line size",
             )));
+        }
+        // For kept streams (`keep = true`), verify hard `max_bytes` BEFORE pushing into the
+        // buffer so previously accepted buffered records are never dropped on flush failure.
+        if self.core.policy.keep {
+            let current = stream_dir_bytes(&self.core.dir);
+            let sidecar: u64 = if self.core.active.is_none() {
+                layout::LEN_FILE_BYTES as u64
+            } else {
+                0
+            };
+            let def_bytes = match &def {
+                DefRef::None => 0,
+                DefRef::Service(svc) => Definition::service(svc).to_line(u32::MAX).len() + 1,
+                DefRef::Def(d) => d.to_line(u32::MAX).len() + 1,
+            };
+            let incoming = (line.len() + 16 + def_bytes) as u64;
+            let buffered = (self.buffered_bytes + self.buffer.len() * 16) as u64;
+            let projected = current
+                .saturating_add(sidecar)
+                .saturating_add(buffered)
+                .saturating_add(incoming);
+            if projected > self.core.policy.max_bytes {
+                // Flush already-accepted buffered records first if any, then recheck exact on-disk size.
+                if !self.buffer.is_empty() {
+                    self.flush_buffer(now_epoch_ms())?;
+                }
+                let exact_current = stream_dir_bytes(&self.core.dir);
+                let exact_sidecar: u64 = if self.core.active.is_none() {
+                    layout::LEN_FILE_BYTES as u64
+                } else {
+                    0
+                };
+                let exact_def = match &def {
+                    DefRef::None => 0,
+                    DefRef::Service(svc) => {
+                        if self
+                            .core
+                            .service_ids
+                            .get(svc)
+                            .is_some_and(|id| self.core.file_defs.contains(id))
+                        {
+                            0
+                        } else {
+                            Definition::service(svc).to_line(u32::MAX).len() + 1
+                        }
+                    }
+                    DefRef::Def(d) => {
+                        let canonical = serde_json::to_string(&**d).unwrap_or_default();
+                        if self
+                            .core
+                            .def_ids
+                            .get(&canonical)
+                            .is_some_and(|id| self.core.file_defs.contains(id))
+                        {
+                            0
+                        } else {
+                            d.to_line(u32::MAX).len() + 1
+                        }
+                    }
+                };
+                let exact_projected = exact_current
+                    .saturating_add(exact_sidecar)
+                    .saturating_add((line.len() + 16 + exact_def) as u64);
+                if exact_projected > self.core.policy.max_bytes {
+                    self.dropped_records += 1;
+                    return Err(FsError::DiskBudgetExceeded {
+                        used: exact_projected,
+                        limit: self.core.policy.max_bytes,
+                    });
+                }
+            }
         }
         self.buffered_bytes += line.len();
         self.buffer.push(Pending {

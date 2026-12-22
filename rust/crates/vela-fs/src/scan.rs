@@ -30,13 +30,21 @@ const UNIT_MEMORY: usize = 4 * 1024 * 1024;
 /// One readable store file.
 pub(crate) struct StoreFile {
     pub(crate) path: PathBuf,
-    order: (u8, u64),
+    pub(crate) order: (u8, u64),
     /// Not for an active file.
     pub(crate) meta: Option<SegmentMeta>,
 }
 
 /// Segments oldest first, then active files.
 pub(crate) fn files(listing: layout::Listing) -> Vec<StoreFile> {
+    files_from_parts(listing.segments, listing.actives)
+}
+
+/// Build `StoreFile` entries from segments and actives without requiring `Listing` internals.
+pub(crate) fn files_from_parts(
+    segments: Vec<(PathBuf, SegmentMeta)>,
+    actives: Vec<PathBuf>,
+) -> Vec<StoreFile> {
     let order = |path: &Path, fallback: u64| -> (u8, u64) {
         match path
             .file_name()
@@ -47,12 +55,12 @@ pub(crate) fn files(listing: layout::Listing) -> Vec<StoreFile> {
             _ => (1, fallback),
         }
     };
-    let segments = listing.segments.into_iter().map(|(path, meta)| StoreFile {
+    let segments = segments.into_iter().map(|(path, meta)| StoreFile {
         order: order(&path, meta.max_ts_ms),
         path,
         meta: Some(meta),
     });
-    let actives = listing.actives.into_iter().map(|path| StoreFile {
+    let actives = actives.into_iter().map(|path| StoreFile {
         order: order(&path, u64::MAX),
         path,
         meta: None,

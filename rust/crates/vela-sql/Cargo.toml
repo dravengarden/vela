@@ -1,0 +1,28 @@
+[package]
+name = "vela-observability-sql"
+description = "Read-only embedded SQLite virtual-table engine over local Vela streams and raw metrics"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lib]
+name = "vela_sql"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+vela-observability-compute = { workspace = true }
+vela-observability-core = { workspace = true }
+vela-observability-fs = { workspace = true }
+
+[lints]
+workspace = true

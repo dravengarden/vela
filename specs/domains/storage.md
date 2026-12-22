@@ -208,3 +208,32 @@ retained evidence when space is insufficient).
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_leftover_checks_file_is_ignored`
 - Verified-by: `test:rust/crates/vela-cli/tests/maintain.rs::force_compact_merges_the_store_of_a_configuration`
 - Verified-by: `test:rust/crates/vela-cli/tests/maintain.rs::force_compact_refuses_other_and_missing_stores`
+
+### req-kp7v2w: Kept streams and `vela.key` upsert semantics
+
+Support sticky `keep: true` in stream `policy.json` (paired with
+`retain_seconds = 0`) for permanent log and trace streams (such as evaluation
+annotations and durable audit records). A kept stream is never evicted by age,
+per-stream byte caps, or global disk-cap pressure (failing closed if an
+existing stream's `policy.json` is unreadable during eviction), refuses new
+writes with a clear disk-budget error when its byte cap or global cap would be
+exceeded (deferring seal expansion rather than exceeding the cap), never falls
+back to `_other` when stream slots are exhausted, and refuses downgrade from
+`keep: true` back to `keep: false`.
+
+Support append-only latest-wins upsert semantics for records carrying a string
+attribute `attributes["vela.key"]` (up to 256 UTF-8 bytes, preserved with top
+priority through diagnostic attribute budgets). Across all readers (`query`,
+`agg`, `records`, `plan`, `replay`, and `sql`), when multiple records share the
+same `vela.key`, only the newest record by physical write order `(file_order,
+line)` is visible — even when a newer correction carries an earlier event
+timestamp. Streams without `vela.key` take an O(1) negative check via `VLC1`
+segment footers and bounded raw active-file scans so zero deduplication
+overhead is added to ordinary streams.
+
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::kept_stream_never_evicts_and_refuses_when_full`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::vela_key_latest_wins_across_all_readers_and_segments`
+- Verified-by: `test:rust/crates/vela-core/src/diagnostics/budget.rs::vela_key_survives_diagnostic_attribute_budget_eviction`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::kept_stream_config_validation_and_downgrade_refused`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::kept_stream_never_falls_back_to_other_and_refuses_when_budget_full`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::kept_stream_survives_global_cap_pressure_while_evictable_stream_evicts`

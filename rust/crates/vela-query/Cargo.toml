@@ -23,6 +23,7 @@ vela-observability-compute.workspace = true
 vela-observability-cel.workspace = true
 vela-observability-promql.workspace = true
 vela-observability-fs.workspace = true
+vela-observability-sql.workspace = true
 vela-observability-sources.workspace = true
 serde.workspace = true
 serde_json.workspace = true

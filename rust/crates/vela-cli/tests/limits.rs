@@ -137,6 +137,7 @@ fn every_command_takes_limits_and_says_when_time_is_up() {
             "b",
         ]),
         in_data(&["schema"]),
+        in_data(&["sql", "SELECT COUNT(*) AS n FROM logs"]),
         in_stream(&["query", "--limit", "50"]),
         in_stream(&["agg", "--group-by", "level"]),
         in_stream(&["stats"]),

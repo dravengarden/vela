@@ -50,6 +50,7 @@ creates, renames, or deletes files. Temporary files end in `.tmp`.
 | `zstd_level` | 3 | 1 ..= 19 |
 | `seal_idle_seconds` | 60 | `0` never seals an idle file |
 | `sync_interval_ms` | 250 | `0` forces per-batch `fsync` (`data -> len -> dir`) |
+| `keep` | `false` | Sticky opt-in for permanent log/trace streams (`retain_seconds` must be `0`); never evicted by age or byte caps, refuses writes when full, and refuses downgrade back to `false` |
 
 The owner writes the defaults when the file is missing. `vela maintain
 --retain/--rotate/--segment-bytes/--max-bytes` replaces it.
@@ -187,6 +188,14 @@ if its index exists, otherwise the committed active prefix where length metadata
 active file disappears mid-scan, the segment with the same number is read
 instead. A segment that fails to decompress or fails its checksum is skipped
 and counted, and the result becomes `partial`.
+
+Records carrying a string attribute `vela.key` (up to 256 UTF-8 bytes) use
+append-only latest-wins upsert semantics: the newest record for a given key by
+physical write order `(file_order, line)` supersedes older records with the
+same key across all readers (`query`, `agg`, `records`, `plan`, `replay`, and
+`sql`), even when a correction carries an earlier event timestamp. Streams that
+never write `vela.key` take a zero-overhead fast path via segment footer and
+active-file byte checks.
 
 ## Metrics directories
 

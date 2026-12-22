@@ -185,6 +185,9 @@ pub enum WriteOutcome {
     TooLarge,
     Invalid,
     QueueFull,
+    /// Kept stream (`keep = true`) reached its configured `max_bytes` ceiling;
+    /// write was refused without evicting kept history.
+    BudgetExceeded,
     WriteError,
     Closed,
 }
@@ -198,6 +201,7 @@ struct SyncBatchAck {
     written: u64,
     position: Option<LogPosition>,
     synced: bool,
+    budget_exceeded: bool,
 }
 type SyncNowAck = Result<Option<LogPosition>, FsError>;
 
@@ -983,7 +987,11 @@ impl AsyncLogWriter {
                         };
                     }
                     for &idx in &pending_indices[committed..] {
-                        outcomes[idx] = WriteOutcome::WriteError;
+                        outcomes[idx] = if ack.budget_exceeded {
+                            WriteOutcome::BudgetExceeded
+                        } else {
+                            WriteOutcome::WriteError
+                        };
                     }
                     let receipt =
                         if ack.synced && all_admitted && committed == pending_indices.len() {
@@ -1093,7 +1101,10 @@ impl AsyncLogWriter {
             return true;
         }
         // If compression was deferred or failed (tight global cap / ENOSPC), directly evict only
-        // from the writer-pinned sealed generations (never a newer active generation, R7#2, R11#8).
+        // from the writer-pinned sealed generations (never a newer active generation or kept stream).
+        if crate::dir_is_kept(&self.dir).unwrap_or(true) {
+            return false;
+        }
         crate::store::evict_oldest_sealed_raw_in_with_delta_access(
             &self.dir,
             &sealed_gens,
@@ -1140,6 +1151,9 @@ impl AsyncLogWriter {
         );
         if matches!(compress_res, Ok(true)) {
             return Ok((true, (0, 0)));
+        }
+        if crate::dir_is_kept(&self.dir).unwrap_or(true) {
+            return compress_res.map(|_| (false, (0, 0)));
         }
         let evict_res = crate::store::evict_oldest_sealed_raw_in_with_delta_access(
             &self.dir,
@@ -1524,11 +1538,13 @@ fn writer_loop(
                     let synced = !per_batch_sync
                         || !core.has_unsynced_data()
                         || run_grouped_sync(&mut core, &mut sync_deadline).is_ok();
+                    let budget_exceeded = matches!(res, Err(FsError::DiskBudgetExceeded { .. }));
                     let _ = ack.send(SyncBatchAck {
                         committed,
                         written,
                         position,
                         synced,
+                        budget_exceeded,
                     });
                     if !per_batch_sync && sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
                         let _ = run_grouped_sync(&mut core, &mut sync_deadline);
@@ -1658,11 +1674,14 @@ fn writer_loop(
                                 let synced = !per_batch_sync
                                     || !core.has_unsynced_data()
                                     || run_grouped_sync(&mut core, &mut sync_deadline).is_ok();
+                                let budget_exceeded =
+                                    matches!(res, Err(FsError::DiskBudgetExceeded { .. }));
                                 let _ = ack.send(SyncBatchAck {
                                     committed,
                                     written,
                                     position,
                                     synced,
+                                    budget_exceeded,
                                 });
                             }
                             Msg::Flush(ack) => {

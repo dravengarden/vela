@@ -179,6 +179,39 @@ impl<'s> Stream<'s> {
     ) -> Result<Self, FsError> {
         dir.read_dir()?;
         let mut listing = layout::list_for_query(dir, Some(pace))?;
+        let store_files =
+            crate::scan::files_from_parts(listing.segments.clone(), listing.actives.clone());
+        let keys = crate::keys::resolve_for_files(&store_files, listing.unreadable, None, pace);
+        if !keys.is_unkeyed() {
+            // Keyed stream: bypass views and metadata-count shortcuts, and reduce only
+            // winning `(file_order, line)` records so superseded versions never count.
+            let mut damaged = BTreeSet::new();
+            let filters = has_filters(spec);
+            for (fidx, file) in store_files.iter().enumerate() {
+                if pace.expired() {
+                    break;
+                }
+                let intact = reduce_keyed_file(file, p, spec, filters, &keys, pace, engine);
+                if !intact && !pace.expired() {
+                    damaged.insert(fidx);
+                }
+            }
+            return Ok(Self {
+                segments: Vec::new(),
+                actives: Vec::new(),
+                what: Scope {
+                    spec,
+                    filters,
+                    counted: false,
+                },
+                unlisted: listing.unreadable,
+                damaged,
+                history: History {
+                    view: None,
+                    reasons: keys.reasons(),
+                },
+            });
+        }
         // A condition on anything but service, level and time needs the records.
         let counted = uses_counts(p, engine)
             && spec.contains.is_none()
@@ -288,6 +321,150 @@ impl History {
             reasons: used.reasons,
         })
     }
+}
+
+/// Reduce a single file of a keyed stream (`vela.key` present), admitting only winning
+/// `(file.order, line_no)` records before projecting into `engine`.
+fn reduce_keyed_file(
+    file: &crate::scan::StoreFile,
+    p: &PhysicalPlan,
+    spec: &QuerySpec,
+    filters: bool,
+    keys: &crate::keys::KeyResolution,
+    pace: &Pacer,
+    engine: &mut Engine<'_>,
+) -> bool {
+    struct KeyedState<'a> {
+        projection: super::project::Projection<'a>,
+        decoder: vela_core::LineDecoder,
+    }
+    impl<'a> KeyedState<'a> {
+        fn new(p: &'a PhysicalPlan) -> Self {
+            Self {
+                projection: super::project::Projection::new(p),
+                decoder: vela_core::LineDecoder::default(),
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn line(
+            &mut self,
+            line: &str,
+            file_order: (u8, u64),
+            line_no: u64,
+            spec: &QuerySpec,
+            filters: bool,
+            keys: &crate::keys::KeyResolution,
+            engine: &mut Engine<'_>,
+        ) -> bool {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let Some(parsed) = vela_core::classify(trimmed) else {
+                return false;
+            };
+            let is_def = matches!(
+                parsed,
+                vela_core::Line::Definition(..)
+                    | vela_core::Line::Epoch(..)
+                    | vela_core::Line::UnknownKind
+            );
+            if is_def {
+                let _ = self.decoder.accept(parsed);
+                return self.projection.line(trimmed, &mut |_, _| {});
+            }
+            let key = match &parsed {
+                vela_core::Line::Record(rec) => {
+                    vela_core::extract_vela_key_map(&rec.attributes).map(str::to_owned)
+                }
+                vela_core::Line::Legacy(row) => {
+                    vela_core::extract_vela_key(&row.fields).map(str::to_owned)
+                }
+                _ => None,
+            };
+            let row = self.decoder.accept(parsed);
+            if !keys.admit(file_order, line_no, key.as_deref()) {
+                return true;
+            }
+            if filters
+                && let Some(row) = &row
+                && !spec.matches(row)
+            {
+                return true;
+            }
+            let (from_ms, to_ms) = super::bounds(spec);
+            self.projection.line(trimmed, &mut |t, slots| {
+                if (from_ms..=to_ms).contains(&t) {
+                    engine.push(t, slots);
+                }
+            })
+        }
+    }
+
+    let mut state = KeyedState::new(p);
+    if let Some(meta) = &file.meta {
+        if let Some(blocks) = &meta.blocks {
+            let Ok(mut reader) = blocks.reader() else {
+                return false;
+            };
+            let mut intact = true;
+            for (num, block) in blocks.parts.iter().enumerate() {
+                if !pace.batch(block.stored_bytes()) {
+                    return false;
+                }
+                let Ok(text) = reader.read(num) else {
+                    intact = false;
+                    continue;
+                };
+                if text.reset {
+                    state = KeyedState::new(p);
+                }
+                for def in text.definitions {
+                    intact &= state.line(def, file.order, 0, spec, filters, keys, engine);
+                }
+                for (at, line) in text.lines.lines().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if at % 256 == 255 && !pace.batch(0) {
+                        return false;
+                    }
+                    intact &= state.line(
+                        line,
+                        file.order,
+                        block.first_line + at as u64,
+                        spec,
+                        filters,
+                        keys,
+                        engine,
+                    );
+                }
+            }
+            return intact && state.decoder.unresolved() == 0;
+        }
+        let mut line_no: u64 = 0;
+        let ok = super::scan(&file.path, Some(meta), pace, |line| {
+            if line.trim().is_empty() {
+                return true;
+            }
+            let cur = line_no;
+            line_no += 1;
+            state.line(line, file.order, cur, spec, filters, keys, engine)
+        })
+        .unwrap_or(false);
+        return ok && state.decoder.unresolved() == 0;
+    }
+    let mut line_no: u64 = 0;
+    let ok = super::scan(&file.path, None, pace, |line| {
+        if line.trim().is_empty() {
+            return true;
+        }
+        let cur = line_no;
+        line_no += 1;
+        state.line(line, file.order, cur, spec, filters, keys, engine)
+    })
+    .unwrap_or(false);
+    ok && state.decoder.unresolved() == 0
 }
 
 /// Project an active file. Returns whether it was intact.

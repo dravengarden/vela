@@ -614,6 +614,7 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
             vela_core::batch::digest(name.unwrap_or(dir).as_os_str().as_encoded_bytes())
         })
         .collect();
+    let as_of_ns = cont.as_ref().map(|c| c.as_of_received_ns);
     visit_all(
         &dirs,
         // The records of a trace are few. Others go to the page at once.
@@ -623,11 +624,13 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
             1
         },
         &|dir, visit| {
-            vela_fs::compute::visit_committed_matching(
+            vela_fs::compute::visit_committed_fenced(
                 dir,
                 q.range.from_ms,
                 false,
                 scan_spec.as_ref(),
+                as_of_ns,
+                true,
                 &ctx.pacer(),
                 visit,
             )

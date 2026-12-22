@@ -25,10 +25,10 @@ use vela_core::{Definition, LogEntry, LogRecord};
 use vela_fs::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, EvidenceAccess, FsError, IntervalFile,
     JobRecord, LogPosition, OTLP_INGEST_JOB_HASH, Policy, SegmentMeta, StoredLine, WriteOutcome,
-    WriterOptions, check_stream, evict_oldest_raw_with_delta_and_lock_access,
+    WriterOptions, check_stream, dir_is_kept, evict_oldest_raw_with_delta_and_lock_access,
     evict_oldest_segment_with_delta_and_lock_access, has_committed_stream_data,
     list_evictable_segments_dir, now_epoch_ms, oldest_evictable_raw_dir, reclaimable_stream_bytes,
-    reconcile_dormant_indexless_segments, retain_unopened_age_only_with_access,
+    reconcile_dormant_indexless_segments, retain_unopened_age_only_with_access, stream_dir_bytes,
     stream_has_watermark, stream_watermark_covers, try_lock_stream_dir, valid_interval,
     validate_otlp_job_record,
 };
@@ -435,6 +435,63 @@ struct DiskAccounting {
     /// Directories whose post-unlink `sync_dir` failed (dir -> dirtying `write_gen`); reconciliation
     /// retries all pending dirs before clearing `needs_reconcile` or crediting freed space (R16#8, R17#6).
     pending_unlink_sync_dirs: HashMap<PathBuf, u64>,
+    /// Atomic per-stream in-flight byte reservations for `keep = true` streams so concurrent
+    /// requests cannot race past per-stream `max_bytes`.
+    kept_stream_reserved: HashMap<PathBuf, u64>,
+    /// Monotonic counter bumped whenever a kept stream reservation settles.
+    kept_write_gen: u64,
+}
+
+/// RAII reservation of per-stream disk budget for `keep = true` streams.
+struct KeptStreamReservation {
+    acct: Arc<Mutex<DiskAccounting>>,
+    entries: HashMap<PathBuf, u64>,
+}
+
+impl KeptStreamReservation {
+    fn new(acct: Arc<Mutex<DiskAccounting>>) -> Self {
+        Self {
+            acct,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn release(&mut self, dir: &Path) {
+        if let Some(bytes) = self.entries.remove(dir) {
+            let mut g = self
+                .acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = g.kept_stream_reserved.get_mut(dir) {
+                *slot = slot.saturating_sub(bytes);
+                if *slot == 0 {
+                    g.kept_stream_reserved.remove(dir);
+                }
+            }
+            g.kept_write_gen = g.kept_write_gen.wrapping_add(1);
+        }
+    }
+}
+
+impl Drop for KeptStreamReservation {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut g = self
+            .acct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (dir, bytes) in self.entries.drain() {
+            if let Some(slot) = g.kept_stream_reserved.get_mut(&dir) {
+                *slot = slot.saturating_sub(bytes);
+                if *slot == 0 {
+                    g.kept_stream_reserved.remove(&dir);
+                }
+            }
+        }
+        g.kept_write_gen = g.kept_write_gen.wrapping_add(1);
+    }
 }
 
 struct EvictPendingGuard {
@@ -1353,6 +1410,8 @@ impl StreamManager {
                 in_flight_commits: 0,
                 needs_reconcile: init_needs_reconcile,
                 pending_unlink_sync_dirs: HashMap::new(),
+                kept_stream_reserved: HashMap::new(),
+                kept_write_gen: 0,
             })),
             estimated_metrics_bytes: AtomicU64::new(init_metrics),
             last_cap_check_ms: AtomicU64::new(0),
@@ -1417,6 +1476,52 @@ impl StreamManager {
         self.matching_override(canonical_service, StreamSignal::Traces)
             .and_then(|ov| ov.traces_policy.as_ref())
             .unwrap_or(&self.traces_policy)
+    }
+
+    fn has_kept_streams(&self) -> bool {
+        self.stream_overrides.iter().any(|ov| {
+            ov.logs_policy.as_ref().is_some_and(|p| p.keep)
+                || ov.traces_policy.as_ref().is_some_and(|p| p.keep)
+        })
+    }
+
+    /// Atomically reserve `need` bytes against a `keep = true` stream's `max_bytes` ceiling.
+    /// Uses `kept_write_gen` to avoid any TOCTOU window between on-disk size scan and reservation.
+    fn try_reserve_kept_stream(
+        &self,
+        res: &mut KeptStreamReservation,
+        dir: &Path,
+        need: u64,
+        max_bytes: u64,
+    ) -> bool {
+        for attempt in 0..3_u8 {
+            let gen_before = self
+                .disk_acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kept_write_gen;
+            let scanned = stream_dir_bytes(dir);
+            let mut g = self
+                .disk_acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = if g.kept_write_gen == gen_before {
+                scanned
+            } else if attempt < 2 {
+                drop(g);
+                continue;
+            } else {
+                stream_dir_bytes(dir)
+            };
+            let inflight = g.kept_stream_reserved.get(dir).copied().unwrap_or(0);
+            if current.saturating_add(inflight).saturating_add(need) > max_bytes {
+                return false;
+            }
+            *g.kept_stream_reserved.entry(dir.to_path_buf()).or_insert(0) += need;
+            *res.entries.entry(dir.to_path_buf()).or_insert(0) += need;
+            return true;
+        }
+        false
     }
 
     fn effective_trace_settings(&self, canonical_service: &str) -> EffectiveTraceSettings {
@@ -1853,6 +1958,7 @@ impl StreamManager {
         dest_cache: &mut HashMap<Arc<str>, Arc<str>>,
         provisional_slugs: &mut Vec<String>,
         slug: &Arc<str>,
+        is_kept: bool,
         // The line with this `vela_service_id`, stored as is later, so that a
         // record is serialized only once. That of a service without a redacted
         // name is `None`, and then this is called once.
@@ -1882,6 +1988,9 @@ impl StreamManager {
         }
 
         if !already_known && !has_slot {
+            if is_kept {
+                return Err(RecordPrepError::KeptNoSlot);
+            }
             let line = stored(redacted_id)?;
             let dest: Arc<str> = Arc::from("_other");
             dest_cache.insert(Arc::clone(slug), Arc::clone(&dest));
@@ -1908,6 +2017,8 @@ impl StreamManager {
                 *pool.provisional_refs.entry(slug.to_string()).or_insert(0) += 1;
                 provisional_slugs.push(slug.to_string());
                 Arc::clone(slug)
+            } else if is_kept {
+                return Err(RecordPrepError::KeptNoSlot);
             } else {
                 Arc::from("_other")
             }
@@ -2045,6 +2156,7 @@ impl StreamManager {
             }
             let is_gap = matches!(&entry, LogEntry::Record(record)
                 if record.event_name.as_deref() == Some("vela.pull.gap"));
+            let is_kept = self.effective_logs_policy(service).keep;
             let mut record = None;
             let prepared = match entry {
                 LogEntry::Line(line) => {
@@ -2054,6 +2166,7 @@ impl StreamManager {
                         &mut dest_cache,
                         &mut provisional_slugs,
                         slug,
+                        is_kept,
                         |_| line.take().map(Into::into).ok_or(RecordPrepError::Rejected),
                     )
                 }
@@ -2067,6 +2180,7 @@ impl StreamManager {
                         &mut dest_cache,
                         &mut provisional_slugs,
                         slug,
+                        is_kept,
                         store_record(record, max_record_bytes),
                     )
                 }
@@ -2096,11 +2210,47 @@ impl StreamManager {
                     outcome.rejected += 1;
                     outcome.set_error("log record exceeded writer size or validity limits");
                 }
+                Err(RecordPrepError::KeptNoSlot) => {
+                    self.logs_dropped.fetch_add(1, Ordering::Relaxed);
+                    outcome.storage_failed += 1;
+                    outcome
+                        .set_error("kept stream cannot fall back to _other; max_streams reached");
+                }
                 Err(RecordPrepError::Closed) => {
                     self.logs_dropped.fetch_add(1, Ordering::Relaxed);
                     outcome.storage_failed += 1;
                     outcome.set_error("local log writer closed");
                 }
+            }
+        }
+
+        // Enforce per-stream `max_bytes` atomically for `keep = true` streams before global reservation.
+        let mut kept_res = KeptStreamReservation::new(Arc::clone(&self.disk_acct));
+        let mut over_kept: Vec<Arc<str>> = Vec::new();
+        for (dest_key, group) in &grouped {
+            if group.policy.keep {
+                let dir = self.stream_dir_for("logs", dest_key);
+                if !self.try_reserve_kept_stream(
+                    &mut kept_res,
+                    &dir,
+                    group.reservation(),
+                    group.policy.max_bytes,
+                ) {
+                    over_kept.push(Arc::clone(dest_key));
+                }
+            }
+        }
+        for bad_key in over_kept {
+            if let Some(bad_group) = grouped.remove(&bad_key) {
+                let n = bad_group.lines.len() as u64;
+                eligible_count = eligible_count.saturating_sub(n);
+                if let Some(pos) = provisional_slugs.iter().position(|x| x == bad_key.as_ref()) {
+                    let slug = provisional_slugs.swap_remove(pos);
+                    self.release_provisional_stream_slots(&self.log_streams, "logs", &[slug]);
+                }
+                self.logs_dropped.fetch_add(n, Ordering::Relaxed);
+                outcome.storage_failed += n;
+                outcome.set_error("kept stream disk budget exceeded (max_bytes)");
             }
         }
 
@@ -2110,6 +2260,7 @@ impl StreamManager {
             .fold(0_u64, u64::saturating_add);
 
         if eligible_count == 0 {
+            drop(kept_res);
             self.release_provisional_stream_slots(&self.log_streams, "logs", &provisional_slugs);
             return outcome;
         }
@@ -2132,6 +2283,8 @@ impl StreamManager {
             }
             for (bad_key, err) in unwritable {
                 if let Some(bad_group) = grouped.remove(&bad_key) {
+                    let dir = self.stream_dir_for("logs", &bad_key);
+                    kept_res.release(&dir);
                     let n = bad_group.lines.len() as u64;
                     eligible_count = eligible_count.saturating_sub(n);
                     let freed_res = bad_group.reservation();
@@ -2148,6 +2301,7 @@ impl StreamManager {
                 }
             }
             if eligible_count == 0 {
+                drop(kept_res);
                 self.release_provisional_stream_slots(
                     &self.log_streams,
                     "logs",
@@ -2158,6 +2312,7 @@ impl StreamManager {
             self.try_reserve_disk_for_writers(exact_growth)
         };
         let Some(mut disk_guard) = disk_guard_opt else {
+            drop(kept_res);
             Self::cleanup_uncommitted_pinned_writers(&self.log_streams, pinned_writers);
             self.release_provisional_stream_slots(&self.log_streams, "logs", &provisional_slugs);
             self.logs_dropped
@@ -2165,6 +2320,10 @@ impl StreamManager {
             outcome.storage_failed += eligible_count;
             if self.writers_closed.load(Ordering::Acquire) {
                 outcome.set_error("local log writer closed");
+            } else if self.has_kept_streams() {
+                outcome.set_error(
+                    "local storage global_max_bytes cap exceeded (kept streams cannot be evicted)",
+                );
             } else {
                 outcome.set_error("local storage global_max_bytes cap exceeded");
             }
@@ -2212,6 +2371,7 @@ impl StreamManager {
                     stream_res.max(written_bytes),
                     &mut disk_guard,
                 );
+                kept_res.release(&stream_dir);
                 let mut all_group_accepted = true;
                 for item_out in outcomes {
                     let record = records.next().flatten();
@@ -2234,6 +2394,12 @@ impl StreamManager {
                             self.logs_dropped.fetch_add(1, Ordering::Relaxed);
                             outcome.rejected += 1;
                             outcome.set_error("log record exceeded writer size or validity limits");
+                        }
+                        WriteOutcome::BudgetExceeded => {
+                            all_group_accepted = false;
+                            self.logs_dropped.fetch_add(1, Ordering::Relaxed);
+                            outcome.storage_failed += 1;
+                            outcome.set_error("kept stream disk budget exceeded (max_bytes)");
                         }
                         WriteOutcome::QueueFull
                         | WriteOutcome::WriteError
@@ -2262,6 +2428,7 @@ impl StreamManager {
                 }
             } else {
                 drop(commit);
+                kept_res.release(&self.stream_dir_for("logs", &dest_key));
                 disk_guard.release(stream_res);
                 self.logs_dropped.fetch_add(count, Ordering::Relaxed);
                 outcome.storage_failed += count;
@@ -2269,6 +2436,7 @@ impl StreamManager {
             }
         }
         // Release any remaining reservation & failed provisional slots BEFORE observer callbacks (R9#9, R9#13).
+        drop(kept_res);
         drop(disk_guard);
         self.release_provisional_stream_slots(&self.log_streams, "logs", &provisional_slugs);
         if !observer_events.is_empty() && !self.observer_closed.load(Ordering::Acquire) {
@@ -2469,11 +2637,13 @@ impl StreamManager {
             if let Some(e) = edits {
                 e.attach(&mut record);
             }
+            let is_kept = self.effective_traces_policy(service).keep;
             match self.prepare_stream_record(
                 &self.trace_streams,
                 &mut dest_cache,
                 &mut provisional_slugs,
                 slug,
+                is_kept,
                 store_record(&mut record, max_record_bytes),
             ) {
                 Ok((dest_key, line)) => {
@@ -2497,11 +2667,47 @@ impl StreamManager {
                     outcome.rejected += 1;
                     outcome.set_error("span record exceeded writer size or validity limits");
                 }
+                Err(RecordPrepError::KeptNoSlot) => {
+                    self.traces_dropped_overflow.fetch_add(1, Ordering::Relaxed);
+                    outcome.storage_failed += 1;
+                    outcome
+                        .set_error("kept stream cannot fall back to _other; max_streams reached");
+                }
                 Err(RecordPrepError::Closed) => {
                     self.traces_dropped_overflow.fetch_add(1, Ordering::Relaxed);
                     outcome.storage_failed += 1;
                     outcome.set_error("local trace writer closed");
                 }
+            }
+        }
+
+        // Enforce per-stream `max_bytes` atomically for `keep = true` streams before global reservation.
+        let mut kept_res = KeptStreamReservation::new(Arc::clone(&self.disk_acct));
+        let mut over_kept: Vec<Arc<str>> = Vec::new();
+        for (dest_key, group) in &grouped {
+            if group.policy.keep {
+                let dir = self.stream_dir_for("traces", dest_key);
+                if !self.try_reserve_kept_stream(
+                    &mut kept_res,
+                    &dir,
+                    group.reservation(),
+                    group.policy.max_bytes,
+                ) {
+                    over_kept.push(Arc::clone(dest_key));
+                }
+            }
+        }
+        for bad_key in over_kept {
+            if let Some(bad_group) = grouped.remove(&bad_key) {
+                let n = bad_group.lines.len() as u64;
+                kept_count = kept_count.saturating_sub(n);
+                if let Some(pos) = provisional_slugs.iter().position(|x| x == bad_key.as_ref()) {
+                    let slug = provisional_slugs.swap_remove(pos);
+                    self.release_provisional_stream_slots(&self.trace_streams, "traces", &[slug]);
+                }
+                self.traces_dropped_overflow.fetch_add(n, Ordering::Relaxed);
+                outcome.storage_failed += n;
+                outcome.set_error("kept stream disk budget exceeded (max_bytes)");
             }
         }
 
@@ -2511,6 +2717,7 @@ impl StreamManager {
             .fold(0_u64, u64::saturating_add);
 
         if kept_count == 0 {
+            drop(kept_res);
             self.release_provisional_stream_slots(
                 &self.trace_streams,
                 "traces",
@@ -2536,6 +2743,8 @@ impl StreamManager {
             }
             for (bad_key, err) in unwritable {
                 if let Some(bad_group) = grouped.remove(&bad_key) {
+                    let dir = self.stream_dir_for("traces", &bad_key);
+                    kept_res.release(&dir);
                     let n = bad_group.lines.len() as u64;
                     kept_count = kept_count.saturating_sub(n);
                     let freed_res = bad_group.reservation();
@@ -2556,6 +2765,7 @@ impl StreamManager {
                 }
             }
             if kept_count == 0 {
+                drop(kept_res);
                 self.release_provisional_stream_slots(
                     &self.trace_streams,
                     "traces",
@@ -2566,6 +2776,7 @@ impl StreamManager {
             self.try_reserve_disk_for_writers(exact_growth)
         };
         let Some(mut disk_guard) = disk_guard_opt else {
+            drop(kept_res);
             Self::cleanup_uncommitted_pinned_writers(&self.trace_streams, pinned_writers);
             self.release_provisional_stream_slots(
                 &self.trace_streams,
@@ -2577,6 +2788,10 @@ impl StreamManager {
             outcome.storage_failed += kept_count;
             if self.writers_closed.load(Ordering::Acquire) {
                 outcome.set_error("local trace writer closed");
+            } else if self.has_kept_streams() {
+                outcome.set_error(
+                    "local storage global_max_bytes cap exceeded (kept streams cannot be evicted)",
+                );
             } else {
                 outcome.set_error("local storage global_max_bytes cap exceeded");
             }
@@ -2590,22 +2805,25 @@ impl StreamManager {
             let count = lines.len() as u64;
             let mut records = group.records.into_iter();
             let commit = CommitGuard::enter(&self.disk_acct);
-            if let Ok((_, outcomes, written_bytes, open_freed, _)) = self.write_batch_to_pool(
-                &self.trace_streams,
-                "traces",
-                &dest_key,
-                policy,
-                false,
-                lines,
-                def_cache,
-                pinned_writers.remove(&dest_key),
-            ) {
+            if let Ok((stream_dir, outcomes, written_bytes, open_freed, _)) = self
+                .write_batch_to_pool(
+                    &self.trace_streams,
+                    "traces",
+                    &dest_key,
+                    policy,
+                    false,
+                    lines,
+                    def_cache,
+                    pinned_writers.remove(&dest_key),
+                )
+            {
                 commit.commit_delta_releasing(
                     written_bytes,
                     open_freed,
                     stream_res.max(written_bytes),
                     &mut disk_guard,
                 );
+                kept_res.release(&stream_dir);
                 for item_out in outcomes {
                     let record = records.next();
                     if item_out == WriteOutcome::Unsynced {
@@ -2625,6 +2843,11 @@ impl StreamManager {
                             outcome
                                 .set_error("span record exceeded writer size or validity limits");
                         }
+                        WriteOutcome::BudgetExceeded => {
+                            self.traces_dropped_overflow.fetch_add(1, Ordering::Relaxed);
+                            outcome.storage_failed += 1;
+                            outcome.set_error("kept stream disk budget exceeded (max_bytes)");
+                        }
                         WriteOutcome::QueueFull
                         | WriteOutcome::WriteError
                         | WriteOutcome::Closed => {
@@ -2636,6 +2859,7 @@ impl StreamManager {
                 }
             } else {
                 drop(commit);
+                kept_res.release(&self.stream_dir_for("traces", &dest_key));
                 disk_guard.release(stream_res);
                 self.traces_dropped_overflow
                     .fetch_add(count, Ordering::Relaxed);
@@ -3437,17 +3661,24 @@ impl StreamManager {
                 if check_stream(&dir).is_err() {
                     continue;
                 }
-                let retain_secs = if name == "_other" {
+                if dir_is_kept(&dir).unwrap_or(true) {
+                    continue;
+                }
+                let eff_policy = if name == "_other" {
                     if is_logs {
-                        self.logs_policy.retain_seconds
+                        &self.logs_policy
                     } else {
-                        self.traces_policy.retain_seconds
+                        &self.traces_policy
                     }
                 } else if is_logs {
-                    self.effective_logs_policy(name).retain_seconds
+                    self.effective_logs_policy(name)
                 } else {
-                    self.effective_traces_policy(name).retain_seconds
+                    self.effective_traces_policy(name)
                 };
+                if eff_policy.keep {
+                    continue;
+                }
+                let retain_secs = eff_policy.retain_seconds;
                 let kind = if is_logs { "logs" } else { "traces" };
                 let viewed = dir.join("views").exists() || !self.views_of(kind, name).is_empty();
                 if retain_secs == 0 && !viewed {
@@ -3699,7 +3930,7 @@ impl StreamManager {
             for (slug, w) in open_log_snap {
                 open_log_slugs.insert(slug.clone());
                 let sdir = w.dir().to_path_buf();
-                if excluded.contains(&sdir) {
+                if excluded.contains(&sdir) || dir_is_kept(&sdir).unwrap_or(true) {
                     continue;
                 }
                 for (max_ts, _, filename) in w.list_evictable_segments() {
@@ -3712,7 +3943,7 @@ impl StreamManager {
                 }
             }
             for dir in list_subdir_paths(&self.data_dir.join("logs")) {
-                if excluded.contains(&dir) {
+                if excluded.contains(&dir) || dir_is_kept(&dir).unwrap_or(true) {
                     continue;
                 }
                 if let Some(name) = dir.file_name().and_then(|n| n.to_str())
@@ -3738,7 +3969,7 @@ impl StreamManager {
             for (slug, w) in open_trace_snap {
                 open_trace_slugs.insert(slug.clone());
                 let sdir = w.dir().to_path_buf();
-                if excluded.contains(&sdir) {
+                if excluded.contains(&sdir) || dir_is_kept(&sdir).unwrap_or(true) {
                     continue;
                 }
                 for (max_ts, _, filename) in w.list_evictable_segments() {
@@ -3751,7 +3982,7 @@ impl StreamManager {
                 }
             }
             for dir in list_subdir_paths(&self.data_dir.join("traces")) {
-                if excluded.contains(&dir) {
+                if excluded.contains(&dir) || dir_is_kept(&dir).unwrap_or(true) {
                     continue;
                 }
                 if let Some(name) = dir.file_name().and_then(|n| n.to_str())
@@ -4110,6 +4341,9 @@ impl StreamManager {
         let mut stream_reclaimable = 0_u64;
         let mut stream_wm_workspace = 0_u64;
         let mut account_stream = |sdir: &Path| -> bool {
+            if dir_is_kept(sdir).unwrap_or(true) {
+                return false;
+            }
             let gross = reclaimable_stream_bytes(sdir, false);
             if gross == 0 {
                 return false;
@@ -4266,6 +4500,9 @@ impl StreamManager {
             }
             for w in writers {
                 let sdir = w.dir().to_path_buf();
+                if dir_is_kept(&sdir).unwrap_or(true) {
+                    continue;
+                }
                 if let Some((eff_ts, filename)) = w.oldest_evictable_sealed_raw()
                     && best.as_ref().is_none_or(|(t, _)| eff_ts < *t)
                 {
@@ -4274,7 +4511,10 @@ impl StreamManager {
             }
             for (sub, open_slugs) in [("logs", open_log_slugs), ("traces", open_trace_slugs)] {
                 for dir in list_subdir_paths(&self.data_dir.join(sub)) {
-                    if excluded.contains(&dir) || check_stream(&dir).is_err() {
+                    if excluded.contains(&dir)
+                        || check_stream(&dir).is_err()
+                        || dir_is_kept(&dir).unwrap_or(true)
+                    {
                         continue;
                     }
                     if let Some(name) = dir.file_name().and_then(|n| n.to_str())
@@ -4371,7 +4611,10 @@ impl StreamManager {
             if let Ok(guard) = pool.lock() {
                 for w in guard.open.values() {
                     let sdir = w.dir().to_path_buf();
-                    if excluded.contains(&sdir) || rotated_dirs.contains(&sdir) {
+                    if excluded.contains(&sdir)
+                        || rotated_dirs.contains(&sdir)
+                        || dir_is_kept(&sdir).unwrap_or(true)
+                    {
                         continue;
                     }
                     snapshot.push((Arc::clone(w), sdir));
@@ -5086,6 +5329,7 @@ fn store_record(
 
 enum RecordPrepError {
     Rejected,
+    KeptNoSlot,
     Closed,
 }
 
@@ -7938,6 +8182,7 @@ max_bytes = "256KiB"
             crate::config::StreamOverrideConfig {
                 service: "agent-*".into(),
                 signal: None,
+                keep: false,
                 max_age: Some("0".into()),
                 max_bytes: None,
                 sync_interval: Some("0s".into()),
@@ -7950,6 +8195,7 @@ max_bytes = "256KiB"
             crate::config::StreamOverrideConfig {
                 service: "slow-*".into(),
                 signal: Some(StreamSignal::Traces),
+                keep: false,
                 max_age: None,
                 max_bytes: None,
                 sync_interval: None,
@@ -8122,6 +8368,7 @@ max_bytes = "256KiB"
         cfg.streams.push(StreamOverrideConfig {
             service: "slow-svc".into(),
             signal: None,
+            keep: false,
             max_age: None,
             max_bytes: None,
             sync_interval: Some("60s".into()),
@@ -8316,6 +8563,305 @@ max_bytes = "256KiB"
         assert!(
             frames.iter().any(|f| f["format"] == 4),
             "expected sealed CLB4 block in manifest: {manifest}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_stream_config_validation_and_downgrade_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-kept-config-check-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. keep = true on metrics is rejected.
+        let mut bad_metrics = test_cfg(&dir);
+        bad_metrics
+            .streams
+            .push(crate::config::StreamOverrideConfig {
+                service: "evals".into(),
+                signal: Some(StreamSignal::Metrics),
+                keep: true,
+                max_age: None,
+                max_bytes: None,
+                sync_interval: None,
+                seal_idle: None,
+                traces: None,
+            });
+        let mut rep = crate::config::ConfigCheckReport {
+            ok: true,
+            path: "test".into(),
+            diagnostics: vec![],
+        };
+        crate::config::validate_config(&bad_metrics, &mut rep);
+        assert!(!rep.ok);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_stream_keep_signal")
+        );
+
+        // 2. keep = true with non-zero max_age is rejected.
+        let mut bad_age = test_cfg(&dir);
+        bad_age.streams.push(crate::config::StreamOverrideConfig {
+            service: "evals".into(),
+            signal: Some(StreamSignal::Logs),
+            keep: true,
+            max_age: Some("24h".into()),
+            max_bytes: None,
+            sync_interval: None,
+            seal_idle: None,
+            traces: None,
+        });
+        let mut rep2 = crate::config::ConfigCheckReport {
+            ok: true,
+            path: "test".into(),
+            diagnostics: vec![],
+        };
+        crate::config::validate_config(&bad_age, &mut rep2);
+        assert!(!rep2.ok);
+        assert!(
+            rep2.diagnostics
+                .iter()
+                .any(|d| d.code == "keep_conflicts_with_max_age")
+        );
+
+        // 3. Create kept stream on disk, then validate config with keep = false -> error!
+        let mut ok_cfg = test_cfg(&dir);
+        ok_cfg.streams.push(crate::config::StreamOverrideConfig {
+            service: "evals".into(),
+            signal: Some(StreamSignal::Logs),
+            keep: true,
+            max_age: None,
+            max_bytes: Some("16 MiB".into()),
+            sync_interval: Some("0s".into()),
+            seal_idle: None,
+            traces: None,
+        });
+        let mgr = StreamManager::open(&ok_cfg, None).unwrap();
+        let def = Arc::new(Definition::service("evals"));
+        let rec = LogRecord {
+            time_unix_nano: Some(now_epoch_ms() * 1_000_000),
+            received_unix_nano: now_epoch_ms() * 1_000_000,
+            severity_number: Some(9),
+            body: Some(Value::String("important-fact".into())),
+            ..Default::default()
+        };
+        assert_eq!(mgr.ingest_logs(vec![(def, rec)]).accepted, 1);
+        mgr.close_writers();
+
+        let downgrade_cfg = test_cfg(&dir);
+        let mut rep3 = crate::config::ConfigCheckReport {
+            ok: true,
+            path: "test".into(),
+            diagnostics: vec![],
+        };
+        crate::config::validate_config(&downgrade_cfg, &mut rep3);
+        assert!(!rep3.ok, "downgrading kept stream must fail config check");
+        assert!(
+            rep3.diagnostics
+                .iter()
+                .any(|d| d.code == "cannot_clear_keep"),
+            "diagnostics: {:?}",
+            rep3.diagnostics
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_stream_never_falls_back_to_other_and_refuses_when_budget_full() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-kept-budget-slot-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = test_cfg(&dir);
+        cfg.storage.max_streams = 1;
+        cfg.storage.global_max_bytes = "16 MiB".into();
+        cfg.signals.logs.segment_bytes = "64 KiB".into();
+        cfg.streams.push(crate::config::StreamOverrideConfig {
+            service: "evals".into(),
+            signal: Some(StreamSignal::Logs),
+            keep: true,
+            max_age: None,
+            max_bytes: Some("1 MiB".into()),
+            sync_interval: Some("0s".into()),
+            seal_idle: None,
+            traces: None,
+        });
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+
+        // Fill the single stream slot with another service.
+        let other_def = Arc::new(Definition::service("noisy"));
+        let now_ns = now_epoch_ms() * 1_000_000;
+        let mk = |body: String| LogRecord {
+            time_unix_nano: Some(now_ns),
+            received_unix_nano: now_ns,
+            severity_number: Some(9),
+            body: Some(Value::String(body)),
+            ..Default::default()
+        };
+        assert_eq!(
+            mgr.ingest_logs(vec![(Arc::clone(&other_def), mk("first".into()))])
+                .accepted,
+            1
+        );
+
+        // Kept stream cannot fall back to `_other` when max_streams is full.
+        let kept_def = Arc::new(Definition::service("evals"));
+        let out = mgr.ingest_logs(vec![(Arc::clone(&kept_def), mk("must-not-other".into()))]);
+        assert_eq!(out.accepted, 0);
+        assert_eq!(out.storage_failed, 1);
+        assert!(
+            out.error_message
+                .as_deref()
+                .is_some_and(|e| e.contains("_other")),
+            "expected _other refusal, got: {:?}",
+            out.error_message
+        );
+        assert!(!dir.join("logs").join("_other").exists());
+        mgr.close_writers();
+        drop(mgr);
+
+        // Now raise max_streams to 2 and fill `evals` up to its 1 MiB kept cap.
+        cfg.storage.max_streams = 2;
+        let mgr2 = StreamManager::open(&cfg, None).unwrap();
+        let mut accepted = 0_u64;
+        let mut hit_budget = false;
+        let big = "k".repeat(32 * 1024);
+        for i in 0..80 {
+            let out = mgr2.ingest_logs(vec![(Arc::clone(&kept_def), mk(format!("{i:03}-{big}")))]);
+            if out.accepted == 1 {
+                accepted += 1;
+            } else {
+                assert!(
+                    out.error_message
+                        .as_deref()
+                        .is_some_and(|e| e.contains("kept stream disk budget exceeded")),
+                    "expected kept budget error, got: {:?}",
+                    out.error_message
+                );
+                hit_budget = true;
+                break;
+            }
+        }
+        assert!(
+            accepted > 10,
+            "expected several records accepted: {accepted}"
+        );
+        assert!(
+            hit_budget,
+            "expected kept stream to refuse writes at max_bytes"
+        );
+        mgr2.close_writers();
+        drop(mgr2);
+
+        // All accepted kept records must still be present on disk.
+        let (rows, truncated) = vela_fs::query_dir(
+            dir.join("logs").join("evals"),
+            &vela_core::QuerySpec {
+                limit: 1000,
+                max_bytes: 8 * 1024 * 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len() as u64, accepted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_stream_survives_global_cap_pressure_while_evictable_stream_evicts() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-kept-global-cap-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = test_cfg(&dir);
+        cfg.storage.global_max_bytes = "2 MiB".into();
+        cfg.signals.logs.segment_bytes = "64 KiB".into();
+        cfg.signals.logs.max_bytes_per_stream = "2 MiB".into();
+        cfg.signals.logs.sync_interval = "0s".into();
+        cfg.streams.push(crate::config::StreamOverrideConfig {
+            service: "evals".into(),
+            signal: Some(StreamSignal::Logs),
+            keep: true,
+            max_age: None,
+            max_bytes: Some("2 MiB".into()),
+            sync_interval: Some("0s".into()),
+            seal_idle: None,
+            traces: None,
+        });
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+
+        let kept_def = Arc::new(Definition::service("evals"));
+        let noisy_def = Arc::new(Definition::service("noisy"));
+        let base_ms = now_epoch_ms().saturating_sub(3_600_000);
+        let mk = |ts_ms: u64, body: String| LogRecord {
+            time_unix_nano: Some(ts_ms * 1_000_000),
+            received_unix_nano: ts_ms * 1_000_000,
+            severity_number: Some(9),
+            body: Some(Value::String(body)),
+            ..Default::default()
+        };
+
+        // Write older kept records first (so by timestamp alone they would be evicted first!).
+        let pad = "a".repeat(20 * 1024);
+        let mut kept_accepted = 0_u64;
+        for i in 0..20_u64 {
+            let out = mgr.ingest_logs(vec![(
+                Arc::clone(&kept_def),
+                mk(base_ms + i * 1000, format!("kept-{i:03}-{pad}")),
+            )]);
+            assert_eq!(out.accepted, 1);
+            kept_accepted += 1;
+        }
+        // Now blast newer evictable records to force global_max_bytes eviction pressure.
+        let mut noisy_payload = String::with_capacity(24 * 1024);
+        for j in 0..6000 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                &mut noisy_payload,
+                "{:04x}",
+                (j * 2_654_435_761_usize) & 0xffff
+            );
+        }
+        for i in 0..80_u64 {
+            let _ = mgr.ingest_logs(vec![(
+                Arc::clone(&noisy_def),
+                mk(
+                    base_ms + 1_000_000 + i * 1000,
+                    format!("noisy-{i:03}-{noisy_payload}"),
+                ),
+            )]);
+        }
+        mgr.enforce_global_cap();
+        mgr.close_writers();
+
+        let (kept_rows, truncated) = vela_fs::query_dir(
+            dir.join("logs").join("evals"),
+            &vela_core::QuerySpec {
+                limit: 1000,
+                max_bytes: 8 * 1024 * 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            kept_rows.len() as u64,
+            kept_accepted,
+            "every kept record must survive global_max_bytes eviction"
         );
         let _ = fs::remove_dir_all(&dir);
     }

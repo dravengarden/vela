@@ -192,6 +192,8 @@ pub enum OperationV1 {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         contains: Option<String>,
     },
+    #[serde(rename = "sql")]
+    Sql { sql: String },
     #[serde(rename = "status")]
     Status {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +385,7 @@ impl OperationV1 {
     pub const fn op_name(&self) -> &'static str {
         match self {
             Self::Plan { .. } => "plan",
+            Self::Sql { .. } => "sql",
             Self::Status { .. } => "status",
             Self::Logs { .. } => "logs",
             Self::Aggregate { .. } => "aggregate",
@@ -453,6 +456,9 @@ impl QueryV1 {
                 if let Some(c) = contains {
                     crate::check_non_empty("operation.contains", c, 1024)?;
                 }
+            }
+            OperationV1::Sql { sql } => {
+                crate::check_non_empty("operation.sql", sql, 65_536)?;
             }
             OperationV1::Metrics { query, step_ms, .. } => {
                 if let Some(expr) = query {

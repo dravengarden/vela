@@ -40,6 +40,30 @@ use thiserror::Error;
 
 pub const DEFAULT_MAX_EVENT_BYTES: usize = MAX_WEBHOOK_PAYLOAD_BYTES;
 
+/// Standard OTLP attribute naming the logical upsert key of a record.
+/// Within a stream, readers see only the latest record carrying the same non-empty key.
+pub const VELA_KEY_ATTR: &str = "vela.key";
+
+/// Maximum UTF-8 byte length of a valid `vela.key` attribute value.
+pub const MAX_VELA_KEY_BYTES: usize = 256;
+
+/// Extract a valid non-empty `vela.key` string from an attribute map.
+#[must_use]
+pub fn extract_vela_key(attrs: &BTreeMap<String, Value>) -> Option<&str> {
+    extract_vela_key_value(attrs.get(VELA_KEY_ATTR))
+}
+
+/// Extract a valid non-empty `vela.key` string from a JSON object map.
+#[must_use]
+pub fn extract_vela_key_map(attrs: &serde_json::Map<String, Value>) -> Option<&str> {
+    extract_vela_key_value(attrs.get(VELA_KEY_ATTR))
+}
+
+fn extract_vela_key_value(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_VELA_KEY_BYTES)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {

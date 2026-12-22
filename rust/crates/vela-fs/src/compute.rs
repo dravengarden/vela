@@ -62,30 +62,76 @@ fn decode_file(
     meta: Option<&super::SegmentMeta>,
     pace: &Pacer,
     wanted: impl Fn(usize, &Block) -> bool,
+    visit: impl FnMut(Row, Option<String>, u64),
+) -> bool {
+    decode_file_keyed(
+        path,
+        meta,
+        (2, 0),
+        &crate::keys::KeyResolution::Unkeyed,
+        pace,
+        wanted,
+        visit,
+    )
+}
+
+fn decode_file_keyed(
+    path: &Path,
+    meta: Option<&super::SegmentMeta>,
+    file_order: (u8, u64),
+    keys: &crate::keys::KeyResolution,
+    pace: &Pacer,
+    wanted: impl Fn(usize, &Block) -> bool,
     mut visit: impl FnMut(Row, Option<String>, u64),
 ) -> bool {
     let mut decoder = vela_core::LineDecoder::default();
-    let read = |s: &str| {
+    let mut read_at = |line_no: Option<u64>, s: &str| {
         if s.trim().is_empty() {
             return true;
         }
         let Some(line) = vela_core::classify(s) else {
             return false;
         };
-        let (event, received) = match &line {
-            vela_core::Line::Record(r) => (r.event_name.clone(), r.received_unix_nano / 1_000_000),
-            vela_core::Line::Legacy(r) => (r.code.clone(), 0),
-            _ => (None, 0),
+        let (event, received, key) = match &line {
+            vela_core::Line::Record(r) => (
+                r.event_name.clone(),
+                r.received_unix_nano / 1_000_000,
+                vela_core::extract_vela_key_map(&r.attributes).map(str::to_owned),
+            ),
+            vela_core::Line::Legacy(r) => (
+                r.code.clone(),
+                0,
+                vela_core::extract_vela_key(&r.fields).map(str::to_owned),
+            ),
+            _ => (None, 0, None),
         };
         if let Some(row) = decoder.accept(line) {
+            if let Some(lno) = line_no
+                && !keys.admit(file_order, lno, key.as_deref())
+            {
+                return true;
+            }
             let t = if received == 0 { row.ts_ms } else { received };
             visit(row, event, t);
         }
         true
     };
-    let ok = match meta.and_then(|meta| meta.blocks.as_ref()) {
-        Some(blocks) => scan_blocks(blocks, pace, wanted, read),
-        None => scan(path, meta, pace, read).unwrap_or(false),
+    let ok = if let Some(blocks) = meta.and_then(|meta| meta.blocks.as_ref()) {
+        scan_blocks_with_lines(blocks, pace, wanted, &mut read_at)
+    } else {
+        let mut line_no = 0_u64;
+        scan(path, meta, pace, |s| {
+            let trimmed_empty = s.trim().is_empty();
+            let cur = if trimmed_empty {
+                None
+            } else {
+                let n = line_no;
+                line_no += 1;
+                Some(n)
+            };
+            read_at(cur, s)
+        })
+        .unwrap_or(false)
     };
     ok && decoder.unresolved() == 0
 }
@@ -95,6 +141,15 @@ fn scan_blocks(
     pace: &Pacer,
     wanted: impl Fn(usize, &Block) -> bool,
     mut visit: impl FnMut(&str) -> bool,
+) -> bool {
+    scan_blocks_with_lines(blocks, pace, wanted, |_, s| visit(s))
+}
+
+fn scan_blocks_with_lines(
+    blocks: &Blocks,
+    pace: &Pacer,
+    wanted: impl Fn(usize, &Block) -> bool,
+    mut visit: impl FnMut(Option<u64>, &str) -> bool,
 ) -> bool {
     let Ok(mut reader) = blocks.reader() else {
         return false;
@@ -113,14 +168,14 @@ fn scan_blocks(
         };
         // They replace all that apply here, so older ones do no harm.
         for line in text.definitions {
-            intact &= visit(line);
+            intact &= visit(None, line);
         }
-        for lines in text.lines.split_inclusive('\n').enumerate() {
+        for (at, line) in text.lines.split_inclusive('\n').enumerate() {
             // Decoding takes most of the time.
-            if lines.0 % 256 == 255 && !pace.batch(0) {
+            if at % 256 == 255 && !pace.batch(0) {
                 return false;
             }
-            intact &= visit(lines.1);
+            intact &= visit(Some(block.first_line + at as u64), line);
         }
     }
     intact && pace.batch(0)
@@ -341,8 +396,15 @@ fn matching_history(
     wanted: impl Fn(&Block) -> bool + Sync,
     mut visit: impl FnMut(&Row, Option<&str>, u64),
 ) -> Vec<String> {
-    let mut selected = std::collections::HashMap::new();
     let mut unreadable = listing.unreadable;
+    let store_files =
+        crate::scan::files_from_parts(listing.segments.clone(), listing.actives.clone());
+    let keys = crate::keys::resolve_for_files(&store_files, unreadable, None, pace);
+    let file_orders: std::collections::HashMap<std::path::PathBuf, (u8, u64)> =
+        store_files.into_iter().map(|f| (f.path, f.order)).collect();
+    let order_for = |p: &Path| file_orders.get(p).copied().unwrap_or((2, 0));
+
+    let mut selected = std::collections::HashMap::new();
     listing.segments.retain(|(path, m)| {
         if pace.expired() {
             return false;
@@ -363,6 +425,7 @@ fn matching_history(
         any
     });
     let selected = &selected;
+    let keys_ref = &keys;
     let wanted = |path: &Path, number: usize| selected.get(path).is_none_or(|keep| keep[number]);
     let workers = pace
         .limits
@@ -376,12 +439,15 @@ fn matching_history(
             let mut tasks = vec![];
             for (path, m) in &chunk[1..] {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let ord = order_for(path);
                 let task = scope.spawn(move || {
                     let mut batch = Vec::new();
                     let mut size = 0;
-                    let ok = decode_file(
+                    let ok = decode_file_keyed(
                         path,
                         Some(m),
+                        ord,
+                        keys_ref,
                         pace,
                         |n, _| wanted(path, n),
                         |r, e, t| {
@@ -401,9 +467,12 @@ fn matching_history(
                 tasks.push((rx, task));
             }
             let (path, m) = &chunk[0];
-            let ok = decode_file(
+            let ord = order_for(path);
+            let ok = decode_file_keyed(
                 path,
                 Some(m),
+                ord,
+                keys_ref,
                 pace,
                 |n, _| wanted(path, n),
                 |r, e, t| visit(&r, e.as_deref(), t),
@@ -425,16 +494,25 @@ fn matching_history(
         if pace.expired() {
             break;
         }
-        let ok = decode_file(
+        let ord = order_for(path);
+        let ok = decode_file_keyed(
             path,
             None,
+            ord,
+            keys_ref,
             pace,
             |_, _| true,
             |r, e, t| visit(&r, e.as_deref(), t),
         );
         unreadable += usize::from(!ok && !pace.expired());
     }
-    reasons(dir, unreadable, lower, None)
+    let mut out = reasons(dir, unreadable, lower, None);
+    for reason in keys.reasons() {
+        if !out.contains(&reason) {
+            out.push(reason);
+        }
+    }
+    out
 }
 pub fn reference_scan(dir: &Path, p: &PhysicalPlan) -> Result<Output, FsError> {
     dir.read_dir()?;
@@ -777,7 +855,55 @@ pub fn visit_committed_matching(
     strict: bool,
     spec: Option<&QuerySpec>,
     pace: &Pacer,
+    visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
+) -> Result<Vec<String>, FsError> {
+    visit_committed_fenced(dir, from, strict, spec, None, !strict, pace, visit)
+}
+
+/// Stream committed canonical records with optional `vela.key` latest-wins resolution
+/// fenced at `as_of_received_ns`.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_committed_fenced(
+    dir: &Path,
+    from: u64,
+    strict: bool,
+    spec: Option<&QuerySpec>,
+    as_of_received_ns: Option<u64>,
+    dedup_keys: bool,
+    pace: &Pacer,
     mut visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
+) -> Result<Vec<String>, FsError> {
+    visit_committed_stream(
+        dir,
+        from,
+        strict,
+        spec,
+        as_of_received_ns,
+        dedup_keys,
+        pace,
+        |pos, rec, def| {
+            visit(pos, rec, def);
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+}
+
+/// Like [`visit_committed_fenced`], allowing the callback to stop the scan early via
+/// [`std::ops::ControlFlow::Break`] (e.g. SQL `LIMIT` or cursor close).
+#[allow(clippy::too_many_arguments)]
+pub fn visit_committed_stream(
+    dir: &Path,
+    from: u64,
+    strict: bool,
+    spec: Option<&QuerySpec>,
+    as_of_received_ns: Option<u64>,
+    dedup_keys: bool,
+    pace: &Pacer,
+    mut visit: impl FnMut(
+        &Position,
+        &vela_core::LogRecord,
+        Option<&vela_core::Definition>,
+    ) -> std::ops::ControlFlow<()>,
 ) -> Result<Vec<String>, FsError> {
     use layout::StoreName;
     let listing = match spec {
@@ -785,21 +911,25 @@ pub fn visit_committed_matching(
         None => layout::list_paced(dir, Some(pace))?,
     };
     let mut bad = listing.unreadable;
-    let mut files = listing
-        .segments
-        .into_iter()
-        .map(|(p, m)| (p, Some(m)))
-        .chain(listing.actives.into_iter().map(|p| (p, None)))
-        .collect::<Vec<_>>();
+    let mut files = crate::scan::files(listing);
     let generation = |p: &Path| match layout::parse_store_name(p.file_name()?.to_str()?)? {
         StoreName::Segment(n) | StoreName::Active(n) => Some(n),
         StoreName::Index(_) => None,
     };
-    files.sort_by_key(|(p, _)| generation(p));
-    for (mut path, mut meta) in files {
-        if pace.expired() {
+    files.sort_by_key(|f| (generation(&f.path), f.order));
+    let keys = if dedup_keys {
+        crate::keys::resolve_for_files(&files, bad, as_of_received_ns, pace)
+    } else {
+        crate::keys::KeyResolution::Unkeyed
+    };
+    let mut stopped = false;
+    for file in files {
+        if stopped || pace.expired() {
             break;
         }
+        let mut path = file.path;
+        let mut meta = file.meta;
+        let file_order = file.order;
         let gen_num = generation(&path).unwrap_or(0);
         if let Some(spec) = spec {
             if meta.is_none()
@@ -821,10 +951,19 @@ pub fn visit_committed_matching(
                         records,
                         test: crate::LinePrefilter::from_query(spec).rows,
                     };
-                    bad += usize::from(
-                        !visit_columns(&blocks, &wanted, gen_num, pace, &mut visit)
-                            && !pace.expired(),
+                    let ok = visit_columns(
+                        &blocks,
+                        &wanted,
+                        gen_num,
+                        file_order,
+                        &keys,
+                        pace,
+                        &mut stopped,
+                        &mut visit,
                     );
+                    if !stopped {
+                        bad += usize::from(!ok && !pace.expired());
+                    }
                     continue;
                 }
                 // All of it is read by its own index.
@@ -840,13 +979,28 @@ pub fn visit_committed_matching(
                 continue;
             }
         }
-        let ok = visit_file(&path, meta.as_ref(), gen_num, strict, pace, &mut visit);
-        if pace.expired() {
+        let ok = visit_file_keyed(
+            &path,
+            meta.as_ref(),
+            gen_num,
+            file_order,
+            &keys,
+            strict,
+            pace,
+            &mut stopped,
+            &mut visit,
+        );
+        if stopped || pace.expired() {
             break;
         }
         bad += usize::from(!ok?);
     }
     let mut reasons = reasons(dir, bad, from, None);
+    for reason in keys.reasons() {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
     pace.report(&mut reasons);
     Ok(reasons)
 }
@@ -861,12 +1015,20 @@ struct Wanted {
 
 /// As [`visit_file`], but only those records that may be wanted. Returns
 /// `false` if a block that was needed is damaged.
+#[allow(clippy::too_many_arguments)]
 fn visit_columns(
     blocks: &Blocks,
     wanted: &Wanted,
     generation: u64,
+    file_order: (u8, u64),
+    keys: &crate::keys::KeyResolution,
     pace: &Pacer,
-    visit: &mut impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
+    stopped: &mut bool,
+    visit: &mut impl FnMut(
+        &Position,
+        &vela_core::LogRecord,
+        Option<&vela_core::Definition>,
+    ) -> std::ops::ControlFlow<()>,
 ) -> bool {
     use vela_core::Line;
     let Ok(mut reader) = blocks.reader() else {
@@ -913,6 +1075,7 @@ fn visit_columns(
                     defs.insert(id, def);
                 }
             }
+            let block_first_line = blocks.parts[number].first_line;
             let mut others = 0;
             for (at, line) in text.lines.lines().enumerate() {
                 let at = text.numbers.as_ref().map_or(at, |all| all[at] as usize);
@@ -952,7 +1115,18 @@ fn visit_columns(
                 if record.res.is_some() && def.is_none() {
                     return false;
                 }
-                visit(&pos, &record, def);
+                let line_no = block_first_line + at as u64;
+                if !keys.admit(
+                    file_order,
+                    line_no,
+                    vela_core::extract_vela_key_map(&record.attributes),
+                ) {
+                    continue;
+                }
+                if visit(&pos, &record, def).is_break() {
+                    *stopped = true;
+                    return true;
+                }
             }
         }
         for (before, epoch, start) in epochs {
@@ -968,13 +1142,21 @@ fn visit_columns(
 }
 
 /// Read one generation in ordinal order. Returns `false` when it is damaged.
-pub(crate) fn visit_file(
+#[allow(clippy::too_many_arguments)]
+fn visit_file_keyed(
     path: &Path,
     meta: Option<&super::SegmentMeta>,
     generation: u64,
+    file_order: (u8, u64),
+    keys: &crate::keys::KeyResolution,
     strict: bool,
     pace: &Pacer,
-    mut visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
+    stopped: &mut bool,
+    mut visit: impl FnMut(
+        &Position,
+        &vela_core::LogRecord,
+        Option<&vela_core::Definition>,
+    ) -> std::ops::ControlFlow<()>,
 ) -> Result<bool, FsError> {
     use vela_core::Line;
     let mut pos = Position {
@@ -987,59 +1169,111 @@ pub(crate) fn visit_file(
     };
     let mut defs = std::collections::BTreeMap::new();
     let mut ordinal = 0;
-    let mut read = |s: &str| {
+    let mut line_no: u64 = 0;
+    let mut read = |s: &str| -> std::ops::ControlFlow<(), bool> {
         pos.start_byte = pos.end_byte;
         pos.end_byte += s.len() as u64;
         if s.trim().is_empty() {
-            return true;
+            return std::ops::ControlFlow::Continue(true);
         }
+        let this_line = line_no;
+        line_no += 1;
         let rec = match vela_core::classify(s) {
             Some(Line::Definition(id, d)) => {
                 if defs.len() >= vela_core::MAX_FILE_DEFS {
-                    return false;
+                    return std::ops::ControlFlow::Continue(false);
                 }
                 defs.insert(id, d);
-                return true;
+                return std::ops::ControlFlow::Continue(true);
             }
             Some(Line::Epoch(epoch, start)) => {
                 pos.marker_byte = pos.start_byte;
                 pos.epoch = Some(epoch);
                 ordinal = start;
-                return true;
+                return std::ops::ControlFlow::Continue(true);
             }
-            Some(Line::UnknownKind) => return true,
+            Some(Line::UnknownKind) => return std::ops::ControlFlow::Continue(true),
             Some(Line::Legacy(r)) => {
                 vela_core::LogRecord::from_row(&r, r.ts_ms.saturating_mul(1_000_000))
             }
             Some(Line::Record(r)) => r,
-            None => return false,
+            None => return std::ops::ControlFlow::Continue(false),
         };
         pos.last_ordinal = ordinal;
         let Some(next) = ordinal.checked_add(1) else {
-            return false;
+            return std::ops::ControlFlow::Continue(false);
         };
         ordinal = next;
         let def = rec.res.and_then(|id| defs.get(&id));
         if rec.res.is_some() && def.is_none() {
-            return false;
+            return std::ops::ControlFlow::Continue(false);
         }
-        visit(&pos, &rec, def);
-        true
+        if !keys.admit(
+            file_order,
+            this_line,
+            vela_core::extract_vela_key_map(&rec.attributes),
+        ) {
+            return std::ops::ControlFlow::Continue(true);
+        }
+        if visit(&pos, &rec, def).is_break() {
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(true)
     };
     Ok(if let Some(m) = meta {
         m.is_trusted_for(path)
-            && lines(
+            && lines_cancellable(
                 Meter(m.sealed_text(path)?, pace, false),
                 false,
                 Some(m.raw_bytes),
                 &mut read,
+                stopped,
             )?
     } else {
         let (file, len) = layout::open_active_bounded(path)?;
         if strict && len.is_none() {
             false
         } else {
-            lines(Meter(file, pace, true), true, len, &mut read)?
+            lines_cancellable(Meter(file, pace, true), true, len, &mut read, stopped)?
         }
     })
+}
+
+fn lines_cancellable(
+    reader: impl Read,
+    active: bool,
+    expected: Option<u64>,
+    mut visit: impl FnMut(&str) -> std::ops::ControlFlow<(), bool>,
+    stopped: &mut bool,
+) -> io::Result<bool> {
+    let mut reader = BufReader::with_capacity(65536, reader);
+    let mut buf = vec![];
+    let mut ok = true;
+    let mut total = 0;
+    while !*stopped {
+        let Some((n, long)) = read_bounded_line(&mut reader, &mut buf, MAX_OFFLINE_LINE_BYTES)?
+        else {
+            break;
+        };
+        total += n as u64;
+        if long {
+            ok = false;
+            continue;
+        }
+        if active && buf.last() != Some(&b'\n') {
+            return Ok(ok && expected.is_none());
+        }
+        if let Ok(s) = std::str::from_utf8(&buf) {
+            match visit(s) {
+                std::ops::ControlFlow::Continue(line_ok) => ok &= line_ok,
+                std::ops::ControlFlow::Break(()) => {
+                    *stopped = true;
+                    break;
+                }
+            }
+        } else {
+            ok = false;
+        }
+    }
+    Ok(ok && (*stopped || expected.is_none_or(|v| v == total)))
 }

@@ -22,6 +22,7 @@ use vela_core::protocol::{
 fn required(query: &QueryV1) -> Vec<(&'static str, &'static str)> {
     match &query.operation {
         OperationV1::Plan { .. } => vec![("plan_v1", "unsupported_operation")],
+        OperationV1::Sql { .. } => vec![("sql_v1", "unsupported_operation")],
         // A continuation fence names the peer's canonical store and retention
         // watermark, so even page 1 needs a peer that negotiates cursors.
         OperationV1::Trace { .. } => vec![("trace_cursor_v1", "incompatible_peer")],
@@ -55,6 +56,7 @@ pub const ALL_SUPPORTED_OPS: &[&str] = &[
     "logs",
     "records",
     "plan",
+    "sql",
     "aggregate",
     "metrics",
     "trace",
@@ -71,6 +73,7 @@ pub const ALL_SUPPORTED_OPS: &[&str] = &[
 /// Optional features a leaf negotiates in its hello.
 pub const FEATURES: &[&str] = &[
     "plan_v1",
+    "sql_v1",
     "records_cursor_v1",
     "trace_cursor_v1",
     "sum_exact_v1",
@@ -256,6 +259,7 @@ impl ExecPolicy {
                 .iter()
                 .filter(|f| match **f {
                     "plan_v1" => ops.iter().any(|op| op == "plan"),
+                    "sql_v1" => ops.iter().any(|op| op == "sql"),
                     "records_cursor_v1" => ops.iter().any(|op| op == "records"),
                     "trace_cursor_v1" => ops.iter().any(|op| op == "trace"),
                     _ => true,

@@ -305,7 +305,10 @@ fn execute_federated(
             .or_insert_with(|| fence(id, resolved, &attempts, ctx, per_target_deadline))
             .clone()
     };
-    let (resolution, partitions) = if matches!(query.operation, OperationV1::Plan { .. }) {
+    let (resolution, partitions) = if matches!(
+        query.operation,
+        OperationV1::Plan { .. } | OperationV1::Sql { .. }
+    ) {
         (Resolution::L0, vec![])
     } else {
         federation::check(query, &leaf_results, |id| fence_of(id).map(|f| f.0))?
@@ -328,7 +331,10 @@ fn execute_federated(
     } else {
         merge_federated_payloads(query, &leaf_results)
     };
-    if matches!(query.operation, OperationV1::Plan { .. }) {
+    if matches!(
+        query.operation,
+        OperationV1::Plan { .. } | OperationV1::Sql { .. }
+    ) {
         merged_data["merge_mode"] = json!("per_target");
     }
     reasons.extend(extra_reasons);
@@ -674,6 +680,38 @@ fn execute_encoded(query: &QueryV1, ctx: &QueryContext) -> Result<(ResultV1<Valu
             min_level.as_deref(),
             contains.as_deref(),
         )?,
+        OperationV1::Sql { sql } => {
+            let (log_dirs, mut extra_reasons) = resolve_log_dirs(ctx);
+            let (trace_dirs, trace_reasons) = resolve_trace_dirs(ctx);
+            extra_reasons.extend(trace_reasons);
+            let out = vela_sql::execute_sql(vela_sql::SqlRequest {
+                sql: sql.clone(),
+                data_dir: ctx.data_dir.clone(),
+                log_dirs,
+                trace_dirs,
+                from_ms: Some(inc_from),
+                to_ms: Some(inc_to),
+                max_rows: bounded.budget.max_rows.max(1) as usize,
+                max_bytes: bounded.budget.max_bytes.max(256) as usize,
+                deadline: Duration::from_millis(u64::from(bounded.budget.deadline_ms)),
+                encoding: bounded.encoding,
+                force_redact: ctx.policy.force_redact,
+                pace: ctx.pacer(),
+            })?;
+            let mut reasons = out.reasons.clone();
+            for r in extra_reasons {
+                if !reasons.contains(&r) {
+                    reasons.push(r);
+                }
+            }
+            let cov = if out.coverage == Coverage::Complete && !reasons.is_empty() {
+                Coverage::Partial
+            } else {
+                out.coverage
+            };
+            let truncated = out.truncated;
+            (out.into_protocol_data(), cov, reasons, truncated, None)
+        }
         OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
         OperationV1::Status { service } => exec_local_status(
             ctx,
@@ -962,6 +1000,7 @@ fn bounded_result(
 fn federated_population_label(op: &OperationV1) -> &'static str {
     match op {
         OperationV1::Plan { .. } => "plan",
+        OperationV1::Sql { .. } => "sql",
         OperationV1::Job { .. } => "scheduled_jobs",
         OperationV1::Status { .. } => "observed_services",
         OperationV1::Records { .. } | OperationV1::Logs { .. } | OperationV1::Aggregate { .. } => {

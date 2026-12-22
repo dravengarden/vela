@@ -14,7 +14,8 @@ depending on `vela-compute`) and execute it via `vela-query`. `QueryV1` uses a
 typed discriminated operation union covering `status`, `logs`, `records`,
 `aggregate`, `metrics`, `trace`, `errors.top`, `errors.show`,
 `errors.compare`, `slow.top`, `slow.show`, `perf.compare`, `episodes`, `job`
-(scheduled-job freshness), and `plan`, with explicit target selection, UTC
+(scheduled-job freshness), `plan`, and `sql` (read-only embedded SQLite virtual
+tables, negotiated via `sql_v1`), with explicit target selection, UTC
 half-open time range `[from_ms, to_ms)` (explicitly adapting inclusive local
 `QuerySpec` bounds so adjacent windows never double-count), explicit `budget`
 (`deadline_ms`, `max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit
@@ -62,6 +63,7 @@ budget intersection) without multi-tenant `tenant_id` identities.
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::columnar_rows_preserves_zero_and_false`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::algebraic_merge_combines_exp_histograms_and_exact_i64_counts`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::sql_cli_exec_and_mcp_roundtrip`
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::records_exact_projection_reopen_and_expiration`
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::records_projection_validation`
@@ -73,7 +75,7 @@ budget intersection) without multi-tenant `tenant_id` identities.
 Provide `vela exec` speaking a length-delimited or line-framed versioned
 `QueryV1` → `ResultV1` protocol over stdin/stdout, with `--hello` capability
 negotiation (protocol versions, supported operations, features including
-`plan_v1`/`records_cursor_v1`/`trace_cursor_v1`/`sum_exact_v1`, limits,
+`plan_v1`/`sql_v1`/`records_cursor_v1`/`trace_cursor_v1`/`sum_exact_v1`, limits,
 canonical store `node_id`) and `--policy <file>` read-only enforcement
 (enforced through the shared single-owner `ReadAdmissionPolicy`: maximum
 window, maximum result bytes, allowed operations, forced redaction, and
@@ -135,6 +137,7 @@ and `wasm32`):
   combine coverage conservatively against `scope.expected`.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::sql_cli_exec_and_mcp_roundtrip`
 - Verified-by: `test:rust/crates/vela-query/src/lib.rs::budgeted_json_matches_the_final_masked_result`
 - Verified-by: `test:rust/crates/vela-core/src/webhook.rs::key_scan_matches_normalized_substrings`
 - Verified-by: `test:rust/crates/vela-query/src/exec.rs::ssh_argv_enforces_batch_mode_and_fixed_command`

@@ -23,6 +23,8 @@ pub struct QueryReport {
     pub pull_gap: bool,
     /// A time limit ended the scan.
     pub out_of_time: bool,
+    /// Extra coverage gap reasons (e.g. incomplete `vela.key` resolution).
+    pub extra_reasons: Vec<String>,
     /// Highest timestamp (ms) among matching rows discarded due to `limit` or `max_bytes` (R9#21).
     pub discarded_max_ts: Option<u64>,
 }
@@ -31,7 +33,11 @@ impl QueryReport {
     /// Some matching records may be missing.
     #[must_use]
     pub fn incomplete(&self) -> bool {
-        self.unreadable > 0 || self.retention_gap || self.pull_gap || self.out_of_time
+        self.unreadable > 0
+            || self.retention_gap
+            || self.pull_gap
+            || self.out_of_time
+            || !self.extra_reasons.is_empty()
     }
 
     /// Why matching records may be missing, in words.
@@ -49,6 +55,11 @@ impl QueryReport {
         }
         if self.out_of_time {
             reasons.push(vela_compute::EXHAUSTED.into());
+        }
+        for r in &self.extra_reasons {
+            if !reasons.contains(r) {
+                reasons.push(r.clone());
+            }
         }
         reasons
     }
@@ -178,6 +189,7 @@ pub fn interactive() -> Pacer {
 struct FindNewest<'a> {
     spec: &'a QuerySpec,
     newest: Newest,
+    keys: &'a crate::keys::KeyResolution,
 }
 
 impl Visit<(Row, usize)> for FindNewest<'_> {
@@ -210,6 +222,12 @@ impl Visit<(Row, usize)> for FindNewest<'_> {
         line: u64,
         (row, bytes): (Row, usize),
     ) -> ControlFlow<()> {
+        if !self
+            .keys
+            .admit(file, line, vela_core::extract_vela_key(&row.fields))
+        {
+            return ControlFlow::Continue(());
+        }
         let ts_ms = row.ts_ms;
         self.newest.offer(RowRank { ts_ms, file, line }, row, bytes);
         ControlFlow::Continue(())
@@ -229,15 +247,19 @@ pub fn query_dir_paced(
     let dir = dir.as_ref();
     let listing = layout::list_for_query(dir, Some(pace))?;
     let unreadable = listing.unreadable;
+    let files = scan::newest_first(listing);
+    let keys = crate::keys::resolve_for_files(&files, unreadable, None, pace);
     let mut visitor = FindNewest {
         spec,
         newest: Newest::new(spec),
+        keys: &keys,
     };
+    let use_proj = keys.is_unkeyed()
+        && (spec.filter.is_some() || spec.contains.is_some() || !spec.field_equals.is_empty());
     let mut gaps = scan::projected(
-        &scan::newest_first(listing),
+        &files,
         Some(&LinePrefilter::from_query(spec)),
-        (spec.filter.is_some() || spec.contains.is_some() || !spec.field_equals.is_empty())
-            .then_some(&crate::compute::columns::rows::Projection::Query(spec)),
+        use_proj.then_some(&crate::compute::columns::rows::Projection::Query(spec)),
         pace,
         |row| {
             spec.matches(&row).then(|| {
@@ -248,13 +270,16 @@ pub fn query_dir_paced(
         &mut visitor,
     );
     gaps.unreadable += unreadable;
+    gaps.out_of_time |= keys.out_of_time();
     let mut newest = visitor.newest;
     newest.compact();
+    let mut rep = gap_report(dir, spec, &gaps);
+    rep.extra_reasons = keys.reasons();
     Ok(QueryReport {
         records: newest.rows.into_iter().map(|(_, r, _)| r).collect(),
         truncated: newest.truncated,
         discarded_max_ts: newest.discarded.map(|r| r.ts_ms),
-        ..gap_report(dir, spec, &gaps)
+        ..rep
     })
 }
 
@@ -280,6 +305,7 @@ fn gap_report(dir: &Path, spec: &QuerySpec, gaps: &Gaps) -> QueryReport {
 struct Each<'a, F> {
     /// Without it, the function sees everything.
     spec: Option<&'a QuerySpec>,
+    keys: &'a crate::keys::KeyResolution,
     visit: F,
 }
 
@@ -296,7 +322,13 @@ impl<F: FnMut(&Row)> Visit<Row> for Each<'_, F> {
     fn wants_segment(&mut self, meta: &SegmentMeta) -> bool {
         self.spec.is_none_or(|spec| meta.matches_query(spec))
     }
-    fn accept(&mut self, _: (u8, u64), _: u64, row: Row) -> ControlFlow<()> {
+    fn accept(&mut self, file: (u8, u64), line: u64, row: Row) -> ControlFlow<()> {
+        if !self
+            .keys
+            .admit(file, line, vela_core::extract_vela_key(&row.fields))
+        {
+            return ControlFlow::Continue(());
+        }
         (self.visit)(&row);
         ControlFlow::Continue(())
     }
@@ -318,8 +350,10 @@ pub fn visit_dir(
     visit: impl FnMut(&Row),
 ) -> Result<QueryReport, FsError> {
     let dir = dir.as_ref();
-    let gaps = visit_files(dir, Some(spec), need, pace, visit)?;
-    Ok(gap_report(dir, spec, &gaps))
+    let (gaps, extra_reasons) = visit_files_with_reasons(dir, Some(spec), need, pace, visit)?;
+    let mut rep = gap_report(dir, spec, &gaps);
+    rep.extra_reasons = extra_reasons;
+    Ok(rep)
 }
 
 /// [`visit_dir`] without looking at anything but files. Shows every record if
@@ -331,18 +365,32 @@ pub(crate) fn visit_files(
     pace: &Pacer,
     visit: impl FnMut(&Row),
 ) -> Result<Gaps, FsError> {
-    let listing = layout::list_for_query(dir, Some(pace))?;
-    let unreadable = listing.unreadable;
+    Ok(visit_files_with_reasons(dir, spec, need, pace, visit)?.0)
+}
+
+fn visit_files_with_reasons(
+    dir: &Path,
+    spec: Option<&QuerySpec>,
+    need: Need<'_>,
+    pace: &Pacer,
+    visit: impl FnMut(&Row),
+) -> Result<(Gaps, Vec<String>), FsError> {
+    let (files, unreadable, keys) = crate::keys::list_and_resolve(dir, None, pace)?;
     let prefilter = spec.map(|spec| LinePrefilter::from_query(spec).needing(need));
     let mut gaps = scan::scan(
-        &scan::files(listing),
+        &files,
         prefilter.as_ref(),
         pace,
         |row| spec.is_none_or(|spec| spec.matches(&row)).then_some(row),
-        &mut Each { spec, visit },
+        &mut Each {
+            spec,
+            keys: &keys,
+            visit,
+        },
     );
     gaps.unreadable += unreadable;
-    Ok(gaps)
+    gaps.out_of_time |= keys.out_of_time();
+    Ok((gaps, keys.reasons()))
 }
 
 /// The last `n` records, in the order of files and lines.

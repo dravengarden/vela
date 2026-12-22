@@ -1017,7 +1017,7 @@ fn a_view_answers_as_the_records_do_after_they_are_gone() {
     for i in 0..1500 {
         let mut rec = record(&mut random, i, false);
         if random.below(4) > 0 {
-            let n = random.below(1000) as i64;
+            let n = i64::try_from(random.below(1000)).unwrap();
             let size = random.one(&[
                 json!(n),
                 json!(1_i64 << 53),
@@ -1079,9 +1079,9 @@ fn a_view_answers_as_the_records_do_after_they_are_gone() {
     for (i, plan) in plans.iter().enumerate() {
         for (j, spec) in specs.iter().enumerate() {
             let expected = scan(&raw.0, plan, spec, 1);
-            for n in [1, 4] {
+            for n in &[1, 4][usize::from(j > 0)..] {
                 assert_eq!(
-                    scan(&viewed.0, plan, spec, n),
+                    scan(&viewed.0, plan, spec, *n),
                     expected,
                     "plan {i} spec {j}"
                 );

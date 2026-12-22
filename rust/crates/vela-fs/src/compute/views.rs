@@ -15,7 +15,7 @@
 use super::streams::Source;
 use super::{Forward, Scope, bounds, project_file};
 use crate::fs_security::{self, EvidenceAccess};
-use crate::{FsError, SegmentMeta, layout};
+use crate::{FsError, SegmentMeta, layout, store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -258,6 +258,11 @@ impl Name {
     }
 }
 
+fn size(dir: &Path, part: Name) -> u64 {
+    let path = dir.join(part.file());
+    path.symlink_metadata().map_or(0, |m| m.len())
+}
+
 /// The files of one view.
 #[derive(Default)]
 struct Files {
@@ -375,21 +380,8 @@ impl<'de> Deserialize<'de> for Cell {
 }
 
 /// The numbers of a measure in the records of a row.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Numbers {
-    /// Of integers, as text, since it can be beyond 64 bits.
-    #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
-    sum: Option<String>,
-    #[serde(rename = "l")]
-    min: Cell,
-    #[serde(rename = "u")]
-    max: Cell,
-    #[serde(rename = "c")]
-    counts: Vec<u64>,
-}
-
-/// The same while records are added.
 struct Tally {
+    /// Of integers.
     sum: Option<i128>,
     min: S,
     max: S,
@@ -435,45 +427,152 @@ impl Tally {
             self.max = other.max.clone();
         }
     }
-    fn store(&self) -> Numbers {
-        Numbers {
-            sum: self.sum.map(|sum| sum.to_string()),
-            min: Cell::of(&self.min),
-            max: Cell::of(&self.max),
-            counts: self.counts.clone(),
-        }
-    }
-    fn load(stored: &Numbers, limits: usize) -> Option<Self> {
-        let sum = match &stored.sum {
-            Some(sum) => Some(sum.parse().ok()?),
-            None => None,
-        };
-        let (min, max) = (stored.min.scalar(), stored.max.scalar());
-        let kind = match (&min, &max) {
-            (S::Int(_), S::Int(_)) => sum.is_some(),
-            (S::Double(_), S::Double(_)) => sum.is_none(),
-            _ => false,
-        };
-        (kind && stored.counts.len() == limits + 1).then(|| Self {
-            sum,
-            min,
-            max,
-            counts: stored.counts.clone(),
-        })
-    }
 }
 
-/// Records of one step that agree in all cells.
-type Row = (u64, Vec<Cell>, u64, Vec<Option<Numbers>>);
-
+/// What a part starts with, as a line of JSON. Then come these columns of its rows,
+/// all of numbers of seven bits a byte, the low ones first:
+/// - the step, as a difference from the row before
+/// - each cell, as an index into `values`
+/// - how many records there are
+/// - of each measure, for the rows that have numbers: the sum if they are integers,
+///   with its sign in the lowest bit, the least and the largest as an index into
+///   `values`, and how many there are between each two bounds
 #[derive(Serialize, Deserialize)]
-struct Part {
+struct Head {
     version: u32,
     name: [u64; 4],
     /// The raw lines of the segment. Without them it is of several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     raw_sha256: Option<String>,
-    rows: Vec<Row>,
+    rows: usize,
+    values: Vec<Cell>,
+}
+
+fn put(out: &mut Vec<u8>, mut n: u128) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+struct Columns<'a>(&'a [u8]);
+impl Columns<'_> {
+    fn next(&mut self) -> Option<u128> {
+        let (mut n, mut shift) = (0_u128, 0);
+        loop {
+            let (&byte, rest) = self.0.split_first()?;
+            self.0 = rest;
+            n |= u128::from(byte & 0x7f).checked_shl(shift)?;
+            if byte < 0x80 {
+                return Some(n);
+            }
+            shift += 7;
+        }
+    }
+    fn number(&mut self) -> Option<u64> {
+        self.next()?.try_into().ok()
+    }
+    fn index(&mut self, len: usize) -> Option<usize> {
+        self.number()?.try_into().ok().filter(|i| *i < len)
+    }
+}
+
+/// A part as it is read. Its rows are in the order of their steps.
+struct Table {
+    raw_sha256: Option<String>,
+    values: Vec<Cell>,
+    steps: Vec<u64>,
+    /// Of each row, one after the other, as an index into `values`.
+    cells: Vec<usize>,
+    n: Vec<u64>,
+    tallies: Vec<Option<Tally>>,
+}
+impl Table {
+    fn decode(bytes: &[u8], name: Name, view: &View) -> Option<Self> {
+        let end = bytes.iter().position(|b| *b == b'\n')?;
+        let head: Head = serde_json::from_slice(&bytes[..end]).ok()?;
+        let named = [name.first, name.last, name.min_ms, name.max_ms];
+        // Each row has more than one byte.
+        if head.version != VERSION || head.name != named || head.rows > bytes.len() {
+            return None;
+        }
+        let (rows, values) = (head.rows, head.values);
+        let mut from = Columns(&bytes[end + 1..]);
+        let mut step = 0_u64;
+        let steps = (0..rows)
+            .map(|_| {
+                step = step.checked_add(from.number()?)?;
+                step.is_multiple_of(view.step_ms).then_some(step)
+            })
+            .collect::<Option<_>>()?;
+        let (fields, measures) = (view.fields.len(), view.measures.len());
+        let width = fields + measures;
+        let mut cells = vec![0; rows * width];
+        for column in 0..width {
+            for row in 0..rows {
+                cells[row * width + column] = from.index(values.len())?;
+            }
+        }
+        let n = (0..rows).map(|_| from.number()).collect::<Option<_>>()?;
+        let mut tallies: Vec<_> = (0..rows * measures).map(|_| None).collect();
+        for (column, limits) in view.measures.values().enumerate() {
+            for row in 0..rows {
+                let ints = match values[cells[row * width + fields + column]] {
+                    Cell::Ints => true,
+                    Cell::Doubles => false,
+                    _ => continue,
+                };
+                let sum = if ints {
+                    let n = from.next()?;
+                    let half = i128::try_from(n >> 1).ok()?;
+                    Some(if n & 1 == 0 { half } else { !half })
+                } else {
+                    None
+                };
+                let mut extreme = || Some(values[from.index(values.len())?].scalar());
+                let (min, max) = (extreme()?, extreme()?);
+                let whole = match (&min, &max) {
+                    (S::Int(_), S::Int(_)) => ints,
+                    (S::Double(_), S::Double(_)) => !ints,
+                    _ => false,
+                };
+                if !whole {
+                    return None;
+                }
+                let counts = (0..=limits.len()).map(|_| from.number());
+                tallies[row * measures + column] = Some(Tally {
+                    sum,
+                    min,
+                    max,
+                    counts: counts.collect::<Option<_>>()?,
+                });
+            }
+        }
+        from.0.is_empty().then_some(Self {
+            raw_sha256: head.raw_sha256,
+            values,
+            steps,
+            cells,
+            n,
+            tallies,
+        })
+    }
+
+    fn rows(self) -> Rows {
+        let mut rows = Rows::default();
+        let measures = self.tallies.len() / self.n.len().max(1);
+        let width = self.cells.len() / self.n.len().max(1);
+        let mut tallies = self.tallies.into_iter();
+        for (row, (step, n)) in self.steps.into_iter().zip(self.n).enumerate() {
+            let cells = self.cells[row * width..][..width]
+                .iter()
+                .map(|i| self.values[*i].clone())
+                .collect();
+            let tallies = tallies.by_ref().take(measures).collect();
+            rows.0.insert((step, cells), (n, tallies));
+        }
+        rows
+    }
 }
 
 /// The rows of a part by their step and cells.
@@ -517,6 +616,60 @@ impl Rows {
             }
         }
     }
+    fn encode(&self, name: Name, raw_sha256: Option<String>) -> Result<Vec<u8>, FsError> {
+        let mut places = BTreeMap::new();
+        for ((_, cells), (_, tallies)) in &self.0 {
+            let extremes = tallies.iter().flatten().flat_map(|t| [&t.min, &t.max]);
+            for cell in cells.iter().cloned().chain(extremes.map(Cell::of)) {
+                places.insert(cell, 0);
+            }
+        }
+        for (i, place) in places.values_mut().enumerate() {
+            *place = i as u128;
+        }
+        let mut out = serde_json::to_vec(&Head {
+            version: VERSION,
+            name: [name.first, name.last, name.min_ms, name.max_ms],
+            raw_sha256,
+            rows: self.0.len(),
+            values: places.keys().cloned().collect(),
+        })?;
+        out.push(b'\n');
+        let mut before = 0;
+        for (step, _) in self.0.keys() {
+            put(&mut out, u128::from(step - before));
+            before = *step;
+        }
+        let (width, measures) = self
+            .0
+            .first_key_value()
+            .map_or((0, 0), |(key, row)| (key.1.len(), row.1.len()));
+        for column in 0..width {
+            for (_, cells) in self.0.keys() {
+                put(&mut out, places[&cells[column]]);
+            }
+        }
+        for (n, _) in self.0.values() {
+            put(&mut out, u128::from(*n));
+        }
+        for column in 0..measures {
+            for tally in self.0.values().filter_map(|row| row.1[column].as_ref()) {
+                if let Some(sum) = tally.sum {
+                    let sign = u128::from(sum < 0);
+                    put(
+                        &mut out,
+                        (if sum < 0 { !sum } else { sum } as u128) << 1 | sign,
+                    );
+                }
+                put(&mut out, places[&Cell::of(&tally.min)]);
+                put(&mut out, places[&Cell::of(&tally.max)]);
+                for n in &tally.counts {
+                    put(&mut out, u128::from(*n));
+                }
+            }
+        }
+        Ok(out)
+    }
     fn merge(&mut self, other: Self) {
         for (key, (n, tallies)) in other.0 {
             match self.0.entry(key) {
@@ -545,23 +698,7 @@ fn write_part(
     rows: &Rows,
     access: EvidenceAccess,
 ) -> Result<u64, FsError> {
-    let part = Part {
-        version: VERSION,
-        name: [name.first, name.last, name.min_ms, name.max_ms],
-        raw_sha256,
-        rows: rows
-            .0
-            .iter()
-            .map(|((step, cells), (n, tallies))| {
-                let numbers = tallies
-                    .iter()
-                    .map(|t| t.as_ref().map(Tally::store))
-                    .collect();
-                (*step, cells.clone(), *n, numbers)
-            })
-            .collect(),
-    };
-    let body = zstd::bulk::compress(&serde_json::to_vec(&part)?, 6)?;
+    let body = zstd::bulk::compress(&rows.encode(name, raw_sha256)?, 6)?;
     let path = dir.join(name.file());
     let mut temp = fs_security::create_pinned_evidence_temp_file(&path, access)?;
     let file = temp.file_mut()?;
@@ -575,49 +712,18 @@ fn write_part(
 }
 
 /// Read a part. `None` if it is damaged or of something else.
-fn read_part(
-    dir: &Path,
-    name: Name,
-    view: &View,
-    pace: Option<&Pacer>,
-) -> Option<(Option<String>, Rows)> {
+fn read_part(dir: &Path, name: Name, view: &View, pace: Option<&Pacer>) -> Option<Table> {
     let bytes = super::bounded(&dir.join(name.file()), MAX_PART, pace).ok()?;
     let (sum, body) = bytes.split_at_checked(32)?;
     if *sum != *Sha256::digest(body) {
         return None;
     }
-    let text = zstd::stream::read::Decoder::new(body).ok()?;
-    let text = io::BufReader::new(text.take(8 * MAX_PART as u64));
-    let part: Part = serde_json::from_reader(text).ok()?;
-    if part.version != VERSION || part.name != [name.first, name.last, name.min_ms, name.max_ms] {
-        return None;
-    }
-    let mut rows = Rows::default();
-    for (step, cells, n, numbers) in part.rows {
-        let whole = cells.len() == view.fields.len() + view.measures.len()
-            && numbers.len() == view.measures.len()
-            && step % view.step_ms == 0;
-        if !whole {
-            return None;
-        }
-        let mut tallies = Vec::with_capacity(numbers.len());
-        for ((stored, limits), cell) in numbers
-            .iter()
-            .zip(view.measures.values())
-            .zip(&cells[view.fields.len()..])
-        {
-            let tally = match stored {
-                Some(stored) => Some(Tally::load(stored, limits.len())?),
-                None => None,
-            };
-            if tally.is_some() != matches!(cell, Cell::Ints | Cell::Doubles) {
-                return None;
-            }
-            tallies.push(tally);
-        }
-        rows.0.insert((step, cells), (n, tallies));
-    }
-    Some((part.raw_sha256, rows))
+    let mut plain = Vec::new();
+    let from = zstd::stream::read::Decoder::new(body).ok()?;
+    from.take(8 * MAX_PART as u64)
+        .read_to_end(&mut plain)
+        .ok()?;
+    Table::decode(&plain, name, view)
 }
 
 /// The views of a stream that can be read.
@@ -726,6 +832,44 @@ pub(crate) fn maintain(
     Ok((added, removed))
 }
 
+/// The same for a stream that has no writer, which is to be called before its old
+/// records are removed. `None` if `stop` came first or it has a writer after all,
+/// so that nothing should be removed yet.
+pub fn maintain_unopened(
+    stream: &Path,
+    wanted: &[View],
+    retain_seconds: u64,
+    access: EvidenceAccess,
+    now_ms: u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<(u64, u64)>, FsError> {
+    if wanted.is_empty() && !stream.join(DIR).exists() {
+        return Ok(Some((0, 0)));
+    }
+    let _lock = match store::try_lock_stream_dir(stream) {
+        Ok(lock) => lock,
+        Err(FsError::StreamBusy | FsError::UnsupportedFormat(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    declare(stream, wanted, access)?;
+    if !wanted.is_empty() && retain_seconds > 0 {
+        // Only a sealed segment gets a part.
+        let cutoff = now_ms.saturating_sub(retain_seconds.saturating_mul(1000));
+        for path in layout::list(stream)?.actives {
+            let old = store::summarize_active_file_checked(&path)
+                .is_ok_and(|(_, known)| known.record_count > 0 && known.max_ts_ms < cutoff);
+            if let Some(n) = generation(&path)
+                && old
+            {
+                let level = crate::Policy::default().zstd_level;
+                store::compress_with_access(stream, n, level, access)?;
+            }
+        }
+    }
+    let done = maintain(stream, access, now_ms, stop)?;
+    Ok((!stop()).then_some(done))
+}
+
 fn fill(
     stream: &Path,
     dir: &Path,
@@ -829,11 +973,7 @@ fn tidy(
 ) -> Result<(u64, u64), FsError> {
     let files = Files::list(dir)?;
     let view = &state.view;
-    let size = |name: &Name| {
-        dir.join(name.file())
-            .symlink_metadata()
-            .map_or(0, |m| m.len())
-    };
+    let size = |name: &Name| size(dir, *name);
     let remove = |name: &Name| -> Result<u64, FsError> {
         let len = size(name);
         std::fs::remove_file(dir.join(name.file()))?;
@@ -932,10 +1072,10 @@ fn merge(dir: &Path, view: &View, group: &[Name], access: EvidenceAccess) -> Res
     let mut rows = Rows::default();
     let mut name = group[0];
     for part in group {
-        let Some((_, more)) = read_part(dir, *part, view, None) else {
+        let Some(more) = read_part(dir, *part, view, None) else {
             return Ok(0);
         };
-        rows.merge(more);
+        rows.merge(more.rows());
         name.last = name.last.max(part.last);
         name.min_ms = name.min_ms.min(part.min_ms);
         name.max_ms = name.max_ms.max(part.max_ms);
@@ -1061,21 +1201,31 @@ impl Chosen {
         engine: &Engine<'_>,
         spec: &QuerySpec,
     ) -> Option<Self> {
-        let mut best: Option<(Option<u64>, u64, Self)> = None;
-        for (dir, state) in views(stream) {
-            let Some(how) = covers(&state.view, p, engine, spec) else {
-                continue;
-            };
-            let Ok(files) = Files::list(&dir) else {
-                continue;
-            };
-            // The one with the longest history, then the finest steps, which fit
-            // more ranges.
-            let rank = (state.uncovered_max_ms, state.view.step_ms);
-            if best
-                .as_ref()
-                .is_none_or(|(uncovered, step, _)| rank < (*uncovered, *step))
-            {
+        let (from_ms, to_ms) = bounds(spec);
+        let mut edges = vec![from_ms, to_ms.saturating_add(1)];
+        for (lo, hi) in p.logical.ranges.values() {
+            edges.extend([*lo, hi.saturating_add(1)]);
+        }
+        views(stream)
+            .into_iter()
+            .filter_map(|(dir, state)| {
+                let how = covers(&state.view, p, engine, spec)?;
+                let files = Files::list(&dir).ok()?;
+                let wanted = |part: &&Name| {
+                    part.max_ms >= from_ms
+                        && part.min_ms <= to_ms
+                        && p.intersects(part.min_ms, part.max_ms)
+                };
+                let step = state.view.step_ms;
+                let cut = files.parts.iter().filter(wanted).any(|part| {
+                    let within = |edge: &u64| (part.min_ms..=part.max_ms).contains(edge);
+                    edges.iter().any(|edge| within(edge) && edge % step != 0)
+                });
+                let files_of = files.parts.iter().filter(wanted);
+                let bytes: u64 = files_of.map(|part| size(&dir, *part)).sum();
+                // The one that lacks least, loses least at the ends of the
+                // range, and is the least to read.
+                let lacks = state.uncovered_max_ms.filter(|ms| *ms >= from_ms);
                 let view = state.view;
                 let chosen = Self {
                     dir,
@@ -1083,10 +1233,10 @@ impl Chosen {
                     how,
                     files,
                 };
-                best = Some((rank.0, rank.1, chosen));
-            }
-        }
-        best.map(|(_, _, chosen)| chosen)
+                Some(((lacks, if cut { step } else { 0 }, bytes), chosen))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, chosen)| chosen)
     }
 
     pub(super) fn dir(self) -> PathBuf {
@@ -1109,7 +1259,7 @@ impl Chosen {
         } = stream;
         let mut used = Used::default();
         let (from_ms, to_ms) = bounds(spec);
-        let mut across = None::<u64>;
+        let mut across = BTreeSet::new();
         for part in &self.files.parts {
             if pace.expired() {
                 break;
@@ -1127,29 +1277,32 @@ impl Chosen {
             {
                 continue;
             }
-            let read = read_part(&self.dir, *part, &self.view, Some(pace)).filter(|(raw, _)| {
-                live.is_none_or(|meta| raw.is_some() && *raw == meta.raw_prefix_sha256)
+            let read = read_part(&self.dir, *part, &self.view, Some(pace)).filter(|table| {
+                live.is_none_or(|meta| {
+                    table.raw_sha256.is_some() && table.raw_sha256 == meta.raw_prefix_sha256
+                })
             });
-            let Some((_, rows)) = read else {
+            let Some(table) = read else {
                 used.damaged += usize::from(gone && !pace.expired());
                 continue;
             };
-            let steps: BTreeSet<u64> = rows.0.keys().map(|(step, _)| *step).collect();
-            let places: BTreeMap<u64, Place> = steps
-                .into_iter()
-                .map(|step| (step, place(p, spec, step, self.view.step_ms)))
-                .collect();
-            let crossing = places
+            let mut places: Vec<(u64, Place)> = Vec::new();
+            for &step in &table.steps {
+                if places.last().is_none_or(|(last, _)| *last != step) {
+                    places.push((step, place(p, spec, step, self.view.step_ms)));
+                }
+            }
+            let mut crossing = places
                 .iter()
                 .filter(|(_, place)| matches!(place, Place::Across))
                 .map(|(step, _)| *step)
-                .max();
+                .peekable();
             // The records can still be read one by one.
-            if crossing.is_some() && !gone {
+            if crossing.peek().is_some() && !gone {
                 continue;
             }
-            across = across.max(crossing);
-            if self.rows(p, spec, pace, engine, &rows, &places).is_none() {
+            across.extend(crossing);
+            if self.rows(p, spec, pace, engine, &table, &places).is_none() {
                 used.damaged += usize::from(gone);
                 continue;
             }
@@ -1157,10 +1310,17 @@ impl Chosen {
                 used.generations.insert(part.first);
             }
         }
-        if across.is_some() {
+        if !across.is_empty() {
             let step = self.view.step_ms;
+            let left_out: Vec<_> = across
+                .iter()
+                .take(4)
+                .map(|from| format!("{from} to {}", from + step - 1))
+                .collect();
             used.reasons.push(format!(
-                "older data is kept in steps of {step} ms: use times that are a multiple of it"
+                "older data is kept in steps of {step} ms, and those only partly in the range were left out: {}{}",
+                left_out.join(", "),
+                if across.len() > 4 { ", ..." } else { "" }
             ));
         }
         used
@@ -1173,47 +1333,64 @@ impl Chosen {
         spec: &QuerySpec,
         pace: &Pacer,
         engine: &mut Engine<'_>,
-        rows: &Rows,
-        places: &BTreeMap<u64, Place>,
+        table: &Table,
+        places: &[(u64, Place)],
     ) -> Option<()> {
-        let text = |cells: &[Cell], at: Option<usize>| match at.map(|at| &cells[at]) {
+        let fields = self.view.fields.len();
+        let measures = self.view.measures.len();
+        let width = fields + measures;
+        // Whether the records of a row match depends on two of its cells.
+        let of = |row: usize, at: Option<usize>| at.map(|at| table.cells[row * width + at]);
+        let who = |row| (of(row, self.how.service), of(row, self.how.level));
+        let text = |value: Option<usize>| match value.map(|i| &table.values[i]) {
             Some(Cell::Text(text)) => Some(text.clone()),
             _ => None,
         };
-        let filtered = spec.service.is_some() || spec.min_level.is_some();
-        let matches = |step: u64, cells: &[Cell]| -> Option<bool> {
-            if !filtered {
-                return Some(true);
+        let mut matches = BTreeMap::new();
+        if spec.service.is_some() || spec.min_level.is_some() {
+            let timeless = QuerySpec {
+                from_ms: None,
+                to_ms: None,
+                ..spec.clone()
+            };
+            for row in 0..table.n.len() {
+                let who = who(row);
+                if matches.contains_key(&who) {
+                    continue;
+                }
+                let mut like = vela_core::LogRecord::default().into_row(None);
+                if spec.service.is_some() {
+                    like.service = text(who.0)?.as_ref().into();
+                }
+                if spec.min_level.is_some() {
+                    like.level = Severity::parse(&text(who.1)?)?;
+                }
+                matches.insert(who, timeless.matches(&like));
             }
-            let mut row = vela_core::LogRecord::default().into_row(None);
-            row.ts_ms = step;
-            if spec.service.is_some() {
-                row.service = text(cells, self.how.service)?.as_ref().into();
-            }
-            if spec.min_level.is_some() {
-                row.level = Severity::parse(&text(cells, self.how.level)?)?;
-            }
-            Some(spec.matches(&row))
-        };
-        for (step, cells) in rows.0.keys() {
-            matches(*step, cells)?;
         }
-        let measured: Vec<&Vec<f64>> = self.view.measures.values().collect();
-        let fields = self.view.fields.len();
+        let all_limits: Vec<&Vec<f64>> = self.view.measures.values().collect();
+        let scalars: Vec<S> = table.values.iter().map(Cell::scalar).collect();
+        let mut places = places.iter().peekable();
         let mut slots = p.row();
-        for (i, ((step, cells), (n, tallies))) in rows.0.iter().enumerate() {
-            if i % 4096 == 4095 && !pace.batch(0) {
+        for (row, (step, n)) in table.steps.iter().zip(&table.n).enumerate() {
+            if row % 4096 == 4095 && !pace.batch(0) {
                 break;
             }
-            if !matches!(places[step], Place::Inside) || matches(*step, cells) != Some(true) {
+            while places.next_if(|(at, _)| at < step).is_some() {}
+            let inside = matches!(places.peek(), Some((_, Place::Inside)));
+            if !inside || !matches.get(&who(row)).unwrap_or(&true) {
                 continue;
             }
             let mut summaries = Vec::with_capacity(self.how.cells.len());
             for (slot, &cell) in slots.0.iter_mut().zip(&self.how.cells) {
-                let tally = cell
-                    .checked_sub(fields)
-                    .and_then(|measure| Some((tallies[measure].as_ref()?, measured[measure])));
-                *slot = tally.map_or_else(|| cells[cell].scalar(), |(tally, _)| tally.min.clone());
+                let tally = cell.checked_sub(fields).and_then(|measure| {
+                    let tally = table.tallies[row * measures + measure].as_ref()?;
+                    Some((tally, all_limits[measure]))
+                });
+                *slot = match tally {
+                    Some((tally, _)) => tally.min.clone(),
+                    None => scalars[table.cells[row * width + cell]].clone(),
+                };
                 summaries.push(tally.map(|(tally, limits)| Summary {
                     sum: tally.sum,
                     min: &tally.min,
@@ -1266,14 +1443,292 @@ pub fn report(stream: &Path) -> Vec<ViewReport> {
             to_ms: files.parts.iter().map(|p| p.max_ms).max(),
             missing_up_to_ms: state.uncovered_max_ms,
             parts: files.parts.len(),
-            bytes: files
-                .parts
-                .iter()
-                .filter_map(|p| dir.join(p.file()).symlink_metadata().ok())
-                .map(|m| m.len())
-                .sum(),
+            bytes: files.parts.iter().map(|part| size(&dir, *part)).sum(),
             skipped: files.none.len(),
         });
     }
     reports
+}
+
+/// What can still be asked of times whose records are gone.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryReport {
+    /// The name of the directory of the stream.
+    pub stream: String,
+    pub fields: Vec<String>,
+    /// Numbers that `sum`, `min`, `max` and `histogram` can use, with the bounds
+    /// that a histogram can have. Nothing else can be done with them.
+    pub measures: BTreeMap<String, Vec<f64>>,
+    pub step_ms: u64,
+    /// A range that starts at `from_ms` and ends at `to_ms`, or that many whole
+    /// steps later or earlier, can be asked for.
+    pub from_ms: u64,
+    pub to_ms: u64,
+    /// Up to then, records are missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_up_to_ms: Option<u64>,
+}
+
+/// What the views of all streams below `root` can answer.
+pub fn histories(
+    root: &Path,
+    signal: crate::SignalFilter,
+    pace: &Pacer,
+) -> Result<Vec<HistoryReport>, FsError> {
+    let mut all = Vec::new();
+    crate::visit_data_streams(root, signal, Some(pace), |stream| {
+        let name = stream
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for known in report(stream) {
+            if let (Some(from_ms), Some(to_ms)) = (known.from_ms, known.to_ms) {
+                let step = known.view.step_ms;
+                all.push(HistoryReport {
+                    stream: name.clone(),
+                    fields: known.view.fields,
+                    measures: known.view.measures,
+                    step_ms: known.view.step_ms,
+                    from_ms: from_ms / step * step,
+                    to_ms: to_ms / step * step + step - 1,
+                    missing_up_to_ms: known.missing_up_to_ms,
+                });
+            }
+        }
+        Ok(vec![])
+    })?;
+    Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LogFsStore, Policy as StreamPolicy};
+    use serde_json::json;
+    use vela_core::LogRecord;
+
+    const T0: u64 = 1_700_000_000_000;
+    const ACCESS: EvidenceAccess = EvidenceAccess::Private;
+
+    fn definition() -> View {
+        View {
+            name: "routes".into(),
+            fields: vec!["level".into(), "attributes.route".into()],
+            measures: [("attributes.ms".to_owned(), vec![10.0, 100.0])].into(),
+            step_ms: 1000,
+            retain_seconds: 0,
+            max_bytes: 1 << 20,
+            max_rows: 1000,
+        }
+    }
+
+    struct Stream {
+        dir: PathBuf,
+        store: LogFsStore,
+    }
+    impl Stream {
+        fn new(name: &str, view: &View) -> Self {
+            let dir = std::env::temp_dir().join(format!("vela-view-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let policy = StreamPolicy {
+                retain_seconds: 3600,
+                ..StreamPolicy::default()
+            };
+            let store = LogFsStore::open(&dir, Some(policy)).unwrap();
+            declare(&dir, std::slice::from_ref(view), ACCESS).unwrap();
+            Self { dir, store }
+        }
+        /// A segment with ten records from this second on.
+        fn segment(&mut self, second: u64) {
+            for i in 0..10 {
+                let time = (T0 + second * 1000 + i) * 1_000_000;
+                let mut record = LogRecord {
+                    time_unix_nano: Some(time),
+                    received_unix_nano: time,
+                    ..LogRecord::default()
+                };
+                record
+                    .attributes
+                    .insert("route".into(), json!(format!("/{}", i % 2)));
+                record.attributes.insert("ms".into(), json!(i * 20));
+                self.store.write(&record, None).unwrap();
+            }
+            self.store
+                .maintain_report(T0 + second * 1000, true)
+                .unwrap();
+        }
+        fn view(&self) -> PathBuf {
+            views(&self.dir)[0].0.clone()
+        }
+        fn files(&self) -> Files {
+            Files::list(&self.view()).unwrap()
+        }
+        /// All records, by route, and what is wrong.
+        fn ask(&self) -> (Vec<serde_json::Value>, Vec<String>) {
+            let plan = json!({"version": 1, "group_by": ["r"],
+                "fields": {"r": {"attr": "attributes.route", "type": "string"},
+                    "ms": {"attr": "attributes.ms", "type": "int"}},
+                "reduce": {"n": {"op": "count"}, "sum": {"op": "sum", "expr": "ms"},
+                    "h": {"op": "histogram", "expr": "ms", "bounds": [100.0]}}});
+            let plan = vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap();
+            let pace = super::super::fast();
+            let out = super::super::filtered_scan(&self.dir, &plan, &pace, &QuerySpec::default())
+                .unwrap();
+            let values = out.results.iter().map(|r| {
+                json!([
+                    r.key,
+                    r.values["n"].value,
+                    r.values["sum"].value,
+                    r.values["h"].value["counts"]
+                ])
+            });
+            (values.collect(), out.reasons)
+        }
+    }
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    fn answer(segments: u64) -> Vec<serde_json::Value> {
+        vec![
+            json!([
+                ["/0"],
+                5 * segments,
+                400 * segments,
+                [3 * segments, 2 * segments]
+            ]),
+            json!([
+                ["/1"],
+                5 * segments,
+                500 * segments,
+                [3 * segments, 2 * segments]
+            ]),
+        ]
+    }
+
+    #[test]
+    fn many_parts_without_segments_become_one() {
+        let mut stream = Stream::new("merge", &definition());
+        for second in 0..70 {
+            stream.segment(second);
+        }
+        assert_eq!(stream.files().parts.len(), 70);
+        assert_eq!(stream.ask(), (answer(70), vec![]));
+        // All segments go, but for the last ones.
+        stream
+            .store
+            .maintain_report(T0 + 3_600_000 + 66_000, false)
+            .unwrap();
+        maintain(&stream.dir, ACCESS, T0, &|| false).unwrap();
+        let files = stream.files();
+        assert_eq!((files.parts.len(), files.merged.len()), (2 + 2 + 4, 64));
+        assert_eq!(stream.ask(), (answer(70), vec![]));
+        // A larger part has all that the old ones have, with or without them.
+        for part in files.merged {
+            std::fs::remove_file(stream.view().join(part.file())).unwrap();
+        }
+        assert_eq!(stream.ask(), (answer(70), vec![]));
+        // Nothing is merged or made twice.
+        assert_eq!(
+            maintain(&stream.dir, ACCESS, T0, &|| false).unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn a_damaged_part_is_read_from_its_segment_and_missed_without() {
+        let mut stream = Stream::new("damage", &definition());
+        stream.segment(0);
+        stream.segment(1);
+        let part = stream.view().join(stream.files().parts[0].file());
+        let mut bytes = std::fs::read(&part).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&part, bytes).unwrap();
+        assert_eq!(stream.ask(), (answer(2), vec![]));
+        stream.store.maintain_report(T0 + 9_000_000, false).unwrap();
+        let (values, reasons) = stream.ask();
+        assert_eq!(values, answer(1));
+        assert_eq!(reasons, ["1 unreadable or damaged files"]);
+    }
+
+    #[test]
+    fn what_no_part_has_is_missing_once_it_is_removed() {
+        let pruned = ["requested range overlaps pruned data".to_owned()];
+        // Too many kinds of records.
+        let mut view = definition();
+        view.max_rows = 1;
+        let mut stream = Stream::new("varied", &view);
+        stream.segment(0);
+        assert_eq!(report(&stream.dir)[0].skipped, 1);
+        assert_eq!(stream.ask(), (answer(1), vec![]));
+        stream.store.maintain_report(T0 + 9_000_000, false).unwrap();
+        assert_eq!(stream.ask(), (vec![], pruned.to_vec()));
+
+        // A view that is no longer wanted keeps what it has.
+        let mut stream = Stream::new("undeclared", &definition());
+        stream.segment(0);
+        declare(&stream.dir, &[], ACCESS).unwrap();
+        stream.segment(1);
+        assert_eq!(stream.files().parts.len(), 1);
+        assert_eq!(stream.ask(), (answer(2), vec![]));
+        stream.store.maintain_report(T0 + 9_000_000, false).unwrap();
+        assert_eq!(stream.ask(), (answer(1), pruned.to_vec()));
+
+        // A new view starts with what is still there.
+        let mut late = definition();
+        late.step_ms = 2000;
+        declare(&stream.dir, &[late], ACCESS).unwrap();
+        let states = views(&stream.dir);
+        assert!(states.iter().all(|(_, s)| s.uncovered_max_ms.is_some()));
+    }
+
+    #[test]
+    fn a_view_has_its_own_age_and_size() {
+        let mut view = definition();
+        view.retain_seconds = 60;
+        let mut stream = Stream::new("age", &view);
+        for second in 0..3 {
+            stream.segment(second * 100);
+        }
+        // Its old parts are gone, and their records still there.
+        let files = stream.files();
+        assert_eq!((files.parts.len(), files.none.len()), (1, 2));
+        assert_eq!(stream.ask(), (answer(3), vec![]));
+        assert_eq!(
+            maintain(&stream.dir, ACCESS, T0 + 200_000, &|| false).unwrap(),
+            (0, 0)
+        );
+        stream.store.maintain_report(T0 + 9_000_000, false).unwrap();
+        let (values, reasons) = stream.ask();
+        assert_eq!(values, answer(1));
+        assert_eq!(reasons, ["requested range overlaps pruned data"]);
+    }
+
+    #[test]
+    fn definitions_are_checked() {
+        let bad = |change: fn(&mut View)| {
+            let mut view = definition();
+            change(&mut view);
+            view.validate().unwrap_err()
+        };
+        assert!(bad(|v| v.fields.push("ts_ms".into())).contains("ts_ms"));
+        assert!(bad(|v| v.fields.push("level".into())).contains("twice"));
+        assert!(bad(|v| v.fields.push("attributes.ms".into())).contains("twice"));
+        assert!(bad(|v| v.step_ms = 7000).contains("step"));
+        assert!(
+            bad(|v| {
+                v.measures.insert("attributes.x".into(), vec![2.0, 1.0]);
+            })
+            .contains("increasing")
+        );
+        // The order of the fields and the limits do not make another view.
+        let mut same = definition();
+        same.fields.reverse();
+        same.retain_seconds = 60;
+        assert_eq!(same.key(), definition().key());
+        same.step_ms = 2000;
+        assert_ne!(same.key(), definition().key());
+    }
 }

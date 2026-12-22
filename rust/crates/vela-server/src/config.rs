@@ -31,6 +31,8 @@ pub struct VelaConfig {
     #[serde(default)]
     pub streams: Vec<StreamOverrideConfig>,
     #[serde(default)]
+    pub views: Vec<ViewConfig>,
+    #[serde(default)]
     pub remote: RemoteConfig,
 }
 
@@ -663,6 +665,81 @@ pub struct StreamOverrideConfig {
     pub seal_idle: Option<String>,
     #[serde(default)]
     pub traces: Option<StreamTracesOverride>,
+}
+
+/// What to keep of logs or spans when the records themselves are gone. A query
+/// never names a view (`req-vw4k7n`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewConfig {
+    pub name: String,
+    /// As in `[[streams]]`. All services without it.
+    #[serde(default)]
+    pub service: Option<String>,
+    /// `logs` or `traces`, and both without it.
+    #[serde(default)]
+    pub signal: Option<StreamSignal>,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Bounds of the distribution of each measured attribute.
+    #[serde(default)]
+    pub measures: std::collections::BTreeMap<String, Vec<f64>>,
+    #[serde(default = "default_view_step")]
+    pub step: String,
+    #[serde(default = "default_view_max_age")]
+    pub max_age: String,
+    #[serde(default = "default_view_max_bytes")]
+    pub max_bytes_per_stream: String,
+    /// Most kinds of records in one segment. One with more has no part in the view.
+    #[serde(default = "default_view_max_rows")]
+    pub max_rows: usize,
+}
+fn default_view_step() -> String {
+    "1m".into()
+}
+fn default_view_max_age() -> String {
+    "365d".into()
+}
+fn default_view_max_bytes() -> String {
+    "64 MiB".into()
+}
+const fn default_view_max_rows() -> usize {
+    vela_fs::compute::views::View::DEFAULT_MAX_ROWS
+}
+impl ViewConfig {
+    pub fn resolve(&self) -> Result<vela_fs::compute::views::View, String> {
+        if let Some(service) = &self.service {
+            ServiceSelector::parse(service)?;
+        }
+        if self.signal == Some(StreamSignal::Metrics) {
+            return Err("a view is of `logs` or `traces`".into());
+        }
+        let view = vela_fs::compute::views::View {
+            name: self.name.clone(),
+            fields: self.fields.clone(),
+            measures: self.measures.clone(),
+            step_ms: parse_duration_ms(&self.step)?,
+            retain_seconds: parse_zeroable_duration_ms(&self.max_age)?.div_ceil(1000),
+            max_bytes: parse_byte_size(&self.max_bytes_per_stream)?,
+            max_rows: self.max_rows,
+        };
+        view.validate()?;
+        Ok(view)
+    }
+    /// Whether it is of the stream that has this directory.
+    #[must_use]
+    pub fn applies(&self, signal: StreamSignal, slug: &str) -> bool {
+        let service = self.service.as_deref().map(ServiceSelector::parse);
+        self.signal.is_none_or(|own| own == signal)
+            && match service {
+                None => true,
+                Some(Ok(ServiceSelector::Exact(name))) => {
+                    vela_core::sanitize_service_slug(&name) == slug
+                }
+                Some(Ok(prefix)) => prefix.matches(slug),
+                Some(Err(_)) => false,
+            }
+    }
 }
 
 /// Effective trace retention settings resolved for a single canonical `service.name`.
@@ -1740,6 +1817,20 @@ fn validate_config_and_load_secrets(
             format!("invalid trace retention policy: {err}"),
             Some("ensure traces.max_age is 0 or >= 60s and traces.max_bytes_per_stream >= 1 MiB"),
         );
+    }
+
+    let mut names = HashSet::new();
+    for (idx, view) in cfg.views.iter().enumerate() {
+        if let Err(err) = view.resolve() {
+            report.error(format!("views[{idx}]"), "invalid_view", err, None);
+        } else if !names.insert(&view.name) {
+            report.error(
+                format!("views[{idx}].name"),
+                "duplicate_view",
+                format!("there is another view `{}`", view.name),
+                None,
+            );
+        }
     }
 
     // Per-stream override checks (`[[streams]]`).
@@ -4094,4 +4185,58 @@ fn query_socket_preflight_validation_checks() {
     assert!(def_pol.allowed_ops.is_none());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn views_are_checked_and_find_their_streams() {
+    let cfg: VelaConfig = toml::from_str(
+        r#"
+machine = "m"
+[storage]
+data_dir = "/tmp/vela"
+[[views]]
+name = "pages"
+service = "web-*"
+signal = "logs"
+fields = ["service", "attributes.page"]
+measures = { "attributes.ms" = [10, 100.5] }
+step = "5m"
+max_age = "0"
+"#,
+    )
+    .unwrap();
+    let view = cfg.views[0].resolve().unwrap();
+    assert_eq!((view.step_ms, view.retain_seconds), (300_000, 0));
+    assert_eq!(view.measures["attributes.ms"], [10.0, 100.5]);
+    for (signal, slug, applies) in [
+        (StreamSignal::Logs, "web-1", true),
+        (StreamSignal::Traces, "web-1", false),
+        (StreamSignal::Logs, "api", false),
+    ] {
+        assert_eq!(cfg.views[0].applies(signal, slug), applies, "{slug}");
+    }
+    let codes = |cfg: &VelaConfig| -> Vec<_> {
+        let mut report = ConfigCheckReport {
+            ok: true,
+            path: String::new(),
+            diagnostics: vec![],
+        };
+        validate_config(cfg, &mut report);
+        let codes = report.diagnostics.iter().map(|d| d.code.clone());
+        codes.filter(|code| code.contains("view")).collect()
+    };
+    assert!(codes(&cfg).is_empty());
+    for change in [
+        |view: &mut ViewConfig| view.fields = vec!["message".into()],
+        |view: &mut ViewConfig| view.step = "7m".into(),
+        |view: &mut ViewConfig| view.signal = Some(StreamSignal::Metrics),
+        |view: &mut ViewConfig| view.service = Some("*x*".into()),
+    ] {
+        let mut wrong = cfg.clone();
+        change(&mut wrong.views[0]);
+        assert_eq!(codes(&wrong), ["invalid_view"]);
+    }
+    let mut twice = cfg.clone();
+    twice.views.push(cfg.views[0].clone());
+    assert_eq!(codes(&twice), ["duplicate_view"]);
 }

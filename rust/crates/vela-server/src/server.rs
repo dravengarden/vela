@@ -2432,6 +2432,7 @@ mod tests {
                     ..SignalsConfig::default()
                 },
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
 
@@ -3007,6 +3008,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&cfg, None).await.expect("start server");
@@ -3192,6 +3194,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             let priv_srv = start_server(&priv_cfg, None).await.expect("start private unix");
@@ -3228,6 +3231,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&cfg, None).await.expect("start delegated pull server");
@@ -3511,6 +3515,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             assert!(
@@ -3542,6 +3547,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             assert!(
@@ -3745,6 +3751,7 @@ redaction:None,
                     },
                     signals: SignalsConfig::default(),
                     streams: Vec::new(),
+                    views: vec![],
                 remote: crate::config::RemoteConfig::default(),
                 };
                 assert!(
@@ -3791,6 +3798,7 @@ redaction:None,
                     },
                     signals: SignalsConfig::default(),
                     streams: Vec::new(),
+                    views: vec![],
                 remote: crate::config::RemoteConfig::default(),
                 };
                 assert!(
@@ -3852,6 +3860,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             assert!(
@@ -3959,6 +3968,7 @@ redaction:None,
                     },
                     signals: SignalsConfig::default(),
                     streams: Vec::new(),
+                    views: vec![],
                     remote: crate::config::RemoteConfig::default(),
                 };
                 assert!(
@@ -3992,6 +4002,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&ok_cfg, None)
@@ -4051,6 +4062,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             assert!(
@@ -4175,6 +4187,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&cfg, None)
@@ -4227,6 +4240,7 @@ redaction:None,
                 },
                 signals: SignalsConfig::default(),
                 streams: Vec::new(),
+                views: vec![],
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&cfg, None).await.unwrap();
@@ -4568,6 +4582,7 @@ seal_idle = "0s"
                 ..SignalsConfig::default()
             },
             streams: vec![],
+            views: vec![],
             remote: crate::config::RemoteConfig::default(),
         };
 

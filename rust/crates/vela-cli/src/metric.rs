@@ -17,7 +17,7 @@ use vela_core::{
     Coverage,
     raw::{Kind, Sample, SampleValue as V, Series, Temporality},
 };
-use vela_fs::raw::{ROOT, metric_series, metric_snapshot};
+use vela_fs::raw::{Answer, ROOT, Snapshot, metric_explain, metric_query, metric_snapshot};
 pub fn capabilities(pace: &Pacer) -> Value {
     json!({
         "schema":"contracts/metric-plan-v1.json","version":1,"source":ROOT,"frontend":"promql-subset","commands":["schema","cardinality","targets","gaps","query"],"modes":["check","explain","run"],
@@ -212,11 +212,7 @@ fn run(
     explain: bool,
     diag: Option<(&Action, usize)>,
 ) -> ! {
-    let pace = if diag.is_some() {
-        common.offline.interactive()
-    } else {
-        common.offline.pacer()
-    };
+    let pace = common.offline.pacer();
     if let Some((action, limit)) = diag {
         let evidence_only = matches!(action, Action::Gaps(x) | Action::Targets(x)
             if x.selector == ALL_METRICS);
@@ -264,12 +260,18 @@ fn run(
             crate::exit(0)
         }
     } else {
-        let (mut snap, series, cost) = if diag.is_some() {
+        if diag.is_none() && !explain {
+            match metric_query(&common.dir, c, grid, &pace).unwrap_or_else(|e| fail(e)) {
+                Answer::Steps(out) => print_steps(&out),
+                Answer::Unavailable(snap) => print_unavailable(snap, &pace),
+            }
+        }
+        let (mut snap, cost, parts) = if diag.is_some() {
             let (snap, cost) =
-                metric_snapshot(&common.dir, c, grid, &pace, explain).unwrap_or_else(|e| fail(e));
-            (snap, vec![], cost)
+                metric_snapshot(&common.dir, c, grid, &pace, false).unwrap_or_else(|e| fail(e));
+            (snap, cost, 1)
         } else {
-            metric_series(&common.dir, c, grid, &pace, explain).unwrap_or_else(|e| fail(e))
+            metric_explain(&common.dir, c, grid, &pace).unwrap_or_else(|e| fail(e))
         };
         // Optional sizing counters stay off the diagnostic JSON stream.
         if std::env::var_os("VELA_METRIC_SIZING").is_some()
@@ -281,17 +283,12 @@ fn run(
             );
         }
         if snap.coverage == Coverage::Unavailable {
-            let reasons = [vec!["raw_unavailable".to_owned()], snap.reasons].concat();
-            println!(
-                "{}",
-                json!({"coverage":snap.coverage,"reasons":reasons,"sources_tried":[ROOT],"limits":pace.limits,"truncated":false,"results":[]})
-            );
-            crate::exit(1)
+            print_unavailable(snap, &pace)
         }
         if explain {
             println!(
                 "{}",
-                json!({"ok":true,"plan":c.plan,"types":c.types,"cost":cost,"active_limits":pace.limits,"coverage":snap.coverage,"reasons":snap.reasons,"sources_tried":[ROOT]})
+                json!({"ok":true,"plan":c.plan,"types":c.types,"cost":cost,"parts":parts,"active_limits":pace.limits,"coverage":snap.coverage,"reasons":snap.reasons,"sources_tried":[ROOT]})
             );
             crate::exit(snap.coverage.exit_code())
         }
@@ -329,18 +326,27 @@ fn run(
                 &target_ids(data.series.keys()),
             )
         }
-        data.load_series(c, series, &pace)
-            .unwrap_or_else(|e| fail(e));
     }
     let out = c.run(grid, &data, &pace).unwrap_or_else(|e| fail(e));
+    print_steps(&out)
+}
+fn print_steps(out: &metric::Output) -> ! {
     // Standard output by itself writes a kilobyte at a time.
     let mut stdout = std::io::BufWriter::with_capacity(1 << 16, std::io::stdout().lock());
-    if serde_json::to_writer(&mut stdout, &out).is_err() || stdout.flush().is_err() {
+    if serde_json::to_writer(&mut stdout, out).is_err() || stdout.flush().is_err() {
         crate::exit(1)
     }
     drop(stdout);
     println!();
     crate::exit(out.coverage.exit_code())
+}
+fn print_unavailable(snap: Snapshot, pace: &vela_compute::Pacer) -> ! {
+    let reasons = [vec!["raw_unavailable".to_owned()], snap.reasons].concat();
+    println!(
+        "{}",
+        json!({"coverage":snap.coverage,"reasons":reasons,"sources_tried":[ROOT],"limits":pace.limits,"truncated":false,"results":[]})
+    );
+    crate::exit(1)
 }
 #[derive(Default)]
 struct Stats {

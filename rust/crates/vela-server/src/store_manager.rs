@@ -899,6 +899,7 @@ pub struct StreamManager {
     keep_if: Option<vela_compute::Program>,
     red: Option<crate::red::Worker>,
     logs_policy: Policy,
+    views: Vec<(crate::config::ViewConfig, vela_fs::compute::views::View)>,
     traces_policy: Policy,
     stream_overrides: Vec<CompiledStreamOverride>,
     started_at: Instant,
@@ -1144,6 +1145,11 @@ impl StreamManager {
         let metrics_max_age_ms = parse_duration_ms(&cfg.signals.metrics.max_age)?;
         let metrics_max_bytes = parse_byte_size(&cfg.signals.metrics.max_bytes)?;
         let metrics_sync_interval_ms = cfg.metrics_sync_interval_ms(None)?;
+        let views = cfg
+            .views
+            .iter()
+            .map(|view| Ok((view.clone(), view.resolve()?)))
+            .collect::<Result<_, String>>()?;
         let mut logs_policy = cfg.logs_policy()?;
         let mut traces_policy = cfg.traces_policy()?;
         // Derive an effective rotation threshold that leaves headroom below global_max_bytes (#11).
@@ -1310,6 +1316,7 @@ impl StreamManager {
                 .map_err(|d| d.suggestion)?,
             red: crate::red::Worker::start(&traces.red_metrics)?,
             logs_policy,
+            views,
             traces_policy,
             stream_overrides,
             started_at: Instant::now(),
@@ -3441,7 +3448,9 @@ impl StreamManager {
                 } else {
                     self.effective_traces_policy(name).retain_seconds
                 };
-                if retain_secs == 0 {
+                let kind = if is_logs { "logs" } else { "traces" };
+                let viewed = dir.join("views").exists() || !self.views_of(kind, name).is_empty();
+                if retain_secs == 0 && !viewed {
                     continue;
                 }
                 candidates.push((dir, retain_secs));
@@ -3454,6 +3463,7 @@ impl StreamManager {
         let start = self.dormant_sweep_cursor.load(Ordering::Relaxed) % total;
         let limit = MAX_DORMANT_SWEEP_DIRS.min(total);
         let mut visited = 0_usize;
+        let started = Instant::now();
         for step in 0..limit {
             if self.writers_closed.load(Ordering::Acquire) {
                 break;
@@ -3464,6 +3474,36 @@ impl StreamManager {
             let (dir, retain_secs) = &candidates[(start + step) % total];
             visited += 1;
             let commit = CommitGuard::enter(&self.disk_acct);
+            let kind = dir.parent().and_then(Path::file_name);
+            let views = self.views_of(
+                kind.and_then(|kind| kind.to_str()).unwrap_or_default(),
+                dir.file_name()
+                    .and_then(|slug| slug.to_str())
+                    .unwrap_or_default(),
+            );
+            // Its records stay until its views have them.
+            let stop = || started.elapsed() >= Duration::from_secs(2);
+            match vela_fs::compute::views::maintain_unopened(
+                dir,
+                &views,
+                *retain_secs,
+                self.evidence_access,
+                now_ms,
+                &stop,
+            ) {
+                Ok(Some((0, 0))) => {}
+                result => {
+                    // What it changed is counted anew.
+                    self.mark_disk_acct_dirty();
+                    if let Ok(None) = result {
+                        if stop() {
+                            visited -= 1;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
             if let Ok((_, added, freed)) = retain_unopened_age_only_with_access(
                 dir,
                 *retain_secs,
@@ -4656,6 +4696,27 @@ impl StreamManager {
         self.data_dir.join(kind).join(slug)
     }
 
+    /// The options of a new writer of a stream of `kind`.
+    fn stream_options(&self, kind: &str, slug: &str, policy: &Policy) -> WriterOptions {
+        WriterOptions {
+            views: Some(self.views_of(kind, slug)),
+            ..self.stream_writer_options(policy)
+        }
+    }
+
+    fn views_of(&self, kind: &str, slug: &str) -> Vec<vela_fs::compute::views::View> {
+        let signal = if kind == "traces" {
+            crate::config::StreamSignal::Traces
+        } else {
+            crate::config::StreamSignal::Logs
+        };
+        let views = self.views.iter();
+        views
+            .filter(|(config, _)| config.applies(signal, slug))
+            .map(|(_, view)| view.clone())
+            .collect()
+    }
+
     fn stream_writer_options(&self, policy: &Policy) -> WriterOptions {
         WriterOptions {
             flush_interval: Duration::from_secs(1),
@@ -4814,7 +4875,7 @@ impl StreamManager {
                     None
                 }
             };
-            let opts = self.stream_writer_options(policy);
+            let opts = self.stream_options(kind, dest_key, policy);
             let commit = CommitGuard::enter(&self.disk_acct);
             let w = match open_writer(&dir, policy, &opts) {
                 Ok(w) => {
@@ -4910,7 +4971,7 @@ impl StreamManager {
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
                             return Err(());
                         }
-                        let opts = self.stream_writer_options(policy);
+                        let opts = self.stream_options(kind, dest_key, policy);
                         let Ok(w) = open_writer(&dir, policy, &opts) else {
                             self.mark_disk_acct_dirty();
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -5534,6 +5595,7 @@ mod tests {
 
     fn test_cfg(dir: &Path) -> VelaConfig {
         VelaConfig {
+            views: vec![],
             limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
             machine: "test-node".into(),
@@ -7066,6 +7128,7 @@ max_bytes = "256KiB"
         fs::create_dir_all(&dir).unwrap();
 
         let cfg = VelaConfig {
+            views: vec![],
             limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
             machine: "node-r14".into(),
@@ -8102,6 +8165,67 @@ max_bytes = "256KiB"
             mgr.raw.lock().unwrap().position().map(|p| p.sequence),
             Some(3),
             "mixed batch must sync immediately to strictest participating sync_interval"
+        );
+        mgr.close_writers();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn views_keep_what_a_dormant_stream_loses() {
+        let dir = std::env::temp_dir().join(format!("vela-dormant-view-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        cfg.signals.logs.max_age = "2h".into();
+        cfg.views = vec![crate::config::ViewConfig {
+            name: "levels".into(),
+            service: Some("api*".into()),
+            signal: Some(StreamSignal::Logs),
+            fields: vec!["service".into(), "level".into()],
+            measures: [("attributes.ms".to_owned(), vec![10.0])].into(),
+            step: "1m".into(),
+            max_age: "30d".into(),
+            max_bytes_per_stream: "1 MiB".into(),
+            max_rows: 100,
+        }];
+        let now = now_epoch_ms();
+        let known = || {
+            let pace =
+                vela_compute::Pacer::new(vela_compute::Limits::default().resolve().unwrap(), false);
+            vela_fs::compute::views::histories(&dir, vela_fs::SignalFilter::Logs, &pace).unwrap()
+        };
+        let sealed = |service: &str| {
+            let listed = fs::read_dir(dir.join("logs").join(service)).unwrap();
+            let mut names = listed.map(|entry| entry.unwrap().file_name());
+            names.any(|name| name.to_string_lossy().ends_with(".col"))
+        };
+        // Written before there was a view.
+        let mut without = cfg.clone();
+        without.views.clear();
+        let mgr = StreamManager::open(&without, None).unwrap();
+        for service in ["api-1", "web"] {
+            let mut rec = LogRecord {
+                time_unix_nano: Some((now - 3_600_000) * 1_000_000),
+                received_unix_nano: now * 1_000_000,
+                ..LogRecord::default()
+            };
+            rec.attributes.insert("ms".into(), 7.into());
+            let def = Arc::new(Definition::service(service));
+            assert_eq!(mgr.ingest_logs(vec![(def, rec)]).accepted, 1);
+        }
+        mgr.close_writers();
+        drop(mgr);
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        mgr.sweep_dormant_unopened_streams(now + 3_600_001);
+        for service in ["api-1", "web"] {
+            assert!(!sealed(service), "{service}");
+        }
+        let known = known();
+        assert_eq!(known.len(), 1, "{known:?}");
+        assert_eq!(known[0].stream, "api-1");
+        assert_eq!(known[0].missing_up_to_ms, None);
+        assert_eq!(
+            (known[0].from_ms, known[0].step_ms),
+            ((now - 3_600_000) / 60_000 * 60_000, 60_000)
         );
         mgr.close_writers();
         let _ = fs::remove_dir_all(&dir);

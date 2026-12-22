@@ -47,6 +47,7 @@ operational guidance and historical design records remain in
 - [Query sources](domains/sources.md) — Read-only source configuration, fallback and fan-out evidence semantics.
 - [Log, span and raw metric storage](domains/storage.md) — Single-owner log, span and raw metric storage, recovery, indexing and retention.
 - [Trace retention and correlation](domains/traces.md) — Define collector span selection and offline trace timeline coverage.
+- [Views](domains/views.md) — What is kept of logs and spans after their records are gone, and how queries use it without naming it.
 - [Signed webhooks and evidence references](domains/webhooks.md) — Specify live OpenAPI webhook envelopes, signing and offline evidence selectors.
 
 <!-- vasco:auto-index:end -->

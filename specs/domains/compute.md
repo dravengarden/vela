@@ -222,7 +222,9 @@ Compute execution supports configurable performance ceilings in `vela.toml`
 `max_cpu_ratio`, `max_read_bytes_per_sec`, `max_memory_bytes`, and
 `max_wall_ms`):
 
-- Conservative defaults (`max_threads = 1`, `max_cpu_ratio = 0.25`,
+- Commands without a configuration use `interactive`: up to 4 threads, no rate
+  limit and 256 MiB, since an agent or a person waits for them.
+- Conservative defaults of `[compute.limits]` (`max_threads = 1`, `max_cpu_ratio = 0.25`,
   `max_read_bytes_per_sec = "32 MiB"`, `max_memory_bytes = "32 MiB"`) protect
   the primary host service on constrained machines; raising the ceiling or
   selecting a higher profile saturates up to 100% of the permitted budget.

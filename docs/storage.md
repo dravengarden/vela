@@ -132,6 +132,12 @@ values there, and the block is kept instead.
 `vela maintain --verify` reads every segment in full on demand, also while
 `vela serve` runs, and records nothing.
 
+### Views (`views/<key>/`)
+
+What is kept of the records after they are gone: `view.json` with the definition,
+one `<first>-<last>-<min>-<max>.view` per range of generations, and `<n>.none` for
+generations without one. [Views](../specs/domains/views.md) specifies them.
+
 ### `pruned.json`
 
 Records the newest effective time (ms) that retention has removed. A query

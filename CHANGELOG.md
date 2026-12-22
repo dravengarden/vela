@@ -9,6 +9,10 @@ shares one lockstep version.
 
 ### Added
 
+- `[[views]]` keeps logs and spans by chosen fields, with counts, sums, extremes
+  and distributions of chosen numbers, after their records are gone. Plans use
+  them without naming them and give the same answers, and `vela schema` shows
+  under `history` what can be asked of older data.
 - `vela maintain --force-compact --config FILE` merges all blocks of raw metrics of a
   stopped server. It deletes no samples.
 - Reproducible reads with `capture_snapshot` and `snapshot`, and
@@ -34,6 +38,10 @@ shares one lockstep version.
 
 ### Changed
 
+- `plan`, `schema`, `metrics query` and `replay` without `--config` default to the
+  profile `interactive`, as the other commands do.
+- A metric query over a long range is answered in parts instead of refused when all
+  of its samples are more than the limits permit. `--explain` shows `parts`.
 - `max_series`, `max_labels` and `max_services` of raw metrics count live series
   only. A series without a sample for `late_window_ms` (one hour) gives up its
   place; before, it kept it until retention removed its last block, so that hosts
@@ -158,6 +166,7 @@ shares one lockstep version.
 
 ### Fixed
 
+- `vela pull` keeps the priority of journal entries as their severity. All were `info`.
 - After a seal, a metric request was charged the labels of each series for each of
   its rows. With many rows for few series, the write-ahead log was sealed several
   times too early, and samples could be rejected for memory that was there.

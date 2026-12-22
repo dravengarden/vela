@@ -169,21 +169,27 @@ vela replay --config /etc/vela/vela.toml --rule api-high-error-rate --since 24h 
 vela replay --config /etc/vela/vela.toml --rule api-high-error-rate --dir /var/lib/service/logs --since 24h --json
 ```
 
+**Data older than the records.** `history` in the output of `vela schema` lists what
+is still known when records are gone: `fields` to select and group by, `measures`
+for `sum`, `min`, `max` and `histogram`, and the times. Write the plan as usual; it
+gives the same answer as the records did. If a plan of old data is `partial`, use
+only these fields and measures, and start and end the range on a multiple of `step_ms`.
+
 Use the same filters for discovery and execution. Both commands accept inclusive
 time bounds and service, text and minimum severity filters with either input.
 For shared sources, pass `--service` explicitly (`api` also matches `api.service`).
 Fanout is the default. Fallback stops at the first source with matching rows.
 Source results are bounded samples. Check coverage and attempts before drawing conclusions.
 
-### Performance ceilings (protect constrained hosts by default)
+### Performance ceilings
 
-Compute commands default to the conservative `constrained` profile (`1` thread,
-`25%` CPU duty cycle, `32 MiB/s` read cap, `32 MiB` compute state) so Vela never
-starves a host's main service. Raise the ceiling explicitly on strong hosts:
+Commands use the profile `interactive`: up to 4 threads and 256 MiB, without a rate
+limit. Use `constrained` for something that runs unattended next to a busy
+service, and `performance` for a long range on a strong host:
 
 ```bash
 vela plan run --file plan.toml --dir /var/lib/vela/logs/api --profile performance --json
-vela plan run --file plan.toml --dir /var/lib/vela/logs/api --max-threads 4 --max-cpu-ratio 0.5 --max-wall-ms 5000 --json
+vela plan run --file plan.toml --dir /var/lib/vela/logs/api --max-threads 2 --max-cpu-ratio 0.5 --max-wall-ms 5000 --json
 ```
 
 Always inspect `coverage`, `reasons`, `population`, `quality`, `limits`, and

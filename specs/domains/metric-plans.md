@@ -107,3 +107,14 @@ pending or clearing timers or resolve a firing episode.
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::stale_push_and_dependency_gaps_do_not_prove_absence`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::captured_pressure_and_gap_oracle_v1`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_expected_keys_require_verified_membership`
+
+### req-mp7r5x: Long ranges in parts
+
+A step needs only its own window. If the samples of a range are more than the
+limits of memory and work permit at a time, evaluate its steps in parts, one after
+the other, and give the same steps, coverage and reasons as at once. Refuse a query only if
+a single step is over a limit, if there are more steps than `max_evaluation_steps`,
+or if the answer has more values than `max_output_samples` or than fit in memory.
+`--explain` gives the number of parts and the cost of the most expensive one.
+
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::a_query_over_the_limits_is_answered_in_parts_with_the_same_steps`

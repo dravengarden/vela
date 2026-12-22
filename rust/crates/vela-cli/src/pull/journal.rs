@@ -10,8 +10,8 @@ use tokio::{
 const ENTRY: u64 = 128 * 1024;
 const BATCH: usize = 1024 * 1024;
 const RECORDS: usize = 512;
-const FIELDS: &str = "--output-fields=MESSAGE,_BOOT_ID,_SYSTEMD_UNIT";
-const METADATA_FIELDS: &str = "--output-fields=_BOOT_ID,_SYSTEMD_UNIT";
+const FIELDS: &str = "--output-fields=MESSAGE,PRIORITY,_BOOT_ID,_SYSTEMD_UNIT";
+const METADATA_FIELDS: &str = "--output-fields=PRIORITY,_BOOT_ID,_SYSTEMD_UNIT";
 const OMITTED: &str = "[journal message omitted: entry exceeds the pull size limit]";
 
 pub(super) enum Group {
@@ -134,8 +134,9 @@ fn record(cfg: &Config, row: &Value, pos: &Position, oversized: bool) -> Result<
     } else {
         vela_sources::journald_message(row)
     };
+    let severity = vela_core::severity_number(vela_sources::journald_severity(row));
     Ok(Some(
-        json!({"timeUnixNano":ns.to_string(),"attributes":attrs,
+        json!({"timeUnixNano":ns.to_string(),"attributes":attrs,"severityNumber":severity,
         "body":{"stringValue":body}}),
     ))
 }

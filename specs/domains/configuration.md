@@ -119,6 +119,11 @@ for 30 days. Surface early eviction as a gap.
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::byte_eviction_preserves_proof_and_records_gap`
 - Verified-by: `test:rust/crates/vela-server/src/config.rs::diagnostic_and_red_preflight`
 
+`[[views]]` is optional and declares what outlives the records of the streams that
+its `service` and `signal` select. The example shows it, and the skill tells agents to
+read `history` in `vela schema` for data older than the records. [Views](views.md)
+specifies it.
+
 ### req-b20029: Remote table defaults and validation
 
 Remote sinks are opt-in via `[[remote.webhook]]` until Phase D moves
@@ -170,7 +175,7 @@ the configured socket.
 With a journal `source`, `journal_interval_ms` (default 5000, range
 10..=60000) is the wait after a read that reached the end of the journal, and
 `child_timeout_ms` (default 5000, range 1..=30000) bounds each read. Preflight
-rejects both without a `source`.
+rejects both without a `source`. An entry keeps its `PRIORITY` as severity.
 
 Read `[[job]]` with `--jobs` on status or MCP, or `jobs` in an exec policy.
 Match `id` and `service` to `job.id` and `service.name`. Use
@@ -224,8 +229,8 @@ limit, its current use and how often it was reached via `/stats` and
 
 Every command that scans stored logs, spans or metrics (including `vela exec`
 and `vela mcp --stdio`) accepts the same thread, CPU, read rate, memory and
-time options as compute commands. Interactive commands default to at most 4
-threads without a rate limit. Reaching the time limit returns `partial` with a
+time options as compute commands. All default to at most 4 threads without a
+rate limit, unless a configuration is given. Reaching the time limit returns `partial` with a
 reason. The number of threads never changes a result.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/limits.rs::every_command_takes_limits_and_says_when_time_is_up`

@@ -1442,40 +1442,30 @@ fn exec_local_promql(
         .clone()
         .unwrap_or_else(|| PathBuf::from("/var/lib/vela"));
     let constant = !checked.plan.nodes.iter().any(|n| n.op == "select");
-    let mut data = vela_compute::metric::Dataset::default();
-    if constant {
+    let error = |e: vela_compute::metric::Error| anyhow::anyhow!("{}: {}", e.code, e.suggestion);
+    let out = if constant {
         checked
-            .admit(
-                grid,
-                vela_compute::metric::Bounds::default(),
-                pace.limits.max_memory_bytes,
-            )
-            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
+            .run(grid, &vela_compute::metric::Dataset::default(), &pace)
+            .map_err(error)?
     } else {
-        let (snap, series, _cost) =
-            vela_fs::raw::metric_series(&root, &checked, grid, &pace, false)
-                .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
-        if snap.coverage == Coverage::Unavailable {
-            return Ok((
-                json!({
-                    "population": "raw_metrics",
-                    "steps": [],
-                    "sources_tried": [vela_fs::raw::ROOT],
-                }),
-                Coverage::Unavailable,
-                // A target only passes the first one on.
-                [snap.reasons, vec!["raw_unavailable".into()]].concat(),
-                false,
-                Some(DataAuthority::Metered),
-            ));
+        match vela_fs::raw::metric_query(&root, &checked, grid, &pace).map_err(error)? {
+            vela_fs::raw::Answer::Steps(out) => out,
+            vela_fs::raw::Answer::Unavailable(snap) => {
+                return Ok((
+                    json!({
+                        "population": "raw_metrics",
+                        "steps": [],
+                        "sources_tried": [vela_fs::raw::ROOT],
+                    }),
+                    Coverage::Unavailable,
+                    // A target only passes the first one on.
+                    [snap.reasons, vec!["raw_unavailable".into()]].concat(),
+                    false,
+                    Some(DataAuthority::Metered),
+                ));
+            }
         }
-        data = snap.evidence();
-        data.load_series(&checked, series, &pace)
-            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
-    }
-    let out = checked
-        .run(grid, &data, &pace)
-        .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
+    };
     let mut reasons: Vec<String> = out.reasons.into_iter().collect();
     pace.report(&mut reasons);
     let coverage = if pace.expired() && out.coverage == Coverage::Complete {

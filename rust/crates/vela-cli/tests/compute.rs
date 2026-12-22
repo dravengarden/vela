@@ -898,8 +898,8 @@ fn profiles_wall_sources_and_decision_history() {
     )
     .unwrap();
     let defaults = dir.run(&["capabilities"], 0);
-    assert_eq!(defaults["limits"]["max_cpu_ratio"], 0.25);
-    assert_eq!(defaults["limits"]["max_read_bytes_per_sec"], 32 << 20);
+    assert_eq!(defaults["limits"]["profile"], "interactive");
+    assert_eq!(defaults["limits"]["max_cpu_ratio"], 1.0);
     fs::write(dir.0.join("c.toml"),"machine='example'\n[storage]\ndata_dir='.'\n[compute.limits]\nprofile='standard'\nmax_memory_bytes='12 MiB'\n[[compute.rules]]\nid='t'\nversion=1\nstep_ms=100\ninput='log'\nwhen='w_n > 0'\nwindows={w={width_ms=100}}\nreduce={n={op='count'}}").unwrap();
     let explain = dir.run(
         &[

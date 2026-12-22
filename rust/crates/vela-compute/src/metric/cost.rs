@@ -55,6 +55,8 @@ pub struct Bounds {
 /// Columnar `Numbers` holds `at_ns` (8 B), optional `start_ns` (0–8 B), and
 /// `Reading` (16 B), plus vector growth and transient decode overhead.
 pub const SAMPLE_BYTES: u64 = 64;
+/// What a value of the answer takes in memory.
+pub const OUTPUT_BYTES: u64 = 96;
 impl Bounds {
     /// Resident input charge before allocating evaluation and output vectors.
     #[must_use]
@@ -246,7 +248,7 @@ impl Checked {
             nodes[last]
         };
         check(last, "max_output_samples", output, l.max_output_samples)?;
-        bytes = bytes.saturating_add(output.saturating_mul(96));
+        bytes = bytes.saturating_add(output.saturating_mul(OUTPUT_BYTES));
         check(
             last,
             "max_intermediate_bytes",

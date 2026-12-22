@@ -505,7 +505,14 @@ fn outage_hung_child_caps_and_strict_config() {
 fn oversized_entries_keep_metadata_and_do_not_stop_acquisition() {
     let f = Fixture::new("oversized");
     let srv = f.start();
-    let row = |cursor: &str| ENTRY.replace("\"a\"", &format!("\"{cursor}\""));
+    let row = |cursor: &str| {
+        let priority = if cursor == "a" { 6 } else { 3 };
+        let row = ENTRY.replace("\"a\"", &format!("\"{cursor}\""));
+        row.replace(
+            "\"MESSAGE",
+            &format!("\"PRIORITY\":\"{priority}\",\"MESSAGE"),
+        )
+    };
     // b and c are adjacent oversized entries, so each also becomes an oversized anchor.
     for cursor in ["a", "b", "c", "d"] {
         let mut full = row(cursor);
@@ -552,6 +559,7 @@ fn oversized_entries_keep_metadata_and_do_not_stop_acquisition() {
                 fields["journal.cursor"].as_str().unwrap(),
                 fields["journal.message_omitted"].as_str(),
                 r["msg"].as_str().unwrap().contains("omitted"),
+                r["level"].as_str().unwrap(),
             )
         })
         .collect::<Vec<_>>();
@@ -559,11 +567,11 @@ fn oversized_entries_keep_metadata_and_do_not_stop_acquisition() {
     assert_eq!(
         got,
         [
-            ("a", None, false),
-            ("b", omitted, true),
-            ("c", omitted, true),
-            ("d", None, false),
-            ("b", omitted, true),
+            ("a", None, false, "info"),
+            ("b", omitted, true, "error"),
+            ("c", omitted, true, "error"),
+            ("d", None, false, "error"),
+            ("b", omitted, true, "error"),
         ],
         "{result}"
     );

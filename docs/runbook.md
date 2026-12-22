@@ -254,11 +254,14 @@ Every command that reads stored logs, spans or metrics accepts these options:
 | `--max-memory-bytes` | Memory for results of compute plans |
 | `--max-wall-ms` | Stop after this time |
 
-`query`, `agg`, `trace`, `errors`, `status`, `slow`, `compare`, `records`,
-`stats`, `tail` and `metrics schema`, `cardinality`, `targets` and `gaps` default to
-`interactive`: at most 4 threads and no rate limit.
-`plan`, `schema`, `metrics query` and `replay` default to `constrained`: one
-thread, a quarter of its time and 32 MiB/s.
+The default is `interactive`: at most 4 threads and no rate limit, as somebody waits
+for the answer. For something that runs unattended on a busy host, use `constrained`:
+one thread, a quarter of its time, 32 MiB/s and 32 MiB. The rules of a server, and
+commands with `--config`, use `[compute.limits]`, which is `constrained` if it says nothing.
+
+A metric query that needs more than fits in its limits is answered in parts of its
+range, one after the other. The answer is the same. `--explain` shows how many
+`parts` there are. Only a single step that is over a limit is refused, or an answer that is.
 
 After `--max-wall-ms`, the answer has what was found until then, the coverage
 `partial`, the reason `compute_budget_exceeded` and exit code 3. The number of
@@ -330,6 +333,38 @@ traces = { mode = "errors_slow", slow_threshold_ms = 250 }
   stream's effective `max_age` is shorter than its existing on-disk `policy.json`
   (or changes from unlimited `"0"` to finite) and on-disk bytes would immediately
   become eligible for reclamation, it emits a warning without failing preflight.
+
+## Keep answers longer than records (`[[views]]`)
+
+Records take much space, and a year of them is mostly not worth it. A view keeps
+what a class of questions needs, at a small part of the size, with its own age and
+size limits:
+
+```toml
+[[views]]
+name = "http"
+service = "web-*"            # as in [[streams]]; all services without it
+signal = "logs"              # or "traces"; both without it
+fields = ["event_name", "attributes.route", "attributes.status"]
+measures = { "attributes.duration_ms" = [50, 100, 250, 500, 1000, 5000] }
+step = "1h"                  # default "1m"
+max_age = "365d"             # the default
+max_bytes_per_stream = "64 MiB"
+max_rows = 20000             # kinds of records in one segment
+```
+
+- `fields` can be used in any way: to select, to group, to count.
+- `measures` can be used in `sum` (of integers), `min`, `max` and `histogram`
+  with these bounds or some of them. A mean is a sum divided by a count.
+- Leave out fields whose values never repeat, such as identifiers. A segment with
+  more than `max_rows` kinds of records gets no part, and its records are missing
+  from the view once they are gone.
+- Two views, one with a step of `1h` and one of `1m` with more fields and a lower
+  age, cost little. The reader takes the smallest that can answer.
+
+Queries stay as they are. `vela schema --data-dir DIR --from 1h --json` lists under
+`history` what can be asked of older data. A new view is also made of the records
+that are still there.
 
 ## Who maintains a stream
 

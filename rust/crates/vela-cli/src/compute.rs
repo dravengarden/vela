@@ -223,16 +223,13 @@ pub struct Offline {
     config: Option<PathBuf>,
 }
 impl Offline {
-    /// For someone who is waiting for the answer, unless other limits are given.
-    pub(crate) fn interactive(&self) -> Pacer {
-        if self.config.is_some() {
-            self.pacer()
-        } else {
-            self.options.interactive()
-        }
-    }
+    /// The limits of the configuration, or else those for someone who is waiting
+    /// for the answer.
     pub(crate) fn pacer(&self) -> Pacer {
-        let base = self.config.as_ref().map(|path| {
+        let Some(path) = &self.config else {
+            return self.options.interactive();
+        };
+        let base = {
             #[derive(serde::Deserialize, Default)]
             struct File {
                 #[serde(default)]
@@ -249,8 +246,8 @@ impl Offline {
             .unwrap_or_else(|_| invalid_limit("invalid configuration"))
             .compute
             .limits
-        });
-        self.options.pacer(base)
+        };
+        self.options.pacer(Some(base))
     }
 }
 /// The `[limits]` of a server.
@@ -662,10 +659,16 @@ pub fn schema(scan: &Scan, options: &Offline) -> Result<()> {
         }
         observed.insert(path, info);
     }
-    println!(
-        "{}",
-        json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":sources_tried})
-    );
+    let mut out = json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":sources_tried});
+    if scan.sources.is_none() {
+        let root = scan.data_dir.as_ref().unwrap_or(&scan.dir);
+        let history = vela_fs::compute::views::histories(root, scan.signal_filter(), &pace)
+            .unwrap_or_default();
+        if !history.is_empty() {
+            out["history"] = json!(history);
+        }
+    }
+    println!("{out}");
     crate::exit(coverage.exit_code())
 }
 

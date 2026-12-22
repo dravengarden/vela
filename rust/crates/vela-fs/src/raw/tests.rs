@@ -5578,3 +5578,68 @@ fn a_forged_dictionary_length_is_damage_and_not_an_allocation() {
     let view = block::View::open(&path, file, &f, false, true, None, |_, _| {});
     assert_eq!(view.err().unwrap().kind(), io::ErrorKind::InvalidData);
 }
+
+#[test]
+fn a_query_over_the_limits_is_answered_in_parts_with_the_same_steps() {
+    use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let d = Temp::new();
+    let mut w = d.writer();
+    let second = 1_000_000_000;
+    let budget = Budget {
+        now_ns: 30_000 * second,
+        ..B
+    };
+    for range in [1..=9000, 9001..=18_000, 18_001..=20_000] {
+        let last = *range.end();
+        let rows = range.map(|i| Ok(point(i * second)));
+        w.append(rows, [], budget).unwrap();
+        if last <= 18_000 {
+            w.compact(budget).unwrap();
+        }
+    }
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
+    let ask = |nodes: &str, grid: Grid, change: fn(&mut MetricPlanV1)| {
+        let mut plan: MetricPlanV1 =
+            serde_json::from_str(&format!(r#"{{"version":1,"nodes":[{nodes}]}}"#)).unwrap();
+        change(&mut plan);
+        let plan = plan.check().unwrap();
+        let (_, _, parts) = metric_explain(&d.0, &plan, grid, &pace)?;
+        let Answer::Steps(out) = metric_query(&d.0, &plan, grid, &pace)? else {
+            panic!("no store");
+        };
+        let mut out = serde_json::to_value(&out).unwrap();
+        out["throttled_ms"].take();
+        Ok::<_, vela_compute::metric::Error>((parts, out))
+    };
+    let select = r#"{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}"#;
+    let average = r#"{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}],"window_ms":60000},{"op":"avg_over_time","args":[0]}"#;
+    for nodes in [select, average] {
+        for (from_ms, to_ms, step_ms) in [(1000, 20_000_000, 70_000), (999, 20_100_001, 900_000)] {
+            let grid = Grid {
+                from_ms,
+                to_ms,
+                step_ms,
+            };
+            let (parts, whole) = ask(nodes, grid, |_| {}).unwrap();
+            assert_eq!(parts, 1);
+            assert!(whole["steps"].as_array().unwrap().len() > 20);
+            let (parts, cut) = ask(nodes, grid, |p| p.limits.max_scanned_samples = 11_000).unwrap();
+            assert!(parts > 1, "{parts}");
+            assert_eq!(cut, whole);
+            // Those of the answer are for all of it.
+            let error = ask(nodes, grid, |p| {
+                p.limits.max_scanned_samples = 11_000;
+                p.limits.max_output_samples = 15;
+            });
+            assert_eq!(error.unwrap_err().code, "max_output_samples");
+        }
+        // One step cannot be cut.
+        let grid = Grid {
+            from_ms: 2_000_000,
+            to_ms: 2_000_000,
+            step_ms: 1,
+        };
+        let error = ask(nodes, grid, |p| p.limits.max_scanned_samples = 9).unwrap_err();
+        assert_eq!(error.code, "max_scanned_samples");
+    }
+}

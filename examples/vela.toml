@@ -73,6 +73,18 @@ max_global_series = 16000
 max_services = 64
 max_memory_bytes = "4 MiB"
 
+# --- Optional views: answers that outlive the records ---
+#
+# Queries use them without naming them. `vela schema` lists what they can answer.
+#
+# [[views]]
+# name = "http"
+# service = "web-*"
+# fields = ["event_name", "attributes.route", "attributes.status"]
+# measures = { "attributes.duration_ms" = [50, 100, 250, 500, 1000, 5000] }
+# step = "1h"
+# max_age = "365d"
+
 # --- Optional signed webhook (disabled unless explicitly configured) ---
 #
 # Delivers accepted error/fatal logs and live rule transitions (Firing and

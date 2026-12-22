@@ -7,6 +7,7 @@ pub(crate) mod crc32c;
 pub(crate) use vela_compute::fold;
 mod identity;
 mod inflate;
+mod query;
 mod read_plan;
 mod segments;
 mod selector;
@@ -479,6 +480,7 @@ pub fn metric_snapshot(
 ) -> Result<(Snapshot, Option<Cost>), Error> {
     snapshot(data_dir, plan, grid, pace, explain, None)
 }
+pub use query::{Answer, metric_explain, metric_query};
 /// As [`metric_snapshot`], but the samples come apart from the snapshot and
 /// by series.
 pub fn metric_series(

@@ -358,18 +358,7 @@ impl JournaldSource {
                         input_lost = true;
                         continue;
                     };
-                    let prio = v
-                        .get("PRIORITY")
-                        .and_then(|x| x.as_str())
-                        .and_then(|s| s.parse::<u8>().ok())
-                        .unwrap_or(6);
-                    let level = match prio {
-                        0..=2 => Severity::Critical,
-                        3 => Severity::Error,
-                        4 => Severity::Warning,
-                        5..=6 => Severity::Info,
-                        _ => Severity::Debug,
-                    };
+                    let level = journald_severity(&v);
                     let msg = journald_message(&v);
                     let (trace_id, span_id) = journald_correlation_ids(&v, &msg);
                     let mut fields = BTreeMap::new();
@@ -552,6 +541,19 @@ fn journald_correlation_ids(v: &serde_json::Value, msg: &str) -> (Option<String>
         }
     }
     (trace_id, span_id)
+}
+
+/// The severity of a journal entry. One without a priority is informational.
+#[must_use]
+pub fn journald_severity(v: &serde_json::Value) -> Severity {
+    let priority = v.get("PRIORITY").and_then(|p| p.as_str()?.parse().ok());
+    match priority.unwrap_or(6_u8) {
+        0..=2 => Severity::Critical,
+        3 => Severity::Error,
+        4 => Severity::Warning,
+        5..=6 => Severity::Info,
+        _ => Severity::Debug,
+    }
 }
 
 #[must_use]

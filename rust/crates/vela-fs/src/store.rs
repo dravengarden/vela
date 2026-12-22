@@ -1286,7 +1286,7 @@ fn compare_text(seg_path: &Path, mut raw: impl Read, prefix_len: u64, sealing: b
 }
 
 /// Stream-validate and summarize the committed prefix of `active-<n>.jsonl` in O(1) RAM (R16#18).
-fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta)> {
+pub(crate) fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta)> {
     let prefix_len = committed_active_prefix_len(path)?;
     let mut builder = SummaryBuilder::new(prefix_len);
     if prefix_len > 0 {

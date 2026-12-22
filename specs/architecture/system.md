@@ -35,7 +35,8 @@ spawn pull from serve or require either process for offline queries.
 Invoke `journalctl` with fixed argv without a shell or mandatory
 `libsystemd`. Bound child lifetime, stdout/stderr, entry bytes, records,
 batch bytes, retry rate and memory. Allow one outstanding group per
-source. Pause on backpressure, reap stalled children and surface cap
+source. Read again at once only while more is known to follow, and otherwise
+after a configured interval. Pause on backpressure, reap stalled children and surface cap
 failures without skipping entries. Forward an entry above the byte cap
 as its trusted metadata with an explicit omission marker instead of its
 message, so a client-controlled message cannot stop acquisition. Exclude pull and serve units by

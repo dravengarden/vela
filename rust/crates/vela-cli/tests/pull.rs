@@ -35,7 +35,7 @@ impl Fixture {
         let dir = std::env::temp_dir().join(format!("pull-{label}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let base = dir.display();
-        fs::write(dir.join("pull.toml"),format!("source='local'\nsocket='{base}/run/sock'\nstate_dir='{base}/state'\njournalctl='{base}/fake'\npull_unit='pull.service'\nserve_unit='serve.service'\nchild_timeout_ms=500")).unwrap();
+        fs::write(dir.join("pull.toml"),format!("source='local'\nsocket='{base}/run/sock'\nstate_dir='{base}/state'\njournalctl='{base}/fake'\npull_unit='pull.service'\nserve_unit='serve.service'\nchild_timeout_ms=500\njournal_interval_ms=20")).unwrap();
         let f = Self(dir);
         f.script(&format!("echo '{ENTRY}'"));
         f
@@ -479,6 +479,17 @@ fn outage_hung_child_caps_and_strict_config() {
     f.script("head -c 9000 /dev/zero >&2");
     f.retries("stderr cap");
     assert!(f.state().contains("Start"));
+    let config = fs::read_to_string(f.0.join("pull.toml")).unwrap();
+    for (interval, valid) in [(9, false), (10, true), (60_000, true), (60_001, false)] {
+        let with = format!("journal_interval_ms={interval}");
+        let config = config.replace("journal_interval_ms=20", &with);
+        assert!(config.contains(&with));
+        fs::write(f.0.join("pull.toml"), config).unwrap();
+        let checked = f.pull(&["check"]).output().unwrap();
+        assert_eq!(checked.status.success(), valid, "{checked:?}");
+    }
+    fs::write(f.0.join("pull.toml"), config).unwrap();
+    assert!(f.pull(&["check"]).output().unwrap().status.success());
     writeln!(
         fs::OpenOptions::new()
             .append(true)
@@ -571,13 +582,13 @@ fn bounded_filtered_prefix_and_pending_gap_need_durable_evidence() {
         .replace('"', "\\\"");
     f.script(&format!(
         r#"case "$*" in
-        *--cursor=64) exit 7 ;;
-        *) i=1; while [ "$i" -le 70 ]; do echo "{filtered}"; i=$((i+1)); done ;;
+        *--cursor=512) exit 7 ;;
+        *) i=1; while [ "$i" -le 520 ]; do echo "{filtered}"; i=$((i+1)); done ;;
     esac"#
     ));
     f.retries("exit status: 7");
     let saved = f.state();
-    assert!(saved.contains("\"cursor\":\"64\""), "{saved}");
+    assert!(saved.contains("\"cursor\":\"512\""), "{saved}");
     f.script("exit 0");
     f.retries("gap pending");
     assert!(f.state().contains("GapPending"));

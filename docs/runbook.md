@@ -104,6 +104,8 @@ serve_unit = "vela.service"
 # Optional absolute executable path, otherwise journalctl on PATH
 # journalctl = "/usr/bin/journalctl"
 child_timeout_ms = 5000
+# How long to wait at the end of the journal before the next read
+# journal_interval_ms = 5000
 ```
 
 ```bash
@@ -118,9 +120,11 @@ maps the unit to `systemd.unit`. Query stored data with
 `vela query --data-dir /var/lib/vela --service journald --json`.
 The read-only journald query source has no checkpoint.
 
-Each invocation of journalctl reads a prefix of up to 64 new entries
+Each invocation of journalctl reads a prefix of up to 512 new entries
 (128 KiB per line, 8 KiB stderr). One OTLP group up to 1 MiB is in
-flight at a time. An entry above 128 KiB, such as a long core dump
+flight at a time. The next invocation follows at once while there is more to
+read, and after `journal_interval_ms` otherwise, since each one opens all files
+of the journal. An entry above 128 KiB, such as a long core dump
 backtrace, is stored with its time and unit, a placeholder body and
 `journal.message_omitted = "oversized"`. While the host journal retains it,
 read the original with

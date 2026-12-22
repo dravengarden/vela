@@ -167,6 +167,11 @@ and 65,536 response bytes. Allow HEAD, `expected_status` and a smaller
 checks use an optional absolute `systemctl` path. Send results only through
 the configured socket.
 
+With a journal `source`, `journal_interval_ms` (default 5000, range
+10..=60000) is the wait after a read that reached the end of the journal, and
+`child_timeout_ms` (default 5000, range 1..=30000) bounds each read. Preflight
+rejects both without a `source`.
+
 Read `[[job]]` with `--jobs` on status or MCP, or `jobs` in an exec policy.
 Match `id` and `service` to `job.id` and `service.name`. Use
 `expected_interval_ms` for lag and `max_stale_ms` for stale success.
@@ -178,6 +183,7 @@ Use `targets.toml` for named targets (`local`, `unix://`, `ssh://`) and groups.
 
 - Verified-by: `check:check-spec`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::outage_hung_child_caps_and_strict_config`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
 

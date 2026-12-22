@@ -77,6 +77,8 @@ struct Config {
     pull_unit: Option<String>,
     serve_unit: Option<String>,
     child_timeout_ms: Option<u64>,
+    /// How long to wait at the end of the journal before the next read.
+    journal_interval_ms: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,6 +98,10 @@ enum State {
 }
 
 impl Config {
+    fn journal_interval(&self) -> Duration {
+        Duration::from_millis(self.journal_interval_ms.unwrap_or(5000))
+    }
+
     fn save(&self, state: &State) -> Result<()> {
         let payload = serde_json::to_vec(&(&self.source, state))?;
         let mut bytes = Sha256::digest(&payload).to_vec();
@@ -184,8 +190,9 @@ impl Config {
                 Ok(step) => {
                     pace.reset();
                     reporter.progress((step != Step::More).then_some(started));
-                    if step == Step::Idle {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    // Each read starts a process that opens every journal file.
+                    if step != Step::More {
+                        tokio::time::sleep(self.journal_interval()).await;
                     }
                     continue;
                 }
@@ -288,8 +295,9 @@ pub fn run(args: Args) -> Result<()> {
         }
         ensure!(
             cfg.pull_unit != cfg.serve_unit
-                && (1..=30000).contains(&cfg.child_timeout_ms.unwrap_or(5000)),
-            "invalid units or child timeout"
+                && (1..=30000).contains(&cfg.child_timeout_ms.unwrap_or(5000))
+                && (10..=60000).contains(&cfg.journal_interval_ms.unwrap_or(5000)),
+            "invalid units, child timeout or journal interval"
         );
     } else {
         ensure!(
@@ -300,7 +308,8 @@ pub fn run(args: Args) -> Result<()> {
             cfg.journalctl.is_none()
                 && cfg.pull_unit.is_none()
                 && cfg.serve_unit.is_none()
-                && cfg.child_timeout_ms.is_none(),
+                && cfg.child_timeout_ms.is_none()
+                && cfg.journal_interval_ms.is_none(),
             "journal fields require source"
         );
     }

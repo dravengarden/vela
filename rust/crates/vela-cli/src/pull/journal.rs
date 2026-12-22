@@ -9,7 +9,7 @@ use tokio::{
 
 const ENTRY: u64 = 128 * 1024;
 const BATCH: usize = 1024 * 1024;
-const RECORDS: usize = 64;
+const RECORDS: usize = 512;
 const FIELDS: &str = "--output-fields=MESSAGE,_BOOT_ID,_SYSTEMD_UNIT";
 const METADATA_FIELDS: &str = "--output-fields=_BOOT_ID,_SYSTEMD_UNIT";
 const OMITTED: &str = "[journal message omitted: entry exceeds the pull size limit]";

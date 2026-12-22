@@ -41,6 +41,9 @@ shares one lockstep version.
 - `vela serve` starts faster with a large store of raw metrics: it compares older
   blocks with their digests instead of decoding every sample, and it does not read
   the whole store again each time retention removes a block.
+- `vela pull` reads the journal every 5 seconds (`journal_interval_ms`) and up to 512
+  entries at a time once it has caught up, instead of starting `journalctl` again
+  after each group.
 - On sealed logs and traces, `vela agg` can read just the fields it needs.
   `vela query` can apply text and field filters before rebuilding matching records.
 - Faster grouping, template decoding and seal verification for logs and traces.

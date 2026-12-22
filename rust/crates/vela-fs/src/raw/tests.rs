@@ -5643,3 +5643,62 @@ fn a_query_over_the_limits_is_answered_in_parts_with_the_same_steps() {
         assert_eq!(error.code, "max_scanned_samples");
     }
 }
+
+/// Parts from before a metric was declared a counter are read as one too.
+#[test]
+fn all_parts_of_a_query_read_a_metric_as_the_same() {
+    use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let d = Temp::new();
+    let mut w = d.writer();
+    let second = 1_000_000_000;
+    let budget = Budget {
+        now_ns: 30_000 * second,
+        ..B
+    };
+    for (range, counter) in [(1..=9000, false), (9001..=18_000, true)] {
+        let rows = range.map(|i| {
+            let mut s = sample(i * second, V::Int(i.cast_signed()));
+            Arc::make_mut(&mut s.series).kind = if counter {
+                Kind::Sum {
+                    temporality: Temporality::Cumulative,
+                    monotonic: true,
+                }
+            } else {
+                Kind::Gauge
+            };
+            Ok(s)
+        });
+        w.append(rows, [], budget).unwrap();
+        w.compact(budget).unwrap();
+    }
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
+    let grid = Grid {
+        from_ms: 1_000_000,
+        to_ms: 18_000_000,
+        step_ms: 70_000,
+    };
+    let ask = |max_scanned_samples| {
+        let mut plan: MetricPlanV1 = serde_json::from_str(
+            r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}],"window_ms":60000},{"op":"rate","args":[0]}]}"#,
+        )
+        .unwrap();
+        plan.limits.max_scanned_samples = max_scanned_samples;
+        let plan = plan.check().unwrap();
+        let (_, _, parts) = metric_explain(&d.0, &plan, grid, &pace).unwrap();
+        let Answer::Steps(out) = metric_query(&d.0, &plan, grid, &pace).unwrap() else {
+            panic!("no store");
+        };
+        (parts, serde_json::to_value(&out.steps).unwrap())
+    };
+    let (parts, whole) = ask(1_000_000);
+    assert_eq!(parts, 1);
+    let steps = whole.as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .all(|s| s["rows"].as_array().unwrap().len() == 1)
+    );
+    let (parts, cut) = ask(11_000);
+    assert!(parts > 1);
+    assert_eq!(cut, whole);
+}

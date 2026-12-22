@@ -362,7 +362,7 @@ impl Checked {
             _ => self.patterns[&(i, j)].is_match(v) == (m.op == "=~"),
         }
     }
-    fn infer(&self, catalog: &BTreeMap<usize, (Kind, String)>) -> Result<Vec<MetricType>> {
+    fn infer(&self, catalog: &BTreeMap<usize, data::Declared>) -> Result<Vec<MetricType>> {
         use Element::{Histogram, Number, Unknown};
         use Shape::{InstantVector as I, RangeVector as R, Scalar};
         let mut types: Vec<MetricType> = vec![];
@@ -388,12 +388,14 @@ impl Checked {
                 }
                 t.element = n.kind.map_or(Unknown, element);
                 t.unit.clone_from(&n.unit);
-                if let Some((k, u)) = catalog.get(&i) {
-                    if n.kind.is_some_and(|x| x != *k) || n.unit.as_ref().is_some_and(|x| x != u) {
+                if let Some(data::Declared { kind, unit }) = catalog.get(&i) {
+                    if n.kind.is_some_and(|x| x != *kind)
+                        || n.unit.as_ref().is_some_and(|x| **x != **unit)
+                    {
                         return Err(bad());
                     }
-                    t.element = element(*k);
-                    t.unit = Some(u.clone());
+                    t.element = element(*kind);
+                    t.unit = Some(unit.to_string());
                 }
             } else if matches!(op, "literal" | "time") {
                 t.shape = Scalar;

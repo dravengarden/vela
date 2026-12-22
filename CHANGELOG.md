@@ -166,6 +166,8 @@ shares one lockstep version.
 
 ### Fixed
 
+- A metric whose exporter begins to declare its type or unit can be queried across
+  that moment. Such queries failed with `METRIC_IDENTITY` or `METRIC_TYPE`.
 - `vela pull` keeps the priority of journal entries as their severity. All were `info`.
 - After a seal, a metric request was charged the labels of each series for each of
   its rows. With many rows for few series, the write-ahead log was sealed several

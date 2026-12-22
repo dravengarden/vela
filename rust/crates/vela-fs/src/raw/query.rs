@@ -88,10 +88,15 @@ pub fn metric_query(
     let mut parts = Parts::new(grid);
     let mut all: Option<Output> = None;
     let mut values = 0_u64;
+    // What the metrics are said to be at the end, for parts from before that.
+    let mut last: Option<Dataset> = None;
     // Each step has at least one.
     check_answer(parts.steps, limits.max_evaluation_steps)?;
     while let Some(part) = parts.part() {
-        let result = one(data_dir, plan, part, pace);
+        if last.is_none() && part.to_ms < grid.to_ms {
+            last = Some(at_end(data_dir, plan, grid, pace));
+        }
+        let result = one(data_dir, plan, part, pace, last.as_ref());
         let out = match result {
             Ok(Part::Unavailable(snapshot)) => match all {
                 None => return Ok(Answer::Unavailable(snapshot)),
@@ -185,13 +190,43 @@ enum Part {
     Exhausted(Output),
     Unavailable(Snapshot),
 }
-fn one(data_dir: &Path, plan: &Checked, grid: Grid, pace: &Pacer) -> Result<Part, Error> {
+/// The last step of a grid. If it cannot be read, a part will tell why.
+fn at_end(data_dir: &Path, plan: &Checked, grid: Grid, pace: &Pacer) -> Dataset {
+    let from_ms = grid.to_ms;
+    let mut data = Dataset::default();
+    if let Ok((_, series, _)) = metric_series(data_dir, plan, Grid { from_ms, ..grid }, pace, false)
+    {
+        let _ = data.load_series(plan, series, pace);
+    }
+    data
+}
+fn one(
+    data_dir: &Path,
+    plan: &Checked,
+    grid: Grid,
+    pace: &Pacer,
+    last: Option<&Dataset>,
+) -> Result<Part, Error> {
     let (snapshot, series, _) = metric_series(data_dir, plan, grid, pace, false)?;
     if snapshot.coverage == Coverage::Unavailable {
         return Ok(Part::Unavailable(snapshot));
     }
     let mut data: Dataset = snapshot.evidence();
-    data.load_series(plan, series, pace)?;
+    if let Some(last) = last {
+        data.declared_as(last);
+    }
+    if let Err(e) = data.load_series(plan, series, pace) {
+        // The series that did not fit can say what the metrics are.
+        return Err(if data.exhausted && last.is_none() {
+            error(
+                "max_intermediate_bytes",
+                e.span,
+                "narrow selector or shorten the window",
+            )
+        } else {
+            e
+        });
+    }
     let exhausted = data.exhausted;
     let out = plan.run(grid, &data, pace)?;
     Ok(if exhausted {

@@ -2,7 +2,7 @@ use serde_json::json;
 use std::sync::Arc;
 use vela_compute::{
     Limits, Pacer,
-    metric::{Dataset, Grid, MetricPlanV1, Output, Result},
+    metric::{Dataset, Grid, MetricPlanV1, Numbers, Output, Reading, Result, SeriesData},
 };
 use vela_core::{
     Coverage, ExpHistogram, ExplicitHistogram,
@@ -806,6 +806,77 @@ fn loading_does_not_depend_on_shared_series() {
         .load(&c, clash, &pace())
         .expect_err("collision");
     assert_eq!(error.code, "METRIC_IDENTITY");
+}
+/// An exporter that begins to declare a type or a unit reports the same series.
+#[test]
+fn a_metric_that_is_declared_later_stays_one_series() {
+    let row = |name: &str, t: u64, kind: Kind, unit: &str| {
+        let mut s = point(name, "a", t, t.cast_signed() * 2);
+        let series = Arc::make_mut(&mut s.series);
+        series.kind = kind;
+        series.unit = unit.into();
+        s
+    };
+    let load = |expr: &str, rows: Vec<Sample>, columns: bool| {
+        let c = compile(expr).unwrap();
+        let pace = Pacer::new(Limits::default().resolve().unwrap(), false);
+        let mut data = Dataset::default();
+        if columns {
+            let mut all: Vec<Numbers> = vec![];
+            for s in rows {
+                let i = all.iter().position(|n| n.series == s.series);
+                let i = i.unwrap_or_else(|| {
+                    all.push(Numbers::new(Arc::clone(&s.series), 0));
+                    all.len() - 1
+                });
+                all[i].push(s.event_ns, s.start_ns, Reading::of(&s.value).unwrap());
+            }
+            let all = all.into_iter().map(SeriesData::Numbers).collect();
+            data.load_series(&c, all, &pace)?;
+        } else {
+            data.load(&c, rows, &pace)?;
+        }
+        let grid = Grid {
+            from_ms: 20_000,
+            to_ms: 20_000,
+            step_ms: 1,
+        };
+        c.run(grid, &data, &pace)
+    };
+    for columns in [false, true] {
+        let rows = |old: Kind, new: Kind, unit: &str| -> Vec<_> {
+            (1..=20)
+                .map(|t| {
+                    if t <= 10 {
+                        row("m", t, old, "")
+                    } else {
+                        row("m", t, new, unit)
+                    }
+                })
+                .collect()
+        };
+        let whole = load("increase(m[19s])", rows(COUNTER, COUNTER, ""), columns).unwrap();
+        assert_eq!(whole.steps[0].rows.len(), 1);
+        for (old, new, unit) in [(Kind::Gauge, COUNTER, "s"), (COUNTER, Kind::Gauge, "")] {
+            let mut rows = rows(old, new, unit);
+            for _ in 0..2 {
+                let out = load("increase(m[19s])", rows.clone(), columns).unwrap();
+                assert_eq!(json!(out.steps), json!(whole.steps));
+                // The order of the declarations does not matter.
+                rows.rotate_left(10);
+            }
+            // Another metric is not what this one is.
+            rows.push(row("n", 20, Kind::Gauge, unit));
+            let error = load(r#"{__name__=~"m|n"}"#, rows, columns).unwrap_err();
+            assert_eq!(error.code, "METRIC_TYPE");
+        }
+        let delta = Kind::Sum {
+            temporality: Temporality::Delta,
+            monotonic: true,
+        };
+        let error = load("m", rows(COUNTER, delta, ""), columns).unwrap_err();
+        assert_eq!(error.code, "METRIC_IDENTITY");
+    }
 }
 #[test]
 fn answers_do_not_depend_on_the_number_of_threads() {

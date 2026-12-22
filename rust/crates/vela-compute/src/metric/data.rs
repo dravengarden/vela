@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use vela_core::{
     Coverage, ExplicitHistogram,
-    raw::{Kind, Sample, SampleValue as V},
+    raw::{Kind, Sample, SampleValue as V, Temporality},
 };
 
 /// A value that is not a distribution.
@@ -263,6 +263,43 @@ impl SeriesData {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Keep the last one of the samples at the same time.
+    fn unique(&mut self) {
+        match self {
+            Self::Samples(_) => {}
+            Self::Numbers(n) => {
+                if let Some(places) = distinct(&n.at_ns) {
+                    n.pick(&places);
+                }
+            }
+            Self::Distributions(d) => {
+                if let Some(places) = distinct(&d.at_ns) {
+                    d.pick(&places);
+                }
+            }
+        }
+    }
+    /// Order samples of several declarations of one series.
+    fn settle(&mut self) {
+        match self {
+            Self::Samples(s) => {
+                s.sort_by_key(|s| s.event_ns);
+                *s = std::mem::take(s).into_iter().fold(vec![], |mut all, s| {
+                    if all
+                        .last()
+                        .is_some_and(|x: &Sample| x.event_ns == s.event_ns)
+                    {
+                        all.pop();
+                    }
+                    all.push(s);
+                    all
+                });
+            }
+            Self::Numbers(n) => n.sort(),
+            Self::Distributions(d) => d.sort(),
+        }
+        self.unique();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -386,6 +423,54 @@ fn evidence(s: &Series) -> bool {
     s.name.as_ref() == "up" || s.name.starts_with("scrape_")
 }
 
+fn incompatible(c: &Checked, node: usize) -> super::Error {
+    error(
+        "METRIC_TYPE",
+        c.plan.nodes[node].span,
+        "select one compatible kind, unit and temporality",
+    )
+}
+
+/// What the samples of a metric are said to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Declared {
+    pub(super) kind: Kind,
+    pub(super) unit: Arc<str>,
+}
+impl Declared {
+    fn of(s: &Series) -> Self {
+        Self {
+            kind: s.kind,
+            unit: Arc::clone(&s.unit),
+        }
+    }
+    /// What both say about the same samples, if they can. An exporter that begins
+    /// to declare a type or a unit still reports the same numbers: a gauge can be
+    /// a cumulative counter that was not declared, and no unit can be any.
+    fn and(&self, other: &Self) -> Option<Self> {
+        let kind = match (self.kind, other.kind) {
+            (a, b) if a == b => a,
+            (Kind::Gauge, x @ CUMULATIVE) | (x @ CUMULATIVE, Kind::Gauge) => x,
+            _ => return None,
+        };
+        let unit = match (&self.unit, &other.unit) {
+            (a, b) if a == b || b.is_empty() => a,
+            (a, b) if a.is_empty() => b,
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            unit: Arc::clone(unit),
+        })
+    }
+}
+const CUMULATIVE: Kind = Kind::Sum {
+    temporality: Temporality::Cumulative,
+    monotonic: true,
+};
+/// Of the metrics by name that each node selects.
+type Catalog = BTreeMap<usize, BTreeMap<Arc<str>, Declared>>;
+
 fn collision() -> super::Error {
     error(
         "METRIC_IDENTITY",
@@ -405,12 +490,27 @@ struct Load<'a> {
     /// The series of the last sample.
     current: (*const Series, usize),
     slots: Slots,
-    catalog: BTreeMap<usize, (Kind, String)>,
+    catalog: Catalog,
+    /// Slots with samples of a series that was declared again.
+    again: BTreeSet<usize>,
     samples: u64,
     buckets: u64,
     bytes: usize,
 }
 impl Load<'_> {
+    /// Note what a series that a node selects is said to be. Nothing if that
+    /// contradicts what is known about the metric.
+    fn declare(&mut self, node: usize, s: &Series) -> Option<()> {
+        if !self.diagnostic {
+            let metrics = self.catalog.entry(node).or_default();
+            let mut declared = Declared::of(s);
+            if let Some(old) = metrics.get(&s.name) {
+                declared = old.and(&declared)?;
+            }
+            metrics.insert(Arc::clone(&s.name), declared);
+        }
+        Some(())
+    }
     /// Samples of one series share it, so its labels are projected once.
     fn identity(&mut self, s: &Arc<Series>) -> &mut Known {
         let series = Arc::as_ptr(s);
@@ -460,6 +560,8 @@ pub struct Dataset {
     pub(super) columns: Map<Set, SeriesData>,
     pub(super) index: BTreeMap<usize, Vec<Set>>,
     pub(super) regex_work: u64,
+    /// What the selected metrics are said to be.
+    declared: Catalog,
     pub(super) retained_bytes: u64,
 }
 impl Dataset {
@@ -480,6 +582,12 @@ impl Dataset {
                     && l.get("target_id")
                         .is_some_and(|id| self.targets.contains_key(id))
             })
+    }
+
+    /// Read samples as metrics of what `other` found them to be, so that the
+    /// type of a query does not depend on the range that is loaded.
+    pub fn declared_as(&mut self, other: &Self) {
+        self.declared.clone_from(&other.declared);
     }
 
     /// The samples of each series must be ordered by (event time, committed
@@ -577,12 +685,16 @@ impl Dataset {
             identities: vec![],
             current: (std::ptr::null(), 0),
             slots: Slots::default(),
-            catalog: BTreeMap::new(),
+            catalog: self.declared.clone(),
+            again: BTreeSet::new(),
             samples: 0,
             buckets: 0,
             bytes: 0,
         };
         let result = rows(self, &mut load);
+        for &slot in &load.again {
+            load.slots.all[slot].1.settle();
+        }
         let columns = load
             .slots
             .all
@@ -599,7 +711,17 @@ impl Dataset {
         result?;
         self.retained_bytes = load.bytes as u64;
         self.finish_ticks();
-        c.infer(&load.catalog)
+        self.declared = load.catalog;
+        let mut types = BTreeMap::new();
+        for (&i, metrics) in &self.declared {
+            let mut all = metrics.values();
+            let Some(one) = all.next() else { continue };
+            if all.any(|other| other != one) {
+                return Err(incompatible(c, i));
+            }
+            types.insert(i, one.clone());
+        }
+        c.infer(&types)
     }
     /// Takes all samples of a series at once, or returns them if they have to
     /// be looked at one by one.
@@ -682,23 +804,22 @@ impl Dataset {
         }
         if let Some(slot) = load.identity(&series).slot {
             let points = &mut load.slots.all[slot].1;
-            if !points.is_empty() {
+            if points.is_empty() {
+                columns.unique();
+                *points = columns;
+                return Ok(true);
+            }
+            let (SeriesData::Numbers(old), SeriesData::Numbers(new)) = (points, columns) else {
+                return Err(collision());
+            };
+            if Declared::of(&old.series)
+                .and(&Declared::of(&new.series))
+                .is_none()
+            {
                 return Err(collision());
             }
-            match &mut columns {
-                SeriesData::Samples(_) => {}
-                SeriesData::Numbers(n) => {
-                    if let Some(places) = distinct(&n.at_ns) {
-                        n.pick(&places);
-                    }
-                }
-                SeriesData::Distributions(d) => {
-                    if let Some(places) = distinct(&d.at_ns) {
-                        d.pick(&places);
-                    }
-                }
-            }
-            *points = columns;
+            old.extend(&new);
+            load.again.insert(slot);
         }
         Ok(true)
     }
@@ -737,7 +858,11 @@ impl Dataset {
         };
         if let Some(last) = points.last() {
             if !Arc::ptr_eq(&last.series, &s.series) && last.series != s.series {
-                return Err(collision());
+                let both = Declared::of(&last.series).and(&Declared::of(&s.series));
+                if both.is_none() {
+                    return Err(collision());
+                }
+                load.again.insert(slot);
             }
             if last.event_ns == s.event_ns {
                 points.pop();
@@ -767,6 +892,13 @@ impl Dataset {
         {
             slot = Some(load.slots.add(l, columns));
         }
+        if slot.is_some() {
+            for (i, n) in c.plan.nodes.iter().enumerate() {
+                if n.op == "select" && c.matches(i, &l) {
+                    load.declare(i, s).ok_or_else(collision)?;
+                }
+            }
+        }
         if slot.is_none() {
             let mut selectors = vec![];
             for (i, n) in c
@@ -787,19 +919,7 @@ impl Dataset {
                     break;
                 }
                 if c.matches(i, &l) {
-                    let meta = (s.kind, s.unit.to_string());
-                    if !load.diagnostic
-                        && load
-                            .catalog
-                            .insert(i, meta.clone())
-                            .is_some_and(|old| old != meta)
-                    {
-                        return Err(error(
-                            "METRIC_TYPE",
-                            n.span,
-                            "select one compatible kind, unit and temporality",
-                        ));
-                    }
+                    load.declare(i, s).ok_or_else(|| incompatible(c, i))?;
                     load.bytes = load.bytes.saturating_add(size);
                     if load.bytes > load.max_bytes {
                         self.exhausted = true;

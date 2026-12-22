@@ -118,3 +118,16 @@ or if the answer has more values than `max_output_samples` or than fit in memory
 `--explain` gives the number of parts and the cost of the most expensive one.
 
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::a_query_over_the_limits_is_answered_in_parts_with_the_same_steps`
+
+### req-mt4d8k: Metrics that are declared later
+
+An exporter that begins to declare a type or a unit still reports the same
+numbers. Read samples of one name and equal labels as one series if they are a
+gauge in one place and a cumulative counter in another, or have no unit in one
+place: it is a counter, and has the unit, for the whole query and in all of its parts.
+Refuse everything else that contradicts itself, such as two units, delta and cumulative
+sums, or different metrics of different types under one selector. A range from
+before the declaration alone is what it was declared to be then.
+
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::a_metric_that_is_declared_later_stays_one_series`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::all_parts_of_a_query_read_a_metric_as_the_same`

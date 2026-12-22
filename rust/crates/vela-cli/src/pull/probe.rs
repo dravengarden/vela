@@ -268,7 +268,11 @@ impl Probe {
                 metrics.push(gauge("vela_probe_cert_expiry_seconds", seconds as f64));
             }
             let body=serde_json::to_vec(&json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":self.service.as_deref().unwrap_or("vela-probe")}}]},"scopeMetrics":[{"scope":{"name":"vela.pull"},"metrics":metrics}]}]})).unwrap();
-            if delivery.submit(cfg, &body).await.is_err() {
+            let mut delivered = delivery.submit(cfg, &body).await;
+            if delivered.is_ok() {
+                delivered = delivery.sync(cfg).await;
+            }
+            if delivered.is_err() {
                 eprintln!("probe {} delivery failed", self.id);
             }
             tokio::time::sleep(

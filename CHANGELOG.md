@@ -44,6 +44,9 @@ shares one lockstep version.
 - `vela pull` reads the journal every 5 seconds (`journal_interval_ms`) and up to 512
   entries at a time once it has caught up, instead of starting `journalctl` again
   after each group.
+- `vela pull` waits for sync once for each Prometheus scrape instead of after every
+  batch. A target with some thousands of samples took longer to deliver than its
+  interval, so that two of three scrapes were skipped.
 - On sealed logs and traces, `vela agg` can read just the fields it needs.
   `vela query` can apply text and field filters before rebuilding matching records.
 - Faster grouping, template decoding and seal verification for logs and traces.

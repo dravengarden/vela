@@ -145,12 +145,15 @@ target. Count skipped ticks durably without catch-up bursts.
 GET configured `/metrics` endpoints as Prometheus text or OpenMetrics.
 POST standard OTLP/HTTP `/v1/metrics` to serve over the delegated socket
 only. Split within ingress limits, including the 10,000-item ceiling.
-Never retry partial or ambiguous batches wholesale. Persist bounded
+Send the batches of a scrape in order, each once the last is accepted, and
+wait for sync once, after the completion marker: sync covers a prefix, so it
+proves them all. Never retry partial or ambiguous batches wholesale. Persist bounded
 pending gap evidence across outages and restarts for later delivery.
 Defer pull `command`. Its only future role is bounded OpenMetrics stdout
 transport through this parser. Read-only query sources remain independent.
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::prometheus_preflight`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::scrape_caps_deadline_and_recovery`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::a_scrape_in_many_batches_waits_for_sync_once`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::interrupted_split_and_socket_outage_persist_gaps_without_replay`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::hung_target_does_not_block_other_targets_or_journal`
 

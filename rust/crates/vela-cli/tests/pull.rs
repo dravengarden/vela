@@ -825,14 +825,6 @@ fn metric_retry_after_then_partial_does_not_commit_membership() {
         "{}",
     );
     assert!(start.elapsed() >= Duration::from_secs(1));
-    for seq in [9, 10] {
-        reply(
-            receive(&l, "GET /stats"),
-            200,
-            "",
-            &json!({"storage":{"raw_synced_through":{"epoch":epoch,"sequence":seq}}}).to_string(),
-        );
-    }
     reply(
         receive(&l, post),
         200,
@@ -846,6 +838,50 @@ fn metric_retry_after_then_partial_does_not_commit_membership() {
     let state: Value = serde_json::from_slice(&data[32..]).unwrap();
     assert_eq!(state[1]["members"], json!([]));
     assert!(state[1]["missed"].as_u64().unwrap() >= 3);
+}
+
+#[test]
+fn a_scrape_in_many_batches_waits_for_sync_once() {
+    let f = Fixture::new("one-sync");
+    let http = f.target("");
+    let l = f.listener();
+    let _pull = Running(f.pull(&[]).spawn().unwrap());
+    let body: Vec<_> = (0..500).map(|i| format!("load{{i=\"{i}\"}} 1")).collect();
+    expose(&http, &(body.join("\n") + "\n"));
+    let epoch = EPOCH.repeat(2);
+    let mut last = 0;
+    loop {
+        // `request` fails if anything but the next batch arrives.
+        let (s, bytes) = request(&l, "POST /v1/metrics");
+        last += 1;
+        let receipt = format!("Vela-Metric-Position: {epoch}:{last}\r\n");
+        reply(s, 200, &receipt, "{}");
+        if String::from_utf8(bytes)
+            .unwrap()
+            .contains("scrape_complete")
+        {
+            break;
+        }
+    }
+    assert!(last > 3, "{last}");
+    let members = || {
+        let data = fs::read(f.0.join("state/prometheus-test")).unwrap();
+        let state: Value = serde_json::from_slice(&data[32..]).unwrap();
+        state[1]["members"].as_array().unwrap().len()
+    };
+    for sequence in [last - 1, last] {
+        let s = receive(&l, "GET /stats");
+        assert_eq!(members(), 0);
+        let synced = json!({"raw_synced_through":{"epoch":epoch,"sequence":sequence}});
+        reply(s, 200, "", &json!({"storage":synced}).to_string());
+    }
+    for _ in 0..200 {
+        if members() == 500 {
+            return;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    panic!("the scrape was not committed");
 }
 
 #[test]
@@ -875,13 +911,6 @@ fn interrupted_split_and_socket_outage_persist_gaps_without_replay() {
             200,
             &format!("Vela-Metric-Position: {epoch}:{sequence}\r\n"),
             "{}",
-        );
-        reply(
-            receive(&l, "GET /stats"),
-            200,
-            "",
-            &json!({"storage":{"raw_synced_through":{"epoch":epoch,"sequence":sequence}}})
-                .to_string(),
         );
     }
     let (pending, bytes) = request(&l, post);

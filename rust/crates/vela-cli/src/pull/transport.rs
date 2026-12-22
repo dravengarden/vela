@@ -171,69 +171,94 @@ pub(super) async fn submit(cfg: &Config, records: Vec<Value>) -> Result<(), Fail
         "scopeLogs":[{"scope":{"name":"vela.pull"},"logRecords":records}]
     }]}))
     .map_err(|e| Failure::undelivered(e.into()))?;
-    deliver(cfg, &body, None).await
+    let receipt = deliver(cfg, Delivery::Post(&body, false)).await?;
+    deliver(cfg, Delivery::Sync(receipt)).await.map(drop)
 }
 
+/// Batches in the order of the collector's log. Its sync covers a prefix, so
+/// waiting for the last one proves that all of them are durable.
 #[derive(Default)]
 pub(super) struct Metrics(Option<Position>);
 
 impl Metrics {
+    /// Submit a batch, and wait until the collector accepts it.
     pub async fn submit(&mut self, cfg: &Config, body: &[u8]) -> Result<()> {
-        deliver(cfg, body, Some(self)).await.map_err(|f| f.error)
+        let receipt = deliver(cfg, Delivery::Post(body, true)).await;
+        let Receipt::Metric(pos) = receipt.map_err(|f| f.error)? else {
+            bail!("wrong receipt type")
+        };
+        ensure!(
+            self.0
+                .as_ref()
+                .is_none_or(|p| pos.covers(p) && pos.sequence > p.sequence),
+            "collector epoch changed or receipt regressed"
+        );
+        self.0 = Some(pos);
+        Ok(())
+    }
+
+    /// Wait until all batches are durable.
+    pub async fn sync(&self, cfg: &Config) -> Result<()> {
+        let Some(pos) = self.0.clone() else {
+            return Ok(());
+        };
+        let receipt = Delivery::Sync(Receipt::Metric(pos));
+        deliver(cfg, receipt).await.map(drop).map_err(|f| f.error)
     }
 }
 
-async fn deliver(cfg: &Config, body: &[u8], metrics: Option<&mut Metrics>) -> Result<(), Failure> {
-    let mut class = Class::Undelivered;
+enum Delivery<'a> {
+    /// Send this body, which has metrics or logs, until it is accepted.
+    Post(&'a [u8], bool),
+    /// Wait until what has this receipt is durable.
+    Sync(Receipt),
+}
+
+async fn deliver(cfg: &Config, delivery: Delivery<'_>) -> Result<Receipt, Failure> {
+    let (body, metrics, receipt) = match delivery {
+        Delivery::Post(body, metrics) => (Some(body), metrics, None),
+        Delivery::Sync(receipt) => (None, matches!(receipt, Receipt::Metric(_)), Some(receipt)),
+    };
+    // What was accepted may be stored, whatever happens while waiting for sync.
+    let mut class = if receipt.is_some() {
+        Class::Uncertain
+    } else {
+        Class::Undelivered
+    };
     let mut retry_after = Duration::ZERO;
     let result = timeout(Duration::from_secs(15), async {
-        ensure!(body.len() <= 1_048_576, "OTLP batch byte cap");
-        let mut receipt = None;
+        ensure!(
+            body.is_none_or(|b| b.len() <= 1_048_576),
+            "OTLP batch byte cap"
+        );
         let mut delay = Duration::from_millis(50);
         for _ in 0..24 {
-            let payload = receipt.is_none().then_some(body);
-            let response = request(cfg, payload, metrics.is_some(), &mut class).await?;
-            let wait = match response {
+            let wait = match request(cfg, body, metrics, &mut class).await? {
                 Response::Retry(after) => {
-                    if receipt.is_none() {
+                    if body.is_some() {
                         class = Class::Undelivered;
                     }
                     retry_after = after;
                     delay.max(after)
                 }
-                Response::Accepted(pos) => {
-                    receipt = Some(pos);
-                    delay = Duration::from_millis(50);
-                    continue;
-                }
+                Response::Accepted(receipt) => return Ok(receipt),
                 Response::Stats(positions) => {
-                    match receipt.as_ref().context("missing receipt")? {
+                    let durable = match receipt.as_ref().context("missing receipt")? {
                         Receipt::Metric(pos) => {
-                            if positions.raw_synced_through.is_some_and(|w| w.covers(pos)) {
-                                let batch = metrics.context("missing metric session")?;
-                                ensure!(
-                                    batch
-                                        .0
-                                        .as_ref()
-                                        .is_none_or(|p| pos.covers(p) && pos.sequence > p.sequence),
-                                    "collector epoch changed or receipt regressed"
-                                );
-                                batch.0 = Some(pos.clone());
-                                return Ok(());
-                            }
+                            positions.raw_synced_through.is_some_and(|w| w.covers(pos))
                         }
                         Receipt::Log(pos) => {
                             let mut stream = positions
                                 .synced_through
                                 .iter()
                                 .filter(|p| p.stream == pos.stream);
-                            if let Some(watermark) = stream.next() {
-                                ensure!(stream.next().is_none(), "ambiguous stream watermark");
-                                if watermark.covers(pos) {
-                                    return Ok(());
-                                }
-                            }
+                            let watermark = stream.next();
+                            ensure!(stream.next().is_none(), "ambiguous stream watermark");
+                            watermark.is_some_and(|w| w.covers(pos))
                         }
+                    };
+                    if durable {
+                        return receipt.context("missing receipt");
                     }
                     delay
                 }

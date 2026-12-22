@@ -382,7 +382,10 @@ impl Target {
             &mut delivery,
             std::iter::once(gauge("scrape_complete", u64::from(run.success))),
         )
-        .await
+        .await?;
+        // Once for the whole scrape: the collector syncs at an interval, and a
+        // wait for each batch would take longer than the scrape interval.
+        delivery.sync(cfg).await
     }
 }
 

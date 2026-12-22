@@ -1,7 +1,7 @@
 ---
 type: adr
 status: accepted
-description: Set the principles that decide design questions, AI first, an API apart from its implementation, and storage that changes only for large gains.
+description: Set the principles that decide design questions, freeing AI to analyse, an API apart from its implementation, and storage that changes only for large gains.
 ---
 
 # ADR 0011 — Core principles
@@ -20,7 +20,29 @@ built.
 
 ## Decision
 
-Apply these in order. An earlier principle wins over a later one.
+Vela exists to let an AI analyse as far as it is able to. Do not design for
+the habits of human software: fixed dashboards, a short list of approved
+metrics, one question at a time, or summaries because raw detail tires a
+reader. An agent can write a program, test a hundred hypotheses, read a whole
+trajectory and invent a method nobody planned. The tool must not be what stops
+it.
+
+- Give the agent building blocks and full access to the evidence. Do not decide
+  in advance which analyses are worth making.
+- When the plan cannot express an analysis, let the agent take the data to
+  its own code and bring results back as data that can be queried again.
+- An agent may define fields, measures, views and annotations by itself, and
+  improve them. That needs no release of Vela.
+- Report weak evidence, such as a small sample, together with the answer. Do
+  not withhold the answer or prescribe a conclusion.
+- Limits protect the host. An agent can see them and raise them for one
+  question, up to what the operator allows. They are not opinions about what
+  a reasonable question is.
+- Do not take a convention over because other systems have it. Keep it when a
+  test with agents shows that it helps.
+
+The principles below serve this purpose. Apply them in order. An earlier one
+wins over a later one.
 
 ### 1. Answers an agent can rely on
 

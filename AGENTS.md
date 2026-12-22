@@ -37,7 +37,8 @@ Operating rules for coding agents and humans working in this repository.
 ## Core principles
 
 [ADR 0011](specs/decisions/adr-0011-core-principles.md) decides design
-questions, in this order:
+questions. Vela exists to let an AI analyse as far as it is able to. Do not
+carry over limits from software designed for humans. In this order:
 
 1. **Answers an agent can rely on.** Judge query features by how often an agent
    gets a correct answer. The query layer may be complex inside.

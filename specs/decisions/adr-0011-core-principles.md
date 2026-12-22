@@ -27,6 +27,11 @@ reader. An agent can write a program, test a hundred hypotheses, read a whole
 trajectory and invent a method nobody planned. The tool must not be what stops
 it.
 
+- The AI is the first user, always. When what suits an agent and what suits a
+  human reader conflict, in the API, the output, the documentation or the order
+  of work, choose the agent. A view for humans is built on the same API and
+  never shapes it. This is about whom Vela is designed for. The operator still
+  decides what an agent may access and change.
 - Give the agent building blocks and full access to the evidence. Do not decide
   in advance which analyses are worth making.
 - When the plan cannot express an analysis, let the agent take the data to

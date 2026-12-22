@@ -4560,7 +4560,7 @@ impl StreamManager {
     }
 
     /// Scan the store for the [`StorageStats`] values that have no in-memory source.
-    /// Verifies every segment payload, so the cost grows with the retained bytes.
+    /// Reads the ends of a segment once, and again when the file changes.
     #[must_use]
     pub(crate) fn scan_disk_stats(&self) -> DiskStats {
         DiskStats {
@@ -5479,8 +5479,7 @@ fn oldest_record_ms_in_dir(data_dir: &Path) -> Option<u64> {
         };
         for entry in entries.flatten() {
             if entry.path().is_dir()
-                && let Ok(st) = vela_fs::stats_dir(entry.path())
-                && let Some(o) = st.health.oldest_ts_ms
+                && let Some(o) = vela_fs::oldest_ts_ms(&entry.path())
             {
                 oldest = Some(oldest.map_or(o, |cur| cur.min(o)));
             }

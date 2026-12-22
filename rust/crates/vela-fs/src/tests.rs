@@ -3968,6 +3968,41 @@ fn rows_lines(rows: impl IntoIterator<Item = Row>) -> Vec<String> {
 }
 
 #[test]
+fn health_reads_an_unchanged_segment_once() {
+    let tmp = TempDir::new("health-once");
+    let dir = &tmp.0;
+    sealed(dir, 1, &rows_lines((0..50).map(|i| rec(i, T0))));
+    sealed(dir, 2, &rows_lines((0..50).map(|i| rec(i, T0 + 1000))));
+    let checks = || {
+        let before = TRUST_CHECKS.get();
+        let health = dir_health(dir).unwrap();
+        (health, TRUST_CHECKS.get() - before)
+    };
+    let (first, read) = checks();
+    assert_eq!((first.store_errors, read), (0, 2));
+    let (again, read) = checks();
+    assert_eq!(read, 0);
+    assert_eq!(
+        (again.oldest_ts_ms, again.newest_ts_ms, again.store_errors),
+        (first.oldest_ts_ms, first.newest_ts_ms, 0)
+    );
+    assert_eq!(oldest_ts_ms(dir), first.oldest_ts_ms);
+
+    // A damaged one is found, and reported each time.
+    let seg = dir.join(col_name(1));
+    let mut bytes = fs::read(&seg).unwrap();
+    let end = bytes.len() - 5;
+    bytes[end] ^= 0xff;
+    fs::write(&seg, &bytes).unwrap();
+    for _ in 0..2 {
+        let (damaged, read) = checks();
+        assert_eq!(read, 1);
+        assert!(damaged.store_errors > 0);
+        assert_eq!(damaged.oldest_ts_ms, again.newest_ts_ms.map(|_| T0 + 1000));
+    }
+}
+
+#[test]
 fn trust_reads_only_the_seal_trailer() {
     let tmp = TempDir::new("seal-trust");
     let dir = &tmp.0;

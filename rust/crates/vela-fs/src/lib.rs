@@ -324,6 +324,8 @@ impl SegmentMeta {
     /// which costs one read of its ends.
     #[must_use]
     pub(crate) fn trust_for(&self, seg_path: &Path) -> MetaTrust {
+        #[cfg(test)]
+        TRUST_CHECKS.set(TRUST_CHECKS.get() + 1);
         if self.meta_checksum == Some(self.compute_meta_checksum())
             && self.columns_of(seg_path).is_some()
         {
@@ -1201,6 +1203,19 @@ fn scan_untrusted_segment_stats(path: &Path) -> Option<ScannedSegmentStats> {
     Some(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`SegmentMeta::trust_for`] read a segment.
+    pub(crate) static TRUST_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The time of the oldest readable record of a stream. Reads a segment only if
+/// it is new or has changed since this process last read it.
+#[must_use]
+pub fn oldest_ts_ms(dir: &Path) -> Option<u64> {
+    dir_health(dir).ok()?.oldest_ts_ms
+}
+
 pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
     let listing = layout::list_files(dir)?;
     let mut store_errors = listing.unreadable as u64;
@@ -1227,20 +1242,15 @@ pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
     let mut oldest: Option<u64> = None;
     let mut newest: Option<u64> = None;
     for (path, meta) in &listing.segments {
-        if meta.is_trusted_for(path) {
-            if meta.record_count > 0 {
-                oldest = Some(oldest.map_or(meta.min_ts_ms, |o| o.min(meta.min_ts_ms)));
-                newest = Some(newest.map_or(meta.max_ts_ms, |n| n.max(meta.max_ts_ms)));
-            }
-        } else if let Some(scanned) = scan_untrusted_segment_stats(path) {
-            if let Some(lo) = scanned.min_ts_ms {
-                oldest = Some(oldest.map_or(lo, |o| o.min(lo)));
-            }
-            if let Some(hi) = scanned.max_ts_ms {
-                newest = Some(newest.map_or(hi, |n| n.max(hi)));
-            }
-        } else {
+        let Some((lo, hi)) = store::segment_ts_bounds_cached(dir, path, meta) else {
             store_errors = store_errors.saturating_add(1);
+            continue;
+        };
+        if let Some(lo) = lo {
+            oldest = Some(oldest.map_or(lo, |o| o.min(lo)));
+        }
+        if let Some(hi) = hi {
+            newest = Some(newest.map_or(hi, |n| n.max(hi)));
         }
     }
     for path in &listing.actives {

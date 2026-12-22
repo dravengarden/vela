@@ -1992,9 +1992,54 @@ fn validated_segment_max_ts(path: &Path, meta: &SegmentMeta) -> Option<u64> {
     Some(max_ts_ms)
 }
 
+/// The times of the first and last record of a segment.
+type TsBounds = (Option<u64>, Option<u64>);
+
+/// The times of a segment that is intact, or of what can be read of it. None if
+/// nothing can. A segment that has not changed is not read again, since this is
+/// asked for every minute.
+pub(crate) fn segment_ts_bounds_cached(
+    dir: &Path,
+    path: &Path,
+    meta: &SegmentMeta,
+) -> Option<TsBounds> {
+    static CACHE: OnceLock<Mutex<HashMap<SegmentCacheKey, TsBounds>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    let key = file_identity(path).map(|seg| SegmentCacheKey {
+        seg,
+        sidecar: sidecar_identity(dir, path),
+    });
+    if let Some(key) = &key
+        && let Ok(cache) = cache.lock()
+        && let Some(bounds) = cache.get(key)
+    {
+        return Some(*bounds);
+    }
+    let bounds = if meta.is_trusted_for(path) {
+        let some = |t| (meta.record_count > 0).then_some(t);
+        (some(meta.min_ts_ms), some(meta.max_ts_ms))
+    } else {
+        let scanned = crate::scan_untrusted_segment_stats(path)?;
+        (scanned.min_ts_ms, scanned.max_ts_ms)
+    };
+    // Not if it changed while it was read.
+    if let Some(key) = key
+        && file_identity(path) == Some(key.seg)
+        && sidecar_identity(dir, path) == key.sidecar
+        && let Ok(mut cache) = cache.lock()
+    {
+        if cache.len() >= MAX_CACHED_SEGMENTS {
+            cache.clear();
+        }
+        cache.insert(key, bounds);
+    }
+    Some(bounds)
+}
+
+/// Enough for 50 GiB of segments. A store above the limit is read again in full.
+const MAX_CACHED_SEGMENTS: usize = 64 * 1024;
+
 fn validated_segment_max_ts_cached(dir: &Path, path: &Path, meta: &SegmentMeta) -> Option<u64> {
-    // Enough for 50 GiB of segments. A store above the limit is read again in full.
-    const MAX_CACHE_ENTRIES: usize = 64 * 1024;
     let Some(seg_id) = file_identity(path) else {
         return validated_segment_max_ts(path, meta);
     };
@@ -2009,7 +2054,7 @@ fn validated_segment_max_ts_cached(dir: &Path, path: &Path, meta: &SegmentMeta) 
     }
     let val = validated_segment_max_ts(path, meta);
     if let Ok(mut cache) = validated_segment_cache().lock() {
-        if cache.len() >= MAX_CACHE_ENTRIES {
+        if cache.len() >= MAX_CACHED_SEGMENTS {
             cache.clear();
         }
         cache.insert(key, val);

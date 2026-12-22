@@ -127,6 +127,9 @@ mtime, ctime)`) and evict on unlink/prune.
 Validate stream directories per directory, refresh `.len`/`pruned.json`
 independently, and retry discovery up to 3 times on races before reporting
 a gap.
+The health of a stream, which a server asks for every minute, keeps the time
+bounds of a segment by the identities of its payload and index, and reads it
+again only when one of them changes.
 
 A segment or an index of another version is unreadable, and its generation
 stays reserved. Indexes may eliminate impossible matches only when trusted; invalid or incomplete
@@ -137,6 +140,7 @@ read chunk or frame are reported as unreadable.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_same_length_payload_of_another_seal_is_not_trusted`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::health_reads_an_unchanged_segment_once`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::frames_without_a_content_checksum_are_unreadable`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::trust_reads_no_chunk_and_verification_reads_all`
 - Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::an_index_is_kept_until_one_of_its_files_changes`

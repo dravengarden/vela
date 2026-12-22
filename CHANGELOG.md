@@ -50,6 +50,8 @@ shares one lockstep version.
 - `vela metrics schema`, `cardinality`, `targets` and `gaps` default to the limits
   `interactive` and take half of the time. With the old default, hosts with about
   10,000 series were refused with `max_intermediate_bytes`.
+- The disk totals of `GET /stats` read a sealed segment only when its file has
+  changed, not up to 128 KiB of each one every minute.
 - On sealed logs and traces, `vela agg` can read just the fields it needs.
   `vela query` can apply text and field filters before rebuilding matching records.
 - Faster grouping, template decoding and seal verification for logs and traces.

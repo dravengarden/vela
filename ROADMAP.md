@@ -69,9 +69,6 @@ with very-high-probability reliability and minimal application impact.
 
 ### Store maintenance
 
-- **One-time migration of stores.** The next change of a format comes with a
-  command that converts the previous one and keeps the original until the
-  result is verified. Vela still reads and writes one format.
 - `vela maintain --verify`, renaming damaged segments with a `~` suffix
   (journald style) so they are skipped without rescanning.
 - Lower OS CPU and I/O priority for background compression.

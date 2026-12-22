@@ -46,7 +46,7 @@ questions, in this order:
 3. **General operations before special features.** A domain command is a plan
    that is already written.
 4. **Storage stays, until a change is worth it.** Change it for a large, measured
-   gain. Migrate data where possible. Compatibility is not a goal.
+   gain, and migrate the data with it. Compatibility is not a goal.
 
 ## Living specifications
 

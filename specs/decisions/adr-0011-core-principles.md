@@ -62,9 +62,10 @@ Apply these in order. An earlier principle wins over a later one.
   benchmark confirms it. Small gains do not justify a new format.
 - Compatibility is not a goal. Do not keep readers or writers for old formats
   in the product, and do not let an old format limit a new one.
-- Migrate data when it can be converted at a reasonable cost, with an explicit
-  one-time command that keeps the original until the result is verified. When
-  it cannot, say so in the changelog and leave the old store untouched.
+- When a format changes, migrate the data. The change includes its converter
+  and is finished when the existing stores are converted. Convert into a new
+  directory, so the original is there until the result is checked. Leave data
+  behind only when it cannot be converted, and say so in the changelog.
 - Data derived from other data, such as views and indexes, is rebuilt and
   never migrated.
 
@@ -82,5 +83,5 @@ hold. Nothing here permits deleting raw data because a view covers it.
 - Views are not addressed by name in a query. The planner chooses them, and
   the result has to equal the one from raw data.
 - Breaking the API or the format needs no transition period before 1.0. It
-  needs a changelog entry and, where possible, a migration.
+  needs a changelog entry, and a format change needs its converter.
 - An agent's failure to use a feature correctly is a defect of the feature.

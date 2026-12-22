@@ -130,6 +130,16 @@ bench-sota scratch *args:
 bench-sota-compare results *args:
     python3 bench/sota/sota.py compare {{results}} {{args}}
 
+# Serve and pull on a store with old data for ten minutes: idle reads, skipped
+# scrapes, refused series, restart time (bench/soak/README.md). Linux only.
+bench-soak scratch *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case " {{args}} " in
+    *" --vela "*) exec python3 bench/soak/soak.py --scratch {{quote(scratch)}} {{args}} ;;
+    esac
+    exec python3 bench/soak/soak.py --vela "$(just cli-path)" --scratch {{quote(scratch)}} {{args}}
+
 # Long crash, PromQL and reader checks in the bench shell. Zero minutes runs once.
 correctness seed="501" minutes="10":
     #!/usr/bin/env bash

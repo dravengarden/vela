@@ -53,6 +53,7 @@ operations, and design records.
 - [`install.md`](install.md) — Installing and upgrading the `vela` CLI (GitHub Releases, Nix flake, building from source)
 - [`releasing.md`](releasing.md) — Release process and artifact verification
 - [`integration.md`](integration.md) — Integrating applications via official OTel SDKs and OpenAPI 3.1 webhooks
+- [`../bench/soak/README.md`](../bench/soak/README.md) — `just bench-soak`: idle reads, skipped scrapes, refused series and restart time on a store with old data
 - [`../bench/sota/README.md`](../bench/sota/README.md) — `just bench-sota`: reproducible size, ingest and query comparison against VictoriaLogs, VictoriaTraces, VictoriaMetrics, ClickHouse and Prometheus, with a 1.10x gate
 
 ### Design records

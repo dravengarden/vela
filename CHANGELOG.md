@@ -47,6 +47,9 @@ shares one lockstep version.
 - `vela pull` waits for sync once for each Prometheus scrape instead of after every
   batch. A target with some thousands of samples took longer to deliver than its
   interval, so that two of three scrapes were skipped.
+- `vela metrics schema`, `cardinality`, `targets` and `gaps` default to the limits
+  `interactive` and take half of the time. With the old default, hosts with about
+  10,000 series were refused with `max_intermediate_bytes`.
 - On sealed logs and traces, `vela agg` can read just the fields it needs.
   `vela query` can apply text and field filters before rebuilding matching records.
 - Faster grouping, template decoding and seal verification for logs and traces.

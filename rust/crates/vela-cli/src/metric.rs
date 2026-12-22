@@ -2,10 +2,12 @@
 use crate::compute::{Offline, parse_time_arg};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use vela_compute::{
     EXHAUSTED, MAX_PLAN, Pacer,
@@ -13,7 +15,7 @@ use vela_compute::{
 };
 use vela_core::{
     Coverage,
-    raw::{Kind, Sample, SampleValue as V, Temporality},
+    raw::{Kind, Sample, SampleValue as V, Series, Temporality},
 };
 use vela_fs::raw::{ROOT, metric_series, metric_snapshot};
 pub fn capabilities(pace: &Pacer) -> Value {
@@ -210,7 +212,11 @@ fn run(
     explain: bool,
     diag: Option<(&Action, usize)>,
 ) -> ! {
-    let pace = common.offline.pacer();
+    let pace = if diag.is_some() {
+        common.offline.interactive()
+    } else {
+        common.offline.pacer()
+    };
     if let Some((action, limit)) = diag {
         let evidence_only = matches!(action, Action::Gaps(x) | Action::Targets(x)
             if x.selector == ALL_METRICS);
@@ -236,7 +242,7 @@ fn run(
                 &pace,
                 grid,
                 summary.stats,
-                &target_ids(summary.last.keys()),
+                &summary.target_ids,
             )
         }
     }
@@ -297,16 +303,20 @@ fn run(
                 .map(|r| r.sample)
                 .filter(|s| s.event_ns >= grid.from_ms * 1_000_000);
             data.catalog(c, rows, &pace).unwrap_or_else(|e| fail(e));
-            let mut stats = Metrics::new();
+            let mut stats = Metrics::default();
             for (labels, points) in &data.series {
-                for (i, point) in points.iter().enumerate() {
-                    observe(
-                        &mut stats,
-                        labels,
-                        point,
-                        i.checked_sub(1).map(|j| &points[j]),
-                        grid,
-                    );
+                let mut metric = 0;
+                let mut previous: Option<&Sample> = None;
+                for point in points {
+                    // The points of one label set can be of several metrics.
+                    if previous.is_none_or(|p| !Arc::ptr_eq(&p.series, &point.series)) {
+                        metric = stats.metric(&point.series);
+                    }
+                    if previous.is_none() {
+                        stats.started(metric, labels, point, grid);
+                    }
+                    stats.observe(metric, point, previous, grid);
+                    previous = Some(point);
                 }
             }
             inspect(
@@ -361,7 +371,12 @@ fn reset(a: &V, b: &V) -> bool {
         _ => false,
     }
 }
-type Metrics = BTreeMap<(String, String, String), Stats>;
+/// The statistics of each metric, by name, unit and kind.
+#[derive(Default)]
+struct Metrics {
+    places: BTreeMap<(String, String, String), usize>,
+    all: Vec<Stats>,
+}
 
 fn target_ids<'a>(keys: impl Iterator<Item = &'a metric::LabelSet>) -> BTreeSet<String> {
     keys.filter_map(|l| l.get("target_id"))
@@ -369,9 +384,24 @@ fn target_ids<'a>(keys: impl Iterator<Item = &'a metric::LabelSet>) -> BTreeSet<
         .collect()
 }
 
+/// What is known about one series. The labels are read once.
+struct Seen {
+    /// Keeps the address, which finds it, from being used again.
+    series: Arc<Series>,
+    /// The scrape target that it is of.
+    target: Option<String>,
+    /// The place of its metric, if the selector accepts it.
+    metric: Option<usize>,
+    last: Option<Sample>,
+    buckets: usize,
+}
+
 #[derive(Default)]
 struct Summary {
-    last: BTreeMap<metric::LabelSet, Sample>,
+    seen: Vec<Seen>,
+    by_address: HashMap<usize, usize>,
+    by_labels: HashMap<[u8; 32], usize>,
+    target_ids: BTreeSet<String>,
     evidence: Dataset,
     regex_work: u64,
     buckets: u64,
@@ -379,9 +409,68 @@ struct Summary {
     bytes: usize,
 }
 impl Summary {
-    fn push(&mut self, s: Sample, c: &Checked, grid: Grid, available: usize) -> bool {
+    /// Find or add the series of a sample. None if that is over a limit, or if
+    /// another one has the same labels, which the sorted snapshot can compare.
+    fn place(&mut self, s: &Sample, c: &Checked, grid: Grid) -> Option<usize> {
+        let address = Arc::as_ptr(&s.series) as usize;
+        if let Some(place) = self.by_address.get(&address) {
+            return Some(*place);
+        }
         let labels = metric::labels(&s.series);
-        if self.evidence.observe_tick(&s, &labels) {
+        let mut digest = Sha256::new();
+        for text in labels.iter().flat_map(|(k, v)| [k, v]) {
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text);
+        }
+        let digest = digest.finalize().into();
+        if let Some(place) = self.by_labels.get(&digest) {
+            if self.seen[*place].series != s.series {
+                return None;
+            }
+            // Another copy, whose address may be used again.
+            return Some(*place);
+        }
+        for m in c.plan.nodes[0]
+            .matchers
+            .iter()
+            .filter(|m| m.op.ends_with('~'))
+        {
+            self.regex_work = self.regex_work.saturating_add(
+                (labels.get(&m.key).map_or(0, String::len) + 1) as u64 * (m.value.len() + 1) as u64,
+            );
+        }
+        if self.regex_work > c.plan.limits.max_regex_work {
+            return None;
+        }
+        let metric = c.matches(0, &labels).then(|| {
+            let metric = self.stats.metric(&s.series);
+            self.bytes += self.stats.started(metric, &labels, s, grid);
+            self.target_ids.extend(target_ids(std::iter::once(&labels)));
+            metric
+        });
+        let place = self.seen.len();
+        self.by_address.insert(address, place);
+        self.by_labels.insert(digest, place);
+        self.seen.push(Seen {
+            series: Arc::clone(&s.series),
+            target: metric::target(&s.series, &labels).cloned(),
+            metric,
+            last: None,
+            buckets: 0,
+        });
+        // The plan of the read is charged for the series itself.
+        self.bytes += 2 * (size_of::<Seen>() + 80);
+        Some(place)
+    }
+
+    fn push(&mut self, s: Sample, c: &Checked, grid: Grid, available: usize) -> bool {
+        let Some(place) = self.place(&s, c, grid) else {
+            return false;
+        };
+        let seen = &mut self.seen[place];
+        if let Some(id) = &seen.target
+            && self.evidence.observe_target(&s, id)
+        {
             self.bytes = self.bytes.saturating_add(512);
         }
         let buckets = match &s.value {
@@ -395,41 +484,16 @@ impl Summary {
         if self.buckets > c.plan.limits.max_histogram_buckets {
             return false;
         }
-        self.bytes = self.bytes.saturating_add(buckets * 48);
-        let previous = self.last.get(&labels);
-        if previous.is_none() {
-            for m in c.plan.nodes[0]
-                .matchers
-                .iter()
-                .filter(|m| m.op.ends_with('~'))
-            {
-                self.regex_work = self.regex_work.saturating_add(
-                    (labels.get(&m.key).map_or(0, String::len) + 1) as u64
-                        * (m.value.len() + 1) as u64,
-                );
-            }
-            if self.regex_work > c.plan.limits.max_regex_work {
+        if let Some(metric) = seen.metric {
+            // A sorted snapshot resolves late arrivals and last-sequence ties.
+            if seen.last.as_ref().is_some_and(|a| a.event_ns >= s.event_ns) {
                 return false;
             }
-        }
-        if previous.is_some() || c.matches(0, &labels) {
-            if let Some(old) = previous {
-                // A sorted snapshot resolves late arrivals and last-sequence ties.
-                if old.event_ns >= s.event_ns || old.series != s.series {
-                    return false;
-                }
-            } else {
-                self.bytes = self.bytes.saturating_add(
-                    768 + labels
-                        .iter()
-                        .map(|(k, v)| 128 + k.len() + v.len())
-                        .sum::<usize>(),
-                );
-            }
-            self.bytes =
-                self.bytes
-                    .saturating_add(observe(&mut self.stats, &labels, &s, previous, grid));
-            self.last.insert(labels, s);
+            // Only the last sample of each series is kept.
+            self.bytes += buckets.saturating_sub(seen.buckets) * 48;
+            seen.buckets = seen.buckets.max(buckets);
+            self.bytes += self.stats.observe(metric, &s, seen.last.as_ref(), grid);
+            seen.last = Some(s);
         }
         self.bytes <= available
     }
@@ -441,64 +505,104 @@ fn active(s: &Sample, grid: Grid) -> usize {
     )
 }
 
-// Keep one predecessor per identity and an exact frequency table for cadence.
-fn observe(
-    stats: &mut Metrics,
-    labels: &metric::LabelSet,
-    row: &Sample,
-    previous: Option<&Sample>,
-    grid: Grid,
-) -> usize {
-    let s = &row.series;
-    let x = stats
-        .entry((
+/// Whether both have the same histogram layout, so that it is known.
+fn same_layout(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::Explicit(a), V::Explicit(b)) => a.bounds == b.bounds,
+        (V::Exponential(a), V::Exponential(b)) => {
+            a.scale == b.scale && a.zero_threshold.to_bits() == b.zero_threshold.to_bits()
+        }
+        _ => false,
+    }
+}
+
+impl Metrics {
+    /// The place of the metric that a series is of.
+    fn metric(&mut self, s: &Series) -> usize {
+        let key = (
             s.name.to_string(),
             s.unit.to_string(),
             format!("{:?}", s.kind),
-        ))
-        .or_default();
-    let mut bytes = 0;
-    x.kind = Some(s.kind);
-    x.samples += 1;
-    x.last = x.last.max(row.event_ns);
-    x.active += active(row, grid);
-    if let Some(a) = previous {
-        x.active -= active(a, grid);
-        let count = x.intervals.entry(row.event_ns - a.event_ns).or_default();
-        if *count == 0 {
-            bytes += 64;
-        }
-        *count += 1;
-        if matches!(
-            s.kind,
-            Kind::Sum {
-                temporality: Temporality::Cumulative,
-                monotonic: true
-            } | Kind::Explicit(Temporality::Cumulative)
-                | Kind::Exponential(Temporality::Cumulative)
-        ) && (reset(&a.value, &row.value)
-            || row.start_ns != a.start_ns && row.start_ns >= a.event_ns)
-        {
-            x.resets += 1;
-        }
-    } else {
+        );
+        *self.places.entry(key).or_insert_with(|| {
+            self.all.push(Stats {
+                kind: Some(s.kind),
+                ..Stats::default()
+            });
+            self.all.len() - 1
+        })
+    }
+
+    /// Count a series by its first sample. Returns the memory that this takes.
+    fn started(
+        &mut self,
+        metric: usize,
+        labels: &metric::LabelSet,
+        first: &Sample,
+        grid: Grid,
+    ) -> usize {
+        let x = &mut self.all[metric];
+        let mut bytes = if x.series == 0 { 768 } else { 0 };
         x.series += 1;
-        x.keys
-            .extend(labels.keys().filter(|k| !k.starts_with("__")).cloned());
-        x.started += usize::from(row.event_ns > grid.from_ms * 1_000_000);
-    }
-    match &row.value {
-        V::Stale => x.stale += 1,
-        V::Explicit(h) => {
-            x.layouts.insert(format!("{:?}", h.bounds));
+        x.started += usize::from(first.event_ns > grid.from_ms * 1_000_000);
+        for key in labels.keys().filter(|k| !k.starts_with("__")) {
+            if !x.keys.contains(key) {
+                bytes += 64 + key.len();
+                x.keys.insert(key.clone());
+            }
         }
-        V::Exponential(h) => {
-            x.layouts
-                .insert(format!("{}/{}", h.scale, h.zero_threshold));
-        }
-        _ => {}
+        bytes
     }
-    bytes
+
+    // Keep one predecessor per identity and an exact frequency table for cadence.
+    fn observe(
+        &mut self,
+        metric: usize,
+        row: &Sample,
+        previous: Option<&Sample>,
+        grid: Grid,
+    ) -> usize {
+        let x = &mut self.all[metric];
+        let mut bytes = 0;
+        x.samples += 1;
+        x.last = x.last.max(row.event_ns);
+        x.active += active(row, grid);
+        if let Some(a) = previous {
+            x.active -= active(a, grid);
+            let count = x.intervals.entry(row.event_ns - a.event_ns).or_default();
+            if *count == 0 {
+                bytes += 64;
+            }
+            *count += 1;
+            if matches!(
+                row.series.kind,
+                Kind::Sum {
+                    temporality: Temporality::Cumulative,
+                    monotonic: true
+                } | Kind::Explicit(Temporality::Cumulative)
+                    | Kind::Exponential(Temporality::Cumulative)
+            ) && (reset(&a.value, &row.value)
+                || row.start_ns != a.start_ns && row.start_ns >= a.event_ns)
+            {
+                x.resets += 1;
+            }
+            if same_layout(&a.value, &row.value) {
+                return bytes;
+            }
+        }
+        match &row.value {
+            V::Stale => x.stale += 1,
+            V::Explicit(h) => {
+                x.layouts.insert(format!("{:?}", h.bounds));
+            }
+            V::Exponential(h) => {
+                x.layouts
+                    .insert(format!("{}/{}", h.scale, h.zero_threshold));
+            }
+            _ => {}
+        }
+        bytes
+    }
 }
 
 #[allow(clippy::many_single_char_names)]
@@ -557,7 +661,9 @@ fn inspect(
         }
     }
     if matches!(action, Action::Schema(_) | Action::Cardinality(_)) {
-        for ((name, unit, _), x) in stats {
+        let Metrics { places, mut all } = stats;
+        for ((name, unit, _), place) in places {
+            let x = std::mem::take(&mut all[place]);
             let intervals = x.samples - x.series;
             let mut n = intervals / 2;
             let median = x.intervals.iter().find_map(|(delta, count)| {

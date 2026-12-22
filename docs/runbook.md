@@ -255,7 +255,8 @@ Every command that reads stored logs, spans or metrics accepts these options:
 | `--max-wall-ms` | Stop after this time |
 
 `query`, `agg`, `trace`, `errors`, `status`, `slow`, `compare`, `records`,
-`stats` and `tail` default to `interactive`: at most 4 threads and no rate limit.
+`stats`, `tail` and `metrics schema`, `cardinality`, `targets` and `gaps` default to
+`interactive`: at most 4 threads and no rate limit.
 `plan`, `schema`, `metrics query` and `replay` default to `constrained`: one
 thread, a quarter of its time and 32 MiB/s.
 

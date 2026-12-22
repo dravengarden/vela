@@ -217,6 +217,10 @@ health, duration, sample and missed counts) and `vela metrics gaps`
 (source, bounds, cause and loss count). Omit arbitrary raw label values,
 URLs and secrets by default, including errors. Report limits, truncation,
 coverage, reasons and source attempts with standard diagnostic exits.
+Default to the interactive limits, read the labels of a series once, and keep
+only its last sample, so that memory grows with series and not with samples.
+
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::a_host_with_many_series_can_be_inspected_with_the_default_limits`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::raw_metric_cli_diagnostics_plans_and_privacy`
 
 ### req-g7c4m2: Group commit of concurrent metric requests

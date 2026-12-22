@@ -354,7 +354,8 @@ pub fn labels(s: &Series) -> LabelSet {
 }
 
 /// The scrape target of a series that `vela pull` collected.
-pub(super) fn target<'a>(s: &Series, l: &'a LabelSet) -> Option<&'a String> {
+#[must_use]
+pub fn target<'a>(s: &Series, l: &'a LabelSet) -> Option<&'a String> {
     (s.scope == "vela.pull" && s.service.as_ref() == "prometheus")
         .then(|| l.get("target_id"))
         .flatten()
@@ -826,10 +827,7 @@ impl Dataset {
         Ok(true)
     }
     /// Returns true when a new scheduled tick was allocated.
-    pub fn observe_tick(&mut self, s: &Sample, l: &LabelSet) -> bool {
-        target(&s.series, l).is_some_and(|id| self.observe_target(s, id))
-    }
-    fn observe_target(&mut self, s: &Sample, id: &str) -> bool {
+    pub fn observe_target(&mut self, s: &Sample, id: &str) -> bool {
         let mut added = false;
         {
             let ticks = if let Some(ticks) = self.targets.get_mut(id) {

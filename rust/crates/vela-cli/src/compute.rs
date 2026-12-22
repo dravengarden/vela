@@ -223,6 +223,14 @@ pub struct Offline {
     config: Option<PathBuf>,
 }
 impl Offline {
+    /// For someone who is waiting for the answer, unless other limits are given.
+    pub(crate) fn interactive(&self) -> Pacer {
+        if self.config.is_some() {
+            self.pacer()
+        } else {
+            self.options.interactive()
+        }
+    }
     pub(crate) fn pacer(&self) -> Pacer {
         let base = self.config.as_ref().map(|path| {
             #[derive(serde::Deserialize, Default)]

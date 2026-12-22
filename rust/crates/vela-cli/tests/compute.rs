@@ -2407,6 +2407,82 @@ fn repeated_series_across_thirty_blocks_and_dotted_otlp_selectors() {
 }
 
 #[test]
+fn a_host_with_many_series_can_be_inspected_with_the_default_limits() {
+    use vela_core::raw::{Kind, Sample, SampleValue, Series};
+    use vela_fs::{
+        EvidenceAccess,
+        raw::{Budget, Limits, Writer},
+    };
+    const SERIES: u64 = 12_000;
+    let dir = Temp::new("many-series");
+    let mut writer = Writer::open(&dir.0, EvidenceAccess::Private, Limits::default(), 1).unwrap();
+    let budget = Budget {
+        peak: 128 << 20,
+        cap: 128 << 20,
+        now_ns: 2_400_000_000_000,
+        cutoff_ns: 1,
+        max_services: 10,
+    };
+    let labels = |i: u64| {
+        let unit = format!("{i:0>120}");
+        [
+            ("cgroup".into(), json!(unit)),
+            ("target_id".into(), json!("x")),
+        ]
+    };
+    let series: Vec<_> = (0..SERIES)
+        .map(|i| {
+            Arc::new(Series {
+                service: "test".into(),
+                scope: String::new(),
+                scope_version: String::new(),
+                scope_schema: String::new(),
+                scope_labels: std::collections::BTreeMap::new(),
+                resource: Arc::default(),
+                resource_schema: "".into(),
+                name: format!("metric.{}", i % 2).into(),
+                unit: "1".into(),
+                kind: Kind::Gauge,
+                labels: labels(i).into(),
+            })
+        })
+        .collect();
+    for tick in 0..4 {
+        let at = 2_200_000_000_000 + tick * 30_000_000_000;
+        for part in series.chunks(1000) {
+            let samples = part.iter().map(|id| {
+                Ok(Sample {
+                    series: id.clone(),
+                    event_ns: at,
+                    received_ns: at,
+                    start_ns: 0,
+                    explicit_time: true,
+                    flags: 0,
+                    value: SampleValue::Int(7),
+                })
+            });
+            assert_eq!(writer.append(samples, [], budget).unwrap().rejected, 0);
+        }
+        // The last samples stay in the WAL.
+        if tick < 3 {
+            writer.compact(budget).unwrap();
+        }
+    }
+    for cmd in ["schema", "cardinality"] {
+        let args = ["metrics", cmd, "--from", "2100000", "--to", "2400000"];
+        let result = dir.run(&args, 0);
+        assert_eq!(result["limits"]["profile"], "interactive");
+        for metric in result["results"].as_array().unwrap() {
+            assert_eq!(metric["series"], SERIES / 2);
+            assert_eq!(metric["active"], SERIES / 2);
+            assert_eq!(metric["samples"], 2 * SERIES);
+            assert_eq!(metric["median_interval_ns"], 30_000_000_000u64);
+            assert_eq!(metric["label_keys"], json!(["cgroup", "target_id"]));
+        }
+    }
+}
+
+#[test]
 fn burn_rate_virtual_clock_matches_replay() {
     let dir = Temp::new("burn");
     let example = include_str!("../../../../examples/burn-rate-rule.toml");

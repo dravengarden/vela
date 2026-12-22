@@ -144,18 +144,129 @@ struct Head {
     sealed: u64,
 }
 
+/// The names that known series refer to by number.
+#[derive(Default)]
+struct Names {
+    numbers: Map<Hash, u32>,
+    next: u32,
+}
+impl Names {
+    fn len(&self) -> usize {
+        self.numbers.len()
+    }
+    fn contains(&self, name: &Hash) -> bool {
+        self.numbers.contains_key(name)
+    }
+    /// The number of `name`, and whether it is new.
+    fn insert(&mut self, name: Hash) -> (u32, bool) {
+        let next = self.next;
+        let number = *self.numbers.entry(name).or_insert(next);
+        let new = number == next;
+        if new {
+            self.next += 1;
+        }
+        (number, new)
+    }
+    /// Keep the names that `used` marks, and number them again from zero.
+    /// Returns the new number of each old one.
+    fn sweep(&mut self, used: &[bool]) -> Vec<u32> {
+        let mut renumbered = vec![0; used.len()];
+        let mut next = 0;
+        self.numbers.retain(|_, number| {
+            let old = *number as usize;
+            if used[old] {
+                renumbered[old] = next;
+                *number = next;
+                next += 1;
+            }
+            used[old]
+        });
+        self.next = next;
+        renumbered
+    }
+}
+
+struct Known {
+    head: Head,
+    service: u32,
+    labels: Box<[u32]>,
+}
+
+/// The series that had a sample within the late window or have one in the
+/// WAL. Those that ended are forgotten, whatever is retained of them.
 #[derive(Default)]
 struct Catalog {
     saturated: bool,
-    heads: Map<Hash, Head>,
-    labels: BTreeSet<Hash>,
-    services: BTreeSet<Hash>,
+    heads: Map<Hash, Known>,
+    labels: Names,
+    services: Names,
+    /// The labels of all heads together.
+    refs: usize,
+    /// When series were last looked for that can be forgotten.
+    swept_ns: u64,
     // Bound pending samples that overlap sealed blocks, for each time partition.
     late: BTreeMap<u64, (usize, usize)>,
 }
 impl Catalog {
     fn bytes(&self) -> usize {
-        128 * (self.heads.len() + self.services.len() + self.late.len()) + 80 * self.labels.len()
+        128 * (self.heads.len() + self.services.len() + self.late.len())
+            + 80 * self.labels.len()
+            + 4 * self.refs
+    }
+
+    /// Whether another series could be refused for those that are known.
+    fn is_full(&self, limits: &Limits, max_services: usize) -> bool {
+        self.saturated
+            || self.heads.len() >= limits.max_series
+            || self.labels.len() >= limits.max_labels
+            || self.services.len() >= max_services
+            || self.bytes() >= limits.resident_bytes / 2
+    }
+
+    fn insert(&mut self, id: Hash, service: Hash, labels: &BTreeSet<Hash>, head: Head) {
+        let service = self.services.insert(service).0;
+        let labels: Box<[u32]> = labels.iter().map(|l| self.labels.insert(*l).0).collect();
+        self.refs += labels.len();
+        self.heads.insert(
+            id,
+            Known {
+                head,
+                service,
+                labels,
+            },
+        );
+    }
+
+    /// Forget the series without a sample since `horizon`, except those whose
+    /// newest is not in a block yet. One that returns counts as new.
+    fn forget(&mut self, horizon: u64) -> bool {
+        let before = self.heads.len();
+        self.heads
+            .retain(|_, k| k.head.last >= horizon || k.head.sealed < k.head.last);
+        if self.heads.len() == before {
+            return false;
+        }
+        let mut labels = vec![false; self.labels.next as usize];
+        let mut services = vec![false; self.services.next as usize];
+        for k in self.heads.values() {
+            services[k.service as usize] = true;
+            for l in &k.labels {
+                labels[*l as usize] = true;
+            }
+        }
+        let labels = self.labels.sweep(&labels);
+        let services = self.services.sweep(&services);
+        self.refs = 0;
+        for k in self.heads.values_mut() {
+            k.service = services[k.service as usize];
+            for l in &mut k.labels {
+                *l = labels[*l as usize];
+            }
+            self.refs += k.labels.len();
+        }
+        // Series that were left out for want of room can be admitted again.
+        self.saturated = false;
+        true
     }
 }
 
@@ -179,10 +290,12 @@ struct Undo {
 impl Undo {
     fn restore(self, c: &mut Catalog) {
         for (key, old) in self.heads.into_iter().rev() {
-            if let Some(t) = old {
-                c.heads.insert(key, t);
-            } else {
-                c.heads.remove(&key);
+            if let Some(head) = old {
+                if let Some(known) = c.heads.get_mut(&key) {
+                    known.head = head;
+                }
+            } else if let Some(known) = c.heads.remove(&key) {
+                c.refs -= known.labels.len();
             }
         }
         for (key, old) in self.late {
@@ -193,10 +306,10 @@ impl Undo {
             }
         }
         for key in self.labels {
-            c.labels.remove(&key);
+            c.labels.numbers.remove(&key);
         }
         for key in self.services {
-            c.services.remove(&key);
+            c.services.numbers.remove(&key);
         }
     }
 }
@@ -310,6 +423,21 @@ impl SeriesInterner {
 
     fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Keep only the identities that `known` accepts.
+    fn retain(&mut self, known: impl Fn(&Hash) -> bool) {
+        let (mut count, mut bytes) = (0, 0_usize);
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(|identity| known(&identity.id));
+            count += bucket.len();
+            for identity in &*bucket {
+                bytes = bytes.saturating_add(Self::entry_bytes(identity));
+            }
+            !bucket.is_empty()
+        });
+        self.count = count;
+        self.bytes = bytes;
     }
 
     fn entry_bytes(identity: &Identity) -> usize {
@@ -850,7 +978,7 @@ impl Writer {
         let pending = marker.try_exists()?;
         let wal2_marker = self.root.join(WAL2_ACTIVE_MARKER);
         let wal2_dirty = wal2_marker.try_exists()?;
-        let mut repair = self.rebuild()?;
+        let mut repair = self.rebuild(now_ns)?;
         let through = now_ns.saturating_add(300_000_000_000);
         let conservative_from = self.m.cutover_ns.min(through);
         let mut from = self
@@ -976,7 +1104,7 @@ impl Writer {
                             losses: coalesced,
                             dirty_marker_written: dirty_marker,
                         });
-                        let _ = w.rebuild()?;
+                        let _ = w.rebuild(now_ns)?;
                         Ok(())
                     };
 
@@ -1053,7 +1181,7 @@ impl Writer {
                         match seal_res {
                             Ok(()) => {
                                 repair = true;
-                                let _ = self.rebuild()?;
+                                let _ = self.rebuild(now_ns)?;
                             }
                             Err(e) if e.kind() == io::ErrorKind::StorageFull => {
                                 // Recovery sealing does not fit inside configured disk_cap:
@@ -1187,14 +1315,38 @@ impl Writer {
         Ok(())
     }
 
-    fn rebuild(&mut self) -> io::Result<bool> {
+    /// The time before which a series that has no newer sample is forgotten.
+    fn horizon(&self, now_ns: u64) -> u64 {
+        now_ns.saturating_sub(self.limits.late_window_ms.saturating_mul(1_000_000))
+    }
+
+    /// Forget the series that ended. Not within a transaction, whose undo log
+    /// refers to them.
+    fn forget_idle(&mut self, b: Budget) {
+        self.catalog.swept_ns = b.now_ns;
+        // Samples before the cutoff are refused, whatever the late window is.
+        if self.catalog.forget(self.horizon(b.now_ns).max(b.cutoff_ns)) {
+            let heads = &self.catalog.heads;
+            self.interned.retain(|id| heads.contains_key(id));
+        }
+    }
+
+    fn rebuild(&mut self, now_ns: u64) -> io::Result<bool> {
         boundary("catalog_rebuild")?;
-        let mut c = Catalog::default();
+        let horizon = self.horizon(now_ns);
+        let mut c = Catalog {
+            swept_ns: now_ns,
+            ..Catalog::default()
+        };
         let mut count = 0u64;
         let mut damaged = false;
         let mut kept = vec![];
         for frame in std::mem::take(&mut self.m.frames) {
             let result = (|| -> io::Result<()> {
+                if frame.max_ns < horizon {
+                    // All of its series have ended, or are in newer frames.
+                    return frame.verify(&self.root);
+                }
                 let mut cached: Option<(Arc<vela_core::raw::Series>, Hash)> = None;
                 for r in frame.rows(&self.root)? {
                     let r = r?;
@@ -1210,24 +1362,26 @@ impl Writer {
                         h
                     };
                     if !c.heads.contains_key(&key) {
-                        if c.saturated {
+                        if c.saturated || s.event_ns < horizon {
                             continue;
                         }
                         let labels = codec::labels(&s.series)?;
-                        let extra = labels.difference(&c.labels).count();
+                        let extra = labels.iter().filter(|l| !c.labels.contains(l)).count();
                         if c.heads.len() >= self.limits.max_series
                             || c.labels.len() + extra > self.limits.max_labels
                             || c.bytes() + 384 + extra * 80 > self.limits.resident_bytes
                         {
                             // Lowering limits never invalidates published history. Keep a
-                            // bounded subset of heads and freeze cardinality until pruning.
+                            // bounded subset of heads and refuse others until some end.
                             c.saturated = true;
                             continue;
                         }
-                        c.services.insert(hash(s.series.service.as_bytes()));
-                        c.labels.extend(labels);
+                        let service = hash(s.series.service.as_bytes());
+                        c.insert(key, service, &labels, Head::default());
                     }
-                    let head = c.heads.entry(key).or_default();
+                    let Some(Known { head, .. }) = c.heads.get_mut(&key) else {
+                        return Err(invalid());
+                    };
                     head.sealed = head.sealed.max(s.event_ns);
                     head.last = head.last.max(s.event_ns);
                 }
@@ -1274,7 +1428,7 @@ impl Writer {
             // A streaming cursor can discover damage after yielding a prefix.
             // Reconstruct heads from the remaining complete frames only.
             drop(c);
-            self.rebuild()?;
+            self.rebuild(now_ns)?;
             return Ok(true);
         }
         // Also fold any retained active WAL2 rows into the catalog (heads & late overlap)
@@ -1297,7 +1451,7 @@ impl Writer {
                         continue;
                     }
                     let labels = codec::labels(&s.series)?;
-                    let extra = labels.difference(&c.labels).count();
+                    let extra = labels.iter().filter(|l| !c.labels.contains(l)).count();
                     if c.heads.len() >= self.limits.max_series
                         || c.labels.len() + extra > self.limits.max_labels
                         || c.bytes() + 384 + extra * 80 > self.limits.resident_bytes
@@ -1305,10 +1459,12 @@ impl Writer {
                         c.saturated = true;
                         continue;
                     }
-                    c.services.insert(hash(s.series.service.as_bytes()));
-                    c.labels.extend(labels);
+                    let service = hash(s.series.service.as_bytes());
+                    c.insert(key, service, &labels, Head::default());
                 }
-                let head = c.heads.entry(key).or_default();
+                let Some(Known { head, .. }) = c.heads.get_mut(&key) else {
+                    return Err(invalid());
+                };
                 if s.event_ns < head.sealed {
                     let late = c.late.entry(s.event_ns / self.m.width_ns).or_default();
                     late.0 += 1;
@@ -1426,7 +1582,7 @@ impl Writer {
             || catalog.heads.len() >= limits.max_series
             || catalog.labels.len() > limits.max_labels;
         let mut head = catalog.heads.get_mut(&id);
-        let last = head.as_deref().copied();
+        let last = head.as_deref().map(|known| known.head);
         if last.is_none() && refused {
             return Err("raw series limit");
         }
@@ -1436,7 +1592,10 @@ impl Writer {
         } else {
             codec::labels(&sample.series).map_err(|_| mem)?
         };
-        let extra = labels.difference(&catalog.labels).count();
+        let extra = labels
+            .iter()
+            .filter(|l| !catalog.labels.contains(l))
+            .count();
         if extra > 0 && catalog.labels.len() + extra > limits.max_labels {
             return Err("raw label limit");
         }
@@ -1463,26 +1622,25 @@ impl Writer {
             catalog.late.insert(partition, (n + 1, b + bytes));
         }
         self.undo.heads.push((id, last));
-        for key in labels {
-            if catalog.labels.insert(key) {
-                self.undo.labels.push(key);
+        if last.is_none() {
+            let new = labels.iter().filter(|l| !catalog.labels.contains(l));
+            self.undo.labels.extend(new);
+            if !catalog.services.contains(&service) {
+                self.undo.services.push(service);
             }
         }
         if !known_part {
-            if catalog.services.insert(service) {
-                self.undo.services.push(service);
-            }
             parts.all.insert(part);
             parts.last = Some(part);
         }
-        if let Some(head) = &mut head {
-            head.last = head.last.max(sample.event_ns);
+        if let Some(known) = &mut head {
+            known.head.last = known.head.last.max(sample.event_ns);
         } else {
             let head = Head {
                 last: sample.event_ns,
                 sealed: 0,
             };
-            catalog.heads.insert(id, head);
+            catalog.insert(id, service, &labels, head);
         }
         Ok(bytes)
     }
@@ -1512,6 +1670,9 @@ fn record_mem_bytes(r: &Record) -> usize {
 /// How long a past partition waits for more records before it is sealed and
 /// merged, unless there is enough to do so anyway.
 const QUIET_NS: u64 = if cfg!(test) { 0 } else { 30_000_000_000 };
+
+/// How often to look for series that ended while the catalog is full.
+const SWEEP_NS: u64 = 60_000_000_000;
 
 /// Maximum total bytes in this root during publication (including old files).
 /// The caller reserves the difference from current usage in the global budget.
@@ -1732,7 +1893,6 @@ impl Writer {
             self.reload(b.now_ns)?;
         }
         // A maintenance error cannot have published the caller's new batch.
-        let previous = self.m.pruned;
         let over_cap = self.under_pressure(b)?;
         let seal = self.wal2.is_some() || self.m.active_wal.is_some();
         let expired = self.m.frames.iter().any(|f| f.max_ns < b.cutoff_ns);
@@ -1759,16 +1919,14 @@ impl Writer {
             self.update_watermark();
             self.remove_wal2_sidecars()?;
         }
-        if previous == self.m.pruned {
-            if seal {
-                self.catalog.late.clear();
-                for head in self.catalog.heads.values_mut() {
-                    head.sealed = head.last;
-                }
+        if seal {
+            self.catalog.late.clear();
+            for known in self.catalog.heads.values_mut() {
+                known.head.sealed = known.head.last;
             }
-        } else {
-            self.needs_reload = true;
-            self.reload(b.now_ns)?;
+        }
+        if seal || over_cap || expired {
+            self.forget_idle(b);
         }
         Ok(())
     }
@@ -2156,6 +2314,12 @@ impl Writer {
         P: Into<Incoming>,
     {
         type BufferedMember = (Vec<Result<Incoming, Loss>>, Vec<Loss>);
+        // Seals forget series that ended. Do not wait for one to admit others.
+        if self.catalog.is_full(&self.limits, b.max_services)
+            && b.now_ns.abs_diff(self.catalog.swept_ns) >= SWEEP_NS
+        {
+            self.forget_idle(b);
+        }
         // Under tight caps, seal an existing non-empty WAL2 before consuming the
         // first member so a pending WAL never causes avoidable workspace rejections.
         let wal_cap = usize::try_from(b.cap / 8).unwrap_or(usize::MAX);

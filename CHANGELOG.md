@@ -34,6 +34,13 @@ shares one lockstep version.
 
 ### Changed
 
+- `max_series`, `max_labels` and `max_services` of raw metrics count live series
+  only. A series without a sample for `late_window_ms` (one hour) gives up its
+  place; before, it kept it until retention removed its last block, so that hosts
+  with many short-lived cgroups or units refused new series after some days.
+- `vela serve` starts faster with a large store of raw metrics: it compares older
+  blocks with their digests instead of decoding every sample, and it does not read
+  the whole store again each time retention removes a block.
 - On sealed logs and traces, `vela agg` can read just the fields it needs.
   `vela query` can apply text and field filters before rebuilding matching records.
 - Faster grouping, template decoding and seal verification for logs and traces.

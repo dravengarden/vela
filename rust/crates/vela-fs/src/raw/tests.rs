@@ -162,6 +162,13 @@ fn native_values_ties_schema_and_staleness_survive_restart() {
 #[test]
 fn bounded_admission_and_recovery_do_not_fold_identities() {
     let d = Temp::new();
+    // The series is live: its newest sample is within the late window.
+    let b = Budget {
+        now_ns: 2_000_000,
+        ..B
+    };
+    let append =
+        |w: &mut Writer, rows: Vec<Sample>| w.append(rows.into_iter().map(Ok), [], b).unwrap();
     let limits = Limits {
         max_series: 1,
         overlap_chunks: Some(1),
@@ -175,7 +182,7 @@ fn bounded_admission_and_recovery_do_not_fold_identities() {
     // before a sealed head overlap blocks.
     let r = append(&mut w, vec![point(2_000_000), point(1_999_990)]);
     assert_eq!(r.accepted, [0, 1]);
-    w.compact(B).unwrap();
+    w.compact(b).unwrap();
     let r = append(
         &mut w,
         vec![
@@ -183,7 +190,7 @@ fn bounded_admission_and_recovery_do_not_fold_identities() {
             point(1_999_998),
             point(20),
             point(9),
-            point(B.now_ns + 300_000_000_001),
+            point(b.now_ns + 300_000_000_001),
             other.clone(),
         ],
     );
@@ -208,6 +215,150 @@ fn bounded_admission_and_recovery_do_not_fold_identities() {
             .sequence,
         4
     );
+}
+
+/// A sample of the series `id` with a service and a label of its own.
+fn ephemeral(id: usize, at: u64) -> Sample {
+    let mut s = point(at);
+    let series = Arc::make_mut(&mut s.series);
+    series.service = format!("unit-{id}").into();
+    series.labels.insert("run".into(), id.into());
+    s
+}
+
+#[test]
+fn series_that_ended_make_room_for_others() {
+    const LATE: u64 = 3_600_000_000_000;
+    const SECOND: u64 = 1_000_000_000;
+    let d = Temp::new();
+    let limits = Limits {
+        max_series: 3,
+        // One name and one label of each series.
+        max_labels: 16,
+        ..Limits::default()
+    };
+    let at = |now_ns| Budget {
+        now_ns,
+        max_services: 4,
+        ..B
+    };
+    let push = |w: &mut Writer, rows: Vec<Sample>, now| {
+        w.append(rows.into_iter().map(Ok), [], at(now)).unwrap()
+    };
+    let open = |now| Writer::open(&d.0, EvidenceAccess::Private, limits.clone(), now).unwrap();
+    let start = 10 * LATE;
+    let mut w = open(start);
+    let first = (0..3).map(|i| ephemeral(i, start)).collect();
+    assert_eq!(push(&mut w, first, start).rejected, 0);
+    w.compact(at(start)).unwrap();
+
+    // All three can still have late samples, so a fourth is refused.
+    let now = start + LATE / 2;
+    let r = push(&mut w, vec![ephemeral(0, now), ephemeral(3, now)], now);
+    assert_eq!(
+        (r.accepted, r.reason.as_deref()),
+        (vec![0], Some("raw series limit"))
+    );
+
+    // Two have ended. The one that goes on keeps its place, without a seal.
+    let now = start + LATE + 2 * SECOND;
+    let r = push(&mut w, (3..6).map(|i| ephemeral(i, now)).collect(), now);
+    assert_eq!((r.accepted, r.rejected), (vec![0, 1], 1));
+    let r = push(&mut w, vec![ephemeral(0, now)], now);
+    assert_eq!(r.rejected, 0);
+    w.compact(at(now)).unwrap();
+
+    // A restart counts the same ones, though blocks have all five.
+    drop(w);
+    let mut w = open(now);
+    let r = push(
+        &mut w,
+        vec![
+            ephemeral(6, now),
+            ephemeral(0, now + 1),
+            ephemeral(4, now + 1),
+        ],
+        now,
+    );
+    assert_eq!(r.accepted, [1, 2]);
+    w.compact(at(now)).unwrap();
+
+    // Those that ended long ago never add up, and one can return.
+    let mut now = now;
+    for i in 0..20 {
+        now += 2 * LATE;
+        let rows = vec![
+            ephemeral(10 + i, now),
+            ephemeral(1, now),
+            ephemeral(100 + i, now),
+        ];
+        assert_eq!(push(&mut w, rows, now).rejected, 0, "{i}");
+        w.compact(at(now)).unwrap();
+    }
+    let view = read_raw(&d.0, 0, u64::MAX);
+    assert_eq!(view.records.len(), 3 + 1 + 3 + 2 + 60);
+}
+
+#[test]
+fn a_restart_verifies_old_blocks_without_decoding_them() {
+    const LATE: u64 = 3_600_000_000_000;
+    let d = Temp::new();
+    let open = |now| Writer::open(&d.0, EvidenceAccess::Private, Limits::default(), now).unwrap();
+    let mut w = open(0);
+    append(&mut w, vec![point(20), point(21)]);
+    w.compact(B).unwrap();
+    append(&mut w, vec![point(B.now_ns)]);
+    w.compact(B).unwrap();
+    drop(w);
+    let decoded = |now| {
+        block::READ_GROUPS.with_borrow_mut(Vec::clear);
+        drop(open(now));
+        block::READ_GROUPS.with_borrow(Vec::len)
+    };
+    assert!(decoded(B.now_ns) > 0);
+    assert_eq!(decoded(B.now_ns + 2 * LATE), 0);
+    assert_eq!(d.manifest().damaged, 0);
+
+    // Damage in a block that is not decoded is found and accounted for.
+    let frames = d.manifest().frames;
+    let count: u64 = frames.iter().map(|f| f.count).sum();
+    assert_eq!(count, 3);
+    let path = d.0.join(ROOT).join(frames[0].name());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[12] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    drop(open(B.now_ns + 2 * LATE));
+    let m = d.manifest();
+    assert_eq!(
+        (m.damaged, m.frames.len()),
+        (frames[0].count, frames.len() - 1)
+    );
+    assert!(m.losses.iter().any(|l| l.cause == "damaged raw frame"));
+}
+
+#[test]
+fn a_series_only_in_the_wal_is_not_forgotten() {
+    let d = Temp::new();
+    let limits = Limits {
+        max_series: 1,
+        late_window_ms: 1,
+        ..Limits::default()
+    };
+    let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, 0).unwrap();
+    let now = 36_000_000_000_000 + 60_000_000_000;
+    let b = Budget { now_ns: now, ..B };
+    // Older than the late window on arrival, and not in a block.
+    let r = w.append([Ok(ephemeral(0, now - 10_000_000))], [], b);
+    assert_eq!(r.unwrap().rejected, 0);
+    let later = Budget {
+        now_ns: now + 120_000_000_000,
+        ..B
+    };
+    let r = w.append([Ok(ephemeral(1, now))], [], later).unwrap();
+    assert_eq!(r.reason.as_deref(), Some("raw series limit"));
+    w.compact(later).unwrap();
+    let r = w.append([Ok(ephemeral(1, now))], [], later).unwrap();
+    assert_eq!(r.rejected, 0);
 }
 
 #[test]

@@ -1363,6 +1363,15 @@ impl Cursor {
         self.expected = g;
         Ok(())
     }
+    /// Compare every group with its digest, which the footer has, and decode
+    /// none of them.
+    pub(super) fn verify(mut self) -> io::Result<()> {
+        for g in self.groups {
+            self.group.read(&self.file, g.offset, usize_of(g.len)?)?;
+            check(hash(&self.group.compressed) == g.digest)?;
+        }
+        Ok(())
+    }
     pub(super) fn chunks(mut self) -> impl Iterator<Item = io::Result<Vec<Record>>> {
         std::iter::from_fn(move || self.next_rows().transpose())
     }

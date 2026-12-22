@@ -166,6 +166,12 @@ impl Frame {
     fn name(&self) -> String {
         format!("block-{}-{}", self.generation, self.file)
     }
+    /// Whether the file is as it was written.
+    fn verify(&self, root: &Path) -> io::Result<()> {
+        let path = root.join(self.name());
+        let _pin = Pin::new(&path);
+        block::Cursor::open(secure::open_regular_file_read(&path)?, self)?.verify()
+    }
     fn rows(&self, root: &Path) -> io::Result<impl Iterator<Item = io::Result<Record>> + Send> {
         let path = root.join(self.name());
         let pin = Pin::new(&path);

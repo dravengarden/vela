@@ -715,9 +715,9 @@ pub struct ViewConfig {
     pub signal: Option<StreamSignal>,
     #[serde(default)]
     pub fields: Vec<String>,
-    /// Bounds of the distribution of each measured attribute.
+    /// Bounds of the distribution of each measured attribute, or `"auto"`.
     #[serde(default)]
-    pub measures: std::collections::BTreeMap<String, Vec<f64>>,
+    pub measures: std::collections::BTreeMap<String, ViewBounds>,
     #[serde(default = "default_view_step")]
     pub step: String,
     #[serde(default = "default_view_max_age")]
@@ -727,6 +727,27 @@ pub struct ViewConfig {
     /// Most kinds of records in one segment. One with more has no part in the view.
     #[serde(default = "default_view_max_rows")]
     pub max_rows: usize,
+}
+/// Bounds of a distribution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ViewBounds {
+    Listed(Vec<f64>),
+    Named(ViewBoundsName),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewBoundsName {
+    /// [`vela_fs::compute::views::View::auto_bounds`]
+    Auto,
+}
+impl ViewBounds {
+    fn resolve(&self) -> Vec<f64> {
+        match self {
+            Self::Listed(bounds) => bounds.clone(),
+            Self::Named(ViewBoundsName::Auto) => vela_fs::compute::views::View::auto_bounds(),
+        }
+    }
 }
 fn default_view_step() -> String {
     "1m".into()
@@ -751,7 +772,9 @@ impl ViewConfig {
         let view = vela_fs::compute::views::View {
             name: self.name.clone(),
             fields: self.fields.clone(),
-            measures: self.measures.clone(),
+            measures: (self.measures.iter())
+                .map(|(attr, bounds)| (attr.clone(), bounds.resolve()))
+                .collect(),
             step_ms: parse_duration_ms(&self.step)?,
             retain_seconds: parse_zeroable_duration_ms(&self.max_age)?.div_ceil(1000),
             max_bytes: parse_byte_size(&self.max_bytes_per_stream)?,
@@ -1857,11 +1880,14 @@ fn validate_config_and_load_secrets(
     for (idx, view) in cfg.views.iter().enumerate() {
         if let Err(err) = view.resolve() {
             report.error(format!("views[{idx}]"), "invalid_view", err, None);
-        } else if !names.insert(&view.name) {
+        } else if !names.insert(vela_fs::compute::views::plain(&view.name)) {
             report.error(
                 format!("views[{idx}].name"),
                 "duplicate_view",
-                format!("there is another view `{}`", view.name),
+                format!(
+                    "there is another view `{}`, up to case and punctuation",
+                    view.name
+                ),
                 None,
             );
         }
@@ -4279,7 +4305,7 @@ name = "pages"
 service = "web-*"
 signal = "logs"
 fields = ["service", "attributes.page"]
-measures = { "attributes.ms" = [10, 100.5] }
+measures = { "attributes.ms" = [10, 100.5], "attributes.bytes" = "auto" }
 step = "5m"
 max_age = "0"
 "#,
@@ -4288,6 +4314,9 @@ max_age = "0"
     let view = cfg.views[0].resolve().unwrap();
     assert_eq!((view.step_ms, view.retain_seconds), (300_000, 0));
     assert_eq!(view.measures["attributes.ms"], [10.0, 100.5]);
+    let auto = &view.measures["attributes.bytes"];
+    assert_eq!((auto[0], auto[23], auto.len()), (0.001, 0.2, 121));
+    assert!(auto.windows(2).all(|two| two[1] / two[0] < 1.281));
     for (signal, slug, applies) in [
         (StreamSignal::Logs, "web-1", true),
         (StreamSignal::Traces, "web-1", false),
@@ -4307,7 +4336,7 @@ max_age = "0"
     };
     assert!(codes(&cfg).is_empty());
     for change in [
-        |view: &mut ViewConfig| view.fields = vec!["message".into()],
+        |view: &mut ViewConfig| view.fields = vec!["body".into()],
         |view: &mut ViewConfig| view.step = "7m".into(),
         |view: &mut ViewConfig| view.signal = Some(StreamSignal::Metrics),
         |view: &mut ViewConfig| view.service = Some("*x*".into()),

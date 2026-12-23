@@ -75,13 +75,13 @@ max_memory_bytes = "4 MiB"
 
 # --- Optional views: answers that outlive the records ---
 #
-# Queries use them without naming them. `vela schema` lists what they can answer.
+# In SQL this is the table `view_http`. Plans use it without naming it.
 #
 # [[views]]
 # name = "http"
 # service = "web-*"
 # fields = ["event_name", "attributes.route", "attributes.status"]
-# measures = { "attributes.duration_ms" = [50, 100, 250, 500, 1000, 5000] }
+# measures = { "attributes.duration_ms" = "auto" }  # or bounds: [50, 100, 250]
 # step = "1h"
 # max_age = "365d"
 

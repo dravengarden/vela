@@ -3,8 +3,9 @@
 //!
 //! `views/<key>/` belongs to one definition, and `<key>` follows from it:
 //! - `view.json` — the definition, and up to when removed records are missing
-//! - `<first>-<last>-<min>-<max>.view` — the generations `first..=last`, whose
-//!   records are from the times `min..=max`
+//! - `<first>-<last>-<min>-<max>-<replaced>.view` — the generations `first..=last`,
+//!   whose records are from the times `min..=max`, without those that `replaced`
+//!   stands for, as they had a later record with the same `vela.key`
 //! - `<n>.none` — generation `n` has too many kinds of records to be worth it, or
 //!   its part was old enough to go before its segment
 //!
@@ -12,19 +13,34 @@
 //! no rule: they are in a later generation. A part outlives its segment and is
 //! kept as long as the view says. A query takes each generation either from a
 //! part or from its records, never from both.
+//!
+//! A later record can replace one that has a `vela.key`. As long as the segment is
+//! there, a part is only used if it was made without exactly the records that are
+//! replaced by now, and the owner makes it again, at the latest right before the
+//! segment is removed. After that nobody knows the key any more: a record that comes
+//! then is another one.
+
+mod part;
+mod table;
+
+use part::{Cell, Rows};
+pub use part::{Measure, Sum, Table, Wanted};
+pub use table::{Kept, Known, known};
+
 use super::streams::Source;
 use super::{Forward, Scope, bounds, project_file};
 use crate::fs_security::{self, EvidenceAccess};
+use crate::keys::{self, Current};
+use crate::scan::StoreFile;
 use crate::{FsError, SegmentMeta, layout, store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use vela_compute::{
     Binding, CheckedLogicalPlan, Engine, Op, Pacer, PhysicalPlan, PlanV1, Policy, Reducer,
-    RowSlots, Scalar as S, Summary, Type,
+    RowSlots, Summary, Type,
 };
 use vela_core::{QuerySpec, Severity};
 
@@ -33,12 +49,16 @@ const STATE: &str = "view.json";
 const PART: &str = ".view";
 const NONE: &str = ".none";
 /// Of the files, and of how records become rows. Another one is another view.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// This many parts without segments become one.
 const MERGE: usize = 32;
 /// And as long as they are no larger than this together.
 const MERGED_BYTES: u64 = 1 << 20;
-const MAX_PART: usize = 64 << 20;
+/// Bounds of the distribution of one measure.
+const MAX_BOUNDS: usize = 128;
+/// Parts of segments with keys are compared with the records that are replaced by now
+/// this often. In between, segments are read whose parts no longer fit.
+const COMPARE_MS: u64 = 60 * 60 * 1000;
 /// A part that was merged is left for queries that have already seen its name.
 const GRACE_MS: u64 = 10 * 60 * 1000;
 
@@ -69,7 +89,7 @@ impl View {
     /// What is wrong with it, if anything.
     pub fn validate(&self) -> Result<(), String> {
         let known = |attr: &str| {
-            matches!(attr, "service" | "level" | "event_name")
+            matches!(attr, "service" | "level" | "event_name" | "msg")
                 || attr
                     .strip_prefix("attributes.")
                     .is_some_and(|name| !name.is_empty())
@@ -86,7 +106,7 @@ impl View {
         for (i, field) in self.fields.iter().enumerate() {
             if !known(field) {
                 return Err(format!(
-                    "`{field}` cannot be a field: use service, level, event_name or attributes.<name>"
+                    "`{field}` cannot be a field: use service, level, event_name, msg or attributes.<name>"
                 ));
             }
             if self.fields[..i].contains(field) || self.measures.contains_key(field) {
@@ -99,12 +119,12 @@ impl View {
                     "`{attr}` cannot be a measure: use attributes.<name>"
                 ));
             }
-            if limits.len() > 64
+            if limits.len() > MAX_BOUNDS
                 || limits.iter().any(|b| !b.is_finite())
                 || limits.windows(2).any(|pair| pair[0] >= pair[1])
             {
                 return Err(format!(
-                    "the bounds of `{attr}` must be at most 64 increasing numbers"
+                    "the bounds of `{attr}` must be at most {MAX_BOUNDS} increasing numbers"
                 ));
             }
         }
@@ -123,6 +143,27 @@ impl View {
         Ok(())
     }
 
+    /// Its name in lower case, with `_` for all but ASCII letters and digits, as
+    /// languages for queries want it.
+    #[must_use]
+    pub fn plain_name(&self) -> String {
+        plain(&self.name)
+    }
+
+    /// Ten bounds for each power of ten from 0.001 to a billion, for a measure of
+    /// which nobody knows the values. Neighbours differ by at most 28%.
+    #[must_use]
+    pub fn auto_bounds() -> Vec<f64> {
+        const STEPS: [u32; 10] = [100, 125, 160, 200, 250, 315, 400, 500, 630, 800];
+        let mut bounds: Vec<f64> = (-3..9)
+            .flat_map(|power| STEPS.map(|step| (step, power)))
+            // From the text, so that 0.2 is the number that everybody means by it.
+            .filter_map(|(step, power)| format!("{step}e{}", power - 2).parse().ok())
+            .collect();
+        bounds.push(1e9);
+        bounds
+    }
+
     /// The same for definitions whose parts are the same.
     #[must_use]
     pub fn key(&self) -> String {
@@ -134,7 +175,8 @@ impl View {
     }
 
     /// Its fields in the order of the cells of a row, before its measures.
-    fn sorted(&self) -> Vec<&str> {
+    #[must_use]
+    pub fn sorted(&self) -> Vec<&str> {
         let fields: BTreeSet<_> = self.fields.iter().map(String::as_str).collect();
         fields.into_iter().collect()
     }
@@ -198,6 +240,17 @@ impl View {
     }
 }
 
+/// See [`View::plain_name`].
+#[must_use]
+pub fn plain(name: &str) -> String {
+    let letters = name.chars().map(|c| match c {
+        'A'..='Z' => c.to_ascii_lowercase(),
+        'a'..='z' | '0'..='9' => c,
+        _ => '_',
+    });
+    letters.collect()
+}
+
 /// `view.json`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
@@ -208,6 +261,9 @@ struct State {
     /// The newest time of records that are gone and in no part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uncovered_max_ms: Option<u64>,
+    /// There was a segment that can have records with a `vela.key`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keyed: bool,
 }
 impl State {
     fn read(dir: &Path) -> Option<Self> {
@@ -227,6 +283,8 @@ struct Name {
     last: u64,
     min_ms: u64,
     max_ms: u64,
+    /// Which records of a segment are left out. See [`Current::replaced`].
+    replaced: u64,
 }
 impl Name {
     fn parse(name: &str) -> Option<Self> {
@@ -240,9 +298,19 @@ impl Name {
             last: next()?,
             min_ms: next()?,
             max_ms: next()?,
+            replaced: next()?,
         };
         (numbers.next().is_none() && name.first <= name.last && name.min_ms <= name.max_ms)
             .then_some(name)
+    }
+    fn numbers(self) -> [u64; 5] {
+        [
+            self.first,
+            self.last,
+            self.min_ms,
+            self.max_ms,
+            self.replaced,
+        ]
     }
     fn file(self) -> String {
         let Self {
@@ -250,8 +318,9 @@ impl Name {
             last,
             min_ms,
             max_ms,
+            replaced,
         } = self;
-        format!("{first:020}-{last:020}-{min_ms}-{max_ms}{PART}")
+        format!("{first:020}-{last:020}-{min_ms}-{max_ms}-{replaced}{PART}")
     }
     fn within(self, other: Self) -> bool {
         self != other && other.first <= self.first && self.last <= other.last
@@ -268,7 +337,7 @@ fn size(dir: &Path, part: Name) -> u64 {
 struct Files {
     parts: Vec<Name>,
     none: BTreeSet<u64>,
-    /// Parts that a larger one replaces.
+    /// Parts that a larger one replaces, or another one of the same generation.
     merged: Vec<Name>,
 }
 impl Files {
@@ -294,436 +363,15 @@ impl Files {
         }
         Ok(files)
     }
+    /// The parts of one generation alone: one, unless its owner was interrupted when
+    /// it made another.
+    fn of(&self, n: u64) -> impl Iterator<Item = Name> {
+        let all = self.parts.iter().chain(&self.merged).copied();
+        all.filter(move |part| part.first == n && part.last == n)
+    }
     fn covers(&self, n: u64) -> bool {
         self.parts.iter().any(|p| (p.first..=p.last).contains(&n))
     }
-}
-
-/// A value of a field, or what the records of a row have of a measure.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Cell {
-    Missing,
-    Invalid,
-    Bool(bool),
-    Int(i64),
-    /// By its bits, so that nothing is lost or ordered in between.
-    Double(u64),
-    Text(Arc<str>),
-    /// Kinds of measured numbers.
-    Ints,
-    Doubles,
-}
-impl Cell {
-    fn of(value: &S) -> Self {
-        match value {
-            S::Missing => Self::Missing,
-            S::Bool(b) => Self::Bool(*b),
-            S::Int(n) => Self::Int(*n),
-            S::Double(x) => Self::Double(x.to_bits()),
-            S::String(text) => Self::Text(text.clone()),
-            _ => Self::Invalid,
-        }
-    }
-    fn scalar(&self) -> S {
-        match self {
-            Self::Missing => S::Missing,
-            Self::Bool(b) => S::Bool(*b),
-            Self::Int(n) => S::Int(*n),
-            Self::Double(bits) => S::Double(f64::from_bits(*bits)),
-            Self::Text(text) => S::String(text.clone()),
-            Self::Invalid | Self::Ints | Self::Doubles => S::Invalid,
-        }
-    }
-}
-
-// `null`, `true`, `7` and `"text"` are themselves. Others are in an array.
-impl Serialize for Cell {
-    fn serialize<T: serde::Serializer>(&self, to: T) -> Result<T::Ok, T::Error> {
-        match self {
-            Self::Missing => to.serialize_unit(),
-            Self::Bool(b) => to.serialize_bool(*b),
-            Self::Int(n) => to.serialize_i64(*n),
-            Self::Text(text) => to.serialize_str(text),
-            Self::Invalid => ["x"].serialize(to),
-            Self::Ints => ["i"].serialize(to),
-            Self::Doubles => ["d"].serialize(to),
-            Self::Double(bits) => [*bits].serialize(to),
-        }
-    }
-}
-impl<'de> Deserialize<'de> for Cell {
-    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Stored {
-            Missing(()),
-            Bool(bool),
-            Int(i64),
-            Text(Arc<str>),
-            Double([u64; 1]),
-            Kind([String; 1]),
-        }
-        Ok(match Stored::deserialize(from)? {
-            Stored::Missing(()) => Self::Missing,
-            Stored::Bool(b) => Self::Bool(b),
-            Stored::Int(n) => Self::Int(n),
-            Stored::Text(text) => Self::Text(text),
-            Stored::Double([bits]) => Self::Double(bits),
-            Stored::Kind([kind]) => match kind.as_str() {
-                "x" => Self::Invalid,
-                "i" => Self::Ints,
-                "d" => Self::Doubles,
-                _ => return Err(serde::de::Error::custom("unknown kind of cell")),
-            },
-        })
-    }
-}
-
-/// The numbers of a measure in the records of a row.
-struct Tally {
-    /// Of integers.
-    sum: Option<i128>,
-    min: S,
-    max: S,
-    counts: Vec<u64>,
-}
-impl Tally {
-    fn new(value: &S, limits: &[f64]) -> Self {
-        Self {
-            sum: matches!(value, S::Int(_)).then_some(0),
-            min: value.clone(),
-            max: value.clone(),
-            counts: vec![0; limits.len() + 1],
-        }
-    }
-    fn add(&mut self, value: &S, limits: &[f64]) {
-        let index = match *value {
-            S::Double(x) => limits.partition_point(|b| *b < x),
-            // Exact beyond 2^53, as in a reduction.
-            S::Int(n) => limits.partition_point(|b| (b.floor() as i128) < i128::from(n)),
-            _ => return,
-        };
-        self.counts[index] += 1;
-        if let (Some(sum), S::Int(n)) = (&mut self.sum, value) {
-            // 2^63 records of 2^63 are out of reach.
-            *sum += i128::from(*n);
-        }
-        if *value < self.min {
-            self.min = value.clone();
-        }
-        if *value > self.max {
-            self.max = value.clone();
-        }
-    }
-    fn merge(&mut self, other: &Self) {
-        for (a, b) in self.counts.iter_mut().zip(&other.counts) {
-            *a += b;
-        }
-        self.sum = self.sum.zip(other.sum).map(|(a, b)| a + b);
-        if other.min < self.min {
-            self.min = other.min.clone();
-        }
-        if other.max > self.max {
-            self.max = other.max.clone();
-        }
-    }
-}
-
-/// What a part starts with, as a line of JSON. Then come these columns of its rows,
-/// all of numbers of seven bits a byte, the low ones first:
-/// - the step, as a difference from the row before
-/// - each cell, as an index into `values`
-/// - how many records there are
-/// - of each measure, for the rows that have numbers: the sum if they are integers,
-///   with its sign in the lowest bit, the least and the largest as an index into
-///   `values`, and how many there are between each two bounds
-#[derive(Serialize, Deserialize)]
-struct Head {
-    version: u32,
-    name: [u64; 4],
-    /// The raw lines of the segment. Without them it is of several.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    raw_sha256: Option<String>,
-    rows: usize,
-    values: Vec<Cell>,
-}
-
-fn put(out: &mut Vec<u8>, mut n: u128) {
-    while n >= 0x80 {
-        out.push(n as u8 | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
-}
-struct Columns<'a>(&'a [u8]);
-impl Columns<'_> {
-    fn next(&mut self) -> Option<u128> {
-        let (mut n, mut shift) = (0_u128, 0);
-        loop {
-            let (&byte, rest) = self.0.split_first()?;
-            self.0 = rest;
-            n |= u128::from(byte & 0x7f).checked_shl(shift)?;
-            if byte < 0x80 {
-                return Some(n);
-            }
-            shift += 7;
-        }
-    }
-    fn number(&mut self) -> Option<u64> {
-        self.next()?.try_into().ok()
-    }
-    fn index(&mut self, len: usize) -> Option<usize> {
-        self.number()?.try_into().ok().filter(|i| *i < len)
-    }
-}
-
-/// A part as it is read. Its rows are in the order of their steps.
-struct Table {
-    raw_sha256: Option<String>,
-    values: Vec<Cell>,
-    steps: Vec<u64>,
-    /// Of each row, one after the other, as an index into `values`.
-    cells: Vec<usize>,
-    n: Vec<u64>,
-    tallies: Vec<Option<Tally>>,
-}
-impl Table {
-    fn decode(bytes: &[u8], name: Name, view: &View) -> Option<Self> {
-        let end = bytes.iter().position(|b| *b == b'\n')?;
-        let head: Head = serde_json::from_slice(&bytes[..end]).ok()?;
-        let named = [name.first, name.last, name.min_ms, name.max_ms];
-        // Each row has more than one byte.
-        if head.version != VERSION || head.name != named || head.rows > bytes.len() {
-            return None;
-        }
-        let (rows, values) = (head.rows, head.values);
-        let mut from = Columns(&bytes[end + 1..]);
-        let mut step = 0_u64;
-        let steps = (0..rows)
-            .map(|_| {
-                step = step.checked_add(from.number()?)?;
-                step.is_multiple_of(view.step_ms).then_some(step)
-            })
-            .collect::<Option<_>>()?;
-        let (fields, measures) = (view.fields.len(), view.measures.len());
-        let width = fields + measures;
-        let mut cells = vec![0; rows * width];
-        for column in 0..width {
-            for row in 0..rows {
-                cells[row * width + column] = from.index(values.len())?;
-            }
-        }
-        let n = (0..rows).map(|_| from.number()).collect::<Option<_>>()?;
-        let mut tallies: Vec<_> = (0..rows * measures).map(|_| None).collect();
-        for (column, limits) in view.measures.values().enumerate() {
-            for row in 0..rows {
-                let ints = match values[cells[row * width + fields + column]] {
-                    Cell::Ints => true,
-                    Cell::Doubles => false,
-                    _ => continue,
-                };
-                let sum = if ints {
-                    let n = from.next()?;
-                    let half = i128::try_from(n >> 1).ok()?;
-                    Some(if n & 1 == 0 { half } else { !half })
-                } else {
-                    None
-                };
-                let mut extreme = || Some(values[from.index(values.len())?].scalar());
-                let (min, max) = (extreme()?, extreme()?);
-                let whole = match (&min, &max) {
-                    (S::Int(_), S::Int(_)) => ints,
-                    (S::Double(_), S::Double(_)) => !ints,
-                    _ => false,
-                };
-                if !whole {
-                    return None;
-                }
-                let counts = (0..=limits.len()).map(|_| from.number());
-                tallies[row * measures + column] = Some(Tally {
-                    sum,
-                    min,
-                    max,
-                    counts: counts.collect::<Option<_>>()?,
-                });
-            }
-        }
-        from.0.is_empty().then_some(Self {
-            raw_sha256: head.raw_sha256,
-            values,
-            steps,
-            cells,
-            n,
-            tallies,
-        })
-    }
-
-    fn rows(self) -> Rows {
-        let mut rows = Rows::default();
-        let measures = self.tallies.len() / self.n.len().max(1);
-        let width = self.cells.len() / self.n.len().max(1);
-        let mut tallies = self.tallies.into_iter();
-        for (row, (step, n)) in self.steps.into_iter().zip(self.n).enumerate() {
-            let cells = self.cells[row * width..][..width]
-                .iter()
-                .map(|i| self.values[*i].clone())
-                .collect();
-            let tallies = tallies.by_ref().take(measures).collect();
-            rows.0.insert((step, cells), (n, tallies));
-        }
-        rows
-    }
-}
-
-/// The rows of a part by their step and cells.
-#[derive(Default)]
-struct Rows(BTreeMap<(u64, Vec<Cell>), Counted>);
-/// How many records there are, and the numbers of each measure.
-type Counted = (u64, Vec<Option<Tally>>);
-impl Rows {
-    fn add(&mut self, view: &View, t: u64, slots: &[S]) {
-        let fields = slots.len() - view.measures.len();
-        let number = |value: &S| match value {
-            S::Missing => Cell::Missing,
-            S::Int(_) => Cell::Ints,
-            S::Double(x) if x.is_finite() => Cell::Doubles,
-            _ => Cell::Invalid,
-        };
-        let cells = slots[..fields]
-            .iter()
-            .map(Cell::of)
-            .chain(slots[fields..].iter().map(number))
-            .collect();
-        let (n, tallies) = self
-            .0
-            .entry((t - t % view.step_ms, cells))
-            .or_insert_with(|| {
-                let measured = slots[fields..].iter().zip(view.measures.values());
-                let tally = |(value, limits): (&S, &Vec<f64>)| {
-                    matches!(number(value), Cell::Ints | Cell::Doubles)
-                        .then(|| Tally::new(value, limits))
-                };
-                (0, measured.map(tally).collect())
-            });
-        *n += 1;
-        for ((tally, value), limits) in tallies
-            .iter_mut()
-            .zip(&slots[fields..])
-            .zip(view.measures.values())
-        {
-            if let Some(tally) = tally {
-                tally.add(value, limits);
-            }
-        }
-    }
-    fn encode(&self, name: Name, raw_sha256: Option<String>) -> Result<Vec<u8>, FsError> {
-        let mut places = BTreeMap::new();
-        for ((_, cells), (_, tallies)) in &self.0 {
-            let extremes = tallies.iter().flatten().flat_map(|t| [&t.min, &t.max]);
-            for cell in cells.iter().cloned().chain(extremes.map(Cell::of)) {
-                places.insert(cell, 0);
-            }
-        }
-        for (i, place) in places.values_mut().enumerate() {
-            *place = i as u128;
-        }
-        let mut out = serde_json::to_vec(&Head {
-            version: VERSION,
-            name: [name.first, name.last, name.min_ms, name.max_ms],
-            raw_sha256,
-            rows: self.0.len(),
-            values: places.keys().cloned().collect(),
-        })?;
-        out.push(b'\n');
-        let mut before = 0;
-        for (step, _) in self.0.keys() {
-            put(&mut out, u128::from(step - before));
-            before = *step;
-        }
-        let (width, measures) = self
-            .0
-            .first_key_value()
-            .map_or((0, 0), |(key, row)| (key.1.len(), row.1.len()));
-        for column in 0..width {
-            for (_, cells) in self.0.keys() {
-                put(&mut out, places[&cells[column]]);
-            }
-        }
-        for (n, _) in self.0.values() {
-            put(&mut out, u128::from(*n));
-        }
-        for column in 0..measures {
-            for tally in self.0.values().filter_map(|row| row.1[column].as_ref()) {
-                if let Some(sum) = tally.sum {
-                    let sign = u128::from(sum < 0);
-                    put(
-                        &mut out,
-                        (if sum < 0 { !sum } else { sum } as u128) << 1 | sign,
-                    );
-                }
-                put(&mut out, places[&Cell::of(&tally.min)]);
-                put(&mut out, places[&Cell::of(&tally.max)]);
-                for n in &tally.counts {
-                    put(&mut out, u128::from(*n));
-                }
-            }
-        }
-        Ok(out)
-    }
-    fn merge(&mut self, other: Self) {
-        for (key, (n, tallies)) in other.0 {
-            match self.0.entry(key) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert((n, tallies));
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    let (sum, mine) = entry.get_mut();
-                    *sum += n;
-                    for (a, b) in mine.iter_mut().zip(&tallies) {
-                        if let (Some(a), Some(b)) = (a, b) {
-                            a.merge(b);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Write a part. Returns its size.
-fn write_part(
-    dir: &Path,
-    name: Name,
-    raw_sha256: Option<String>,
-    rows: &Rows,
-    access: EvidenceAccess,
-) -> Result<u64, FsError> {
-    let body = zstd::bulk::compress(&rows.encode(name, raw_sha256)?, 6)?;
-    let path = dir.join(name.file());
-    let mut temp = fs_security::create_pinned_evidence_temp_file(&path, access)?;
-    let file = temp.file_mut()?;
-    file.write_all(&Sha256::digest(&body))?;
-    file.write_all(&body)?;
-    match temp.sync_and_publish(&path)? {
-        fs_security::AtomicWriteOutcome::Synced => {}
-        fs_security::AtomicWriteOutcome::PublishedUnsynced(err) => return Err(err.into()),
-    }
-    Ok(body.len() as u64 + 32)
-}
-
-/// Read a part. `None` if it is damaged or of something else.
-fn read_part(dir: &Path, name: Name, view: &View, pace: Option<&Pacer>) -> Option<Table> {
-    let bytes = super::bounded(&dir.join(name.file()), MAX_PART, pace).ok()?;
-    let (sum, body) = bytes.split_at_checked(32)?;
-    if *sum != *Sha256::digest(body) {
-        return None;
-    }
-    let mut plain = Vec::new();
-    let from = zstd::stream::read::Decoder::new(body).ok()?;
-    from.take(8 * MAX_PART as u64)
-        .read_to_end(&mut plain)
-        .ok()?;
-    Table::decode(&plain, name, view)
 }
 
 /// The views of a stream that can be read.
@@ -737,6 +385,55 @@ fn views(stream: &Path) -> Vec<(PathBuf, State)> {
         .collect();
     views.sort_by(|a, b| a.0.cmp(&b.0));
     views
+}
+
+/// The directories of views that no reader understands, as their definition is
+/// damaged or they are of another version.
+fn unreadable(stream: &Path) -> Vec<PathBuf> {
+    let entries = stream.join(DIR).read_dir().into_iter().flatten().flatten();
+    let mut dirs: Vec<_> = entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .filter(|dir| State::read(dir).is_none())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// Those of an older version.
+fn outdated(stream: &Path) -> Vec<PathBuf> {
+    #[derive(Deserialize)]
+    struct Versioned {
+        version: u32,
+    }
+    let mut dirs = unreadable(stream);
+    dirs.retain(|dir| {
+        fs_security::read_regular_file_bounded(&dir.join(STATE), 256 << 10)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .is_some_and(|state: Versioned| state.version < VERSION)
+    });
+    dirs
+}
+
+/// Remove the files of a view, and nothing else. The definition goes last, so that
+/// what is left after a crash is still known as one. Returns their size.
+fn remove_view(dir: &Path) -> Result<u64, FsError> {
+    let mut removed = 0;
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        if name.ends_with(PART) || name.ends_with(NONE) {
+            removed += entry.metadata()?.len();
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    let state = dir.join(STATE);
+    removed += state.symlink_metadata()?.len();
+    std::fs::remove_file(state)?;
+    let _ = std::fs::remove_dir(dir);
+    Ok(removed)
 }
 
 /// Make `wanted` the views of a stream, as its owner. Others keep what they
@@ -761,6 +458,7 @@ pub fn declare(stream: &Path, wanted: &[View], access: EvidenceAccess) -> Result
                 // A new view has nothing of what is already gone.
                 None => crate::pruned_watermark_checked(stream)?,
             },
+            keyed: known.as_ref().is_some_and(|known| known.keyed),
         };
         let same = known.is_some_and(|known| known.active && known.view == *view);
         if !same {
@@ -794,6 +492,44 @@ pub(crate) fn last_generation(stream: &Path) -> Option<u64> {
         .max()
 }
 
+/// Which records of a segment later ones replace. See [`Current::replaced`].
+pub(super) fn replaced(meta: &SegmentMeta, current: &Current) -> Option<u64> {
+    if keys::segment_may_have_key(meta) {
+        current.replaced()
+    } else {
+        Some(0)
+    }
+}
+
+/// The files of a stream, and which of their records are current.
+fn current_files(stream: &Path) -> Result<Vec<StoreFile>, FsError> {
+    let listing = layout::list_for_query(stream, None)?;
+    let mut unlisted = listing.unreadable;
+    let mut files = crate::scan::files(listing);
+    let has_key = |file: &StoreFile| file.meta.as_ref().is_some_and(keys::segment_may_have_key);
+    // Without a key in a segment there is nothing to replace in it.
+    if !files.iter().any(has_key) {
+        return Ok(files);
+    }
+    let mut older = Vec::new();
+    if unlisted > 0 {
+        // A file that cannot be listed only replaces records of those before it.
+        let listed: BTreeSet<_> = files.iter().filter_map(|f| generation(&f.path)).collect();
+        let names = layout::store_names(stream)?.into_iter().map(|(n, _)| n);
+        if let Some(lost) = names.filter(|n| !listed.contains(n)).max() {
+            let is_older = |file: &StoreFile| generation(&file.path).is_none_or(|n| n < lost);
+            (older, files) = files.into_iter().partition(is_older);
+            for file in &mut older {
+                file.current = Current::unknown();
+            }
+            unlisted = 0;
+        }
+    }
+    keys::resolve_for_files(stream, &mut files, unlisted, None, &super::fast());
+    older.append(&mut files);
+    Ok(older)
+}
+
 /// To be called before the records of generation `n` are removed for good.
 /// They are at most as new as the retention watermark says.
 pub(crate) fn before_removal(stream: &Path, n: u64) -> Result<(), FsError> {
@@ -802,13 +538,104 @@ pub(crate) fn before_removal(stream: &Path, n: u64) -> Result<(), FsError> {
     }
     let removed = crate::pruned_watermark_checked(stream)?;
     let access = fs_security::detect_existing_dir_evidence_access(stream)?;
+    let mut files = None;
     for (dir, mut state) in views(stream) {
-        if state.uncovered_max_ms < removed && !Files::list(&dir)?.covers(n) {
+        let mut covered = Files::list(&dir)?.covers(n);
+        if covered && state.keyed {
+            if files.is_none() {
+                files = Some(current_files(stream)?);
+            }
+            covered = finish(
+                stream,
+                &dir,
+                &state.view,
+                n,
+                files.as_deref().unwrap_or(&[]),
+                access,
+            )?;
+        }
+        if state.uncovered_max_ms < removed && !covered {
             state.uncovered_max_ms = removed;
             state.write(&dir, access)?;
         }
     }
     Ok(())
+}
+
+/// Make the part of a generation what it has to stay. Returns whether there is one.
+fn finish(
+    stream: &Path,
+    dir: &Path,
+    view: &View,
+    n: u64,
+    files: &[StoreFile],
+    access: EvidenceAccess,
+) -> Result<bool, FsError> {
+    let old: Vec<_> = Files::list(dir)?.of(n).collect();
+    if old.is_empty() {
+        // One of several, which was finished with them.
+        return Ok(true);
+    }
+    let is_there = |file: &&StoreFile| file.meta.is_some() && generation(&file.path) == Some(n);
+    if let Some(StoreFile {
+        path,
+        meta: Some(meta),
+        current,
+        ..
+    }) = files.iter().find(is_there)
+    {
+        let now = replaced(meta, current);
+        if let Some(fits) = old.iter().find(|old| now == Some(old.replaced)) {
+            replace(dir, *fits, &old)?;
+            return Ok(true);
+        }
+        if let Some(Built::Part(name, table)) = now.map(|_| build(view, path, meta, current)) {
+            part::write(dir, name, &table, access)?;
+            replace(dir, name, &old)?;
+            return Ok(true);
+        }
+    } else if !payload_is_there(stream, n)? {
+        // Its records went before, and this is only the rest of the removal.
+        return Ok(true);
+    }
+    // It could count records that others replaced.
+    skip(dir, n, access)?;
+    for old in old {
+        std::fs::remove_file(dir.join(old.file()))?;
+    }
+    Ok(false)
+}
+
+/// Remove other versions of a part. Their segment is there for who wants to read them.
+fn replace(dir: &Path, part: Name, old: &[Name]) -> Result<u64, FsError> {
+    let mut removed = 0;
+    for old in old.iter().filter(|old| **old != part) {
+        removed += size(dir, *old);
+        std::fs::remove_file(dir.join(old.file()))?;
+    }
+    Ok(removed)
+}
+
+/// Whether the records of a generation are still there, readable or not.
+fn payload_is_there(stream: &Path, n: u64) -> Result<bool, FsError> {
+    use layout::StoreName::{Active, Segment};
+    for entry in stream.read_dir()? {
+        let name = entry?.file_name();
+        let known = name.to_str().and_then(layout::parse_store_name);
+        if matches!(known, Some(Segment(at) | Active(at)) if at == n) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn touch(path: &Path) {
+    let file = std::fs::File::options().append(true).open(path);
+    let _ = file.and_then(|file| file.set_modified(std::time::SystemTime::now()));
+}
+fn age_ms(path: &Path) -> Option<u128> {
+    let modified = path.symlink_metadata().and_then(|m| m.modified()).ok()?;
+    Some(modified.elapsed().ok()?.as_millis())
 }
 
 /// What the owner does for the views of a stream now and then: make missing
@@ -822,12 +649,21 @@ pub(crate) fn maintain(
 ) -> Result<(u64, u64), FsError> {
     let (mut added, mut removed) = (0, 0);
     for (dir, state) in views(stream) {
+        let mut state = state;
         if state.active {
-            added += fill(stream, &dir, &state.view, access, stop)?;
+            let (more, less) = fill(stream, &dir, &mut state, access, stop)?;
+            added += more;
+            removed += less;
         }
         let (more, less) = tidy(stream, &dir, state, access, now_ms)?;
         added += more;
         removed += less;
+    }
+    // By now there are new parts for what is there.
+    if !stop() {
+        for dir in outdated(stream) {
+            removed += remove_view(&dir)?;
+        }
     }
     Ok((added, removed))
 }
@@ -873,12 +709,16 @@ pub fn maintain_unopened(
 fn fill(
     stream: &Path,
     dir: &Path,
-    view: &View,
+    state: &mut State,
     access: EvidenceAccess,
     stop: &dyn Fn() -> bool,
-) -> Result<u64, FsError> {
+) -> Result<(u64, u64), FsError> {
     let files = Files::list(dir)?;
-    let lacks = |n: u64| !files.none.contains(&n) && !files.covers(n);
+    let compare =
+        state.keyed && age_ms(&dir.join(STATE)).is_some_and(|age| age >= u128::from(COMPARE_MS));
+    let lacks = |n: u64| {
+        !files.none.contains(&n) && (!files.covers(n) || compare && files.of(n).next().is_some())
+    };
     let sealed = |name: &std::ffi::OsStr| match name.to_str().and_then(layout::parse_store_name) {
         Some(layout::StoreName::Index(n)) => Some(n),
         _ => None,
@@ -888,36 +728,48 @@ fn fill(
         any |= sealed(&entry?.file_name()).is_some_and(lacks);
     }
     if !any {
-        return Ok(0);
+        return Ok((0, 0));
     }
-    let mut segments: Vec<_> = layout::list_for_query(stream, None)?
-        .segments
+    let mut segments: Vec<_> = current_files(stream)?
         .into_iter()
-        .filter_map(|(path, meta)| match generation(&path) {
-            Some(n) if lacks(n) && meta.raw_prefix_sha256.is_some() => Some((n, path, meta)),
-            _ => None,
+        .filter_map(|file| {
+            let (n, meta) = (generation(&file.path)?, file.meta?);
+            // If it is not known which records are current, this is tried again later.
+            let replaced = replaced(&meta, &file.current)?;
+            let old: Vec<_> = files.of(n).collect();
+            let fits = matches!(old[..], [old] if old.replaced == replaced);
+            (lacks(n) && !fits && meta.raw_prefix_sha256.is_some()).then_some((
+                n,
+                old,
+                file.path,
+                meta,
+                file.current,
+            ))
         })
         .collect();
     segments.sort_unstable_by_key(|(n, ..)| std::cmp::Reverse(*n));
-    let mut added = 0;
-    for (n, path, meta) in segments {
+    let (mut added, mut removed) = (0, 0);
+    for (n, old, path, meta, current) in segments {
         if stop() {
-            break;
+            return Ok((added, removed));
         }
-        match build(view, &path, &meta) {
-            Some((min_ms, max_ms, rows)) => {
-                let name = Name {
-                    first: n,
-                    last: n,
-                    min_ms,
-                    max_ms,
-                };
-                added += write_part(dir, name, meta.raw_prefix_sha256, &rows, access)?;
+        if !state.keyed && keys::segment_may_have_key(&meta) {
+            state.keyed = true;
+            state.write(dir, access)?;
+        }
+        match build(&state.view, &path, &meta, &current) {
+            Built::Part(name, table) => {
+                added += part::write(dir, name, &table, access)?;
+                removed += replace(dir, name, &old)?;
             }
-            None => skip(dir, n, access)?,
+            Built::Nothing if old.is_empty() => skip(dir, n, access)?,
+            Built::Nothing => {}
         }
     }
-    Ok(added)
+    if compare {
+        touch(&dir.join(STATE));
+    }
+    Ok((added, removed))
 }
 
 /// Make no part of this generation again.
@@ -934,8 +786,16 @@ pub(super) fn generation(path: &Path) -> Option<u64> {
     }
 }
 
-/// The rows of a segment. `None` if it is damaged or has too many.
-fn build(view: &View, path: &Path, meta: &SegmentMeta) -> Option<(u64, u64, Rows)> {
+/// What became of a segment.
+enum Built {
+    Part(Name, Table),
+    /// It is damaged, or has too many kinds of records.
+    Nothing,
+}
+fn build(view: &View, path: &Path, meta: &SegmentMeta, current: &Current) -> Built {
+    let (Some(n), Some(replaced)) = (generation(path), replaced(meta, current)) else {
+        return Built::Nothing;
+    };
     let plan = view.projection();
     let pace = super::fast();
     let spec = QuerySpec::default();
@@ -945,8 +805,7 @@ fn build(view: &View, path: &Path, meta: &SegmentMeta) -> Option<(u64, u64, Rows
         counted: false,
     };
     let keep = vec![true; meta.blocks.as_ref().map_or(0, |b| b.parts.len())];
-    let all = crate::keys::Current::default();
-    let source = Source::new(path, meta, &all, &keep);
+    let source = Source::new(path, meta, current, &keep);
     let mut rows = Rows::default();
     let (mut min_ms, mut max_ms) = (u64::MAX, 0);
     let intact = project_file(
@@ -955,14 +814,30 @@ fn build(view: &View, path: &Path, meta: &SegmentMeta) -> Option<(u64, u64, Rows
         &pace,
         what,
         &mut Forward(|t, row: &mut RowSlots| {
-            if rows.0.len() <= view.max_rows {
+            if rows.len() <= view.max_rows {
                 rows.add(view, t, &row.0);
                 min_ms = min_ms.min(t);
                 max_ms = max_ms.max(t);
             }
         }),
     );
-    (intact && min_ms <= max_ms && rows.0.len() <= view.max_rows).then_some((min_ms, max_ms, rows))
+    if rows.len() == 0 && replaced != 0 {
+        // Others have replaced all of its records, and a part has to say so.
+        (min_ms, max_ms) = (meta.min_ts_ms, meta.max_ts_ms);
+    }
+    if !intact || min_ms > max_ms || rows.len() > view.max_rows {
+        return Built::Nothing;
+    }
+    let name = Name {
+        first: n,
+        last: n,
+        min_ms,
+        max_ms,
+        replaced,
+    };
+    let mut table = rows.table(view);
+    table.raw_sha256.clone_from(&meta.raw_prefix_sha256);
+    Built::Part(name, table)
 }
 
 fn tidy(
@@ -990,17 +865,6 @@ fn tidy(
         // It says nothing once the segment is gone.
         if !present.contains(n) && last_generation(stream) != Some(*n) {
             let _ = std::fs::remove_file(dir.join(format!("{n:020}{NONE}")));
-        }
-    }
-    for part in &files.merged {
-        let path = dir.join(part.file());
-        let age = path
-            .symlink_metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| at.elapsed().ok());
-        if age.is_some_and(|age| age.as_millis() >= u128::from(GRACE_MS)) {
-            removed += remove(part)?;
         }
     }
 
@@ -1041,6 +905,18 @@ fn tidy(
         removed += remove(part)?;
     }
 
+    for part in &files.merged {
+        let age = age_ms(&dir.join(part.file()));
+        // One that is too old must not come back with another version.
+        let is_old = files
+            .parts
+            .iter()
+            .any(|now| gone.contains(now) && part.within(*now));
+        if is_old || age.is_some_and(|age| age >= u128::from(GRACE_MS)) {
+            removed += remove(part)?;
+        }
+    }
+
     // Parts of which no segment is left, next to each other.
     let mut group: Vec<Name> = Vec::new();
     let mut bytes = 0;
@@ -1071,22 +947,23 @@ fn tidy(
 /// Make one part of several. A damaged one keeps all of them as they are.
 fn merge(dir: &Path, view: &View, group: &[Name], access: EvidenceAccess) -> Result<u64, FsError> {
     let mut rows = Rows::default();
-    let mut name = group[0];
+    let mut name = Name {
+        replaced: 0,
+        ..group[0]
+    };
     for part in group {
-        let Some(more) = read_part(dir, *part, view, None) else {
+        let Some(more) = part::read(dir, *part, view, &Wanted::all(view), None) else {
             return Ok(0);
         };
-        rows.merge(more.rows());
+        rows.merge(&more);
         name.last = name.last.max(part.last);
         name.min_ms = name.min_ms.min(part.min_ms);
         name.max_ms = name.max_ms.max(part.max_ms);
     }
-    let added = write_part(dir, name, None, &rows, access)?;
+    let added = part::write(dir, name, &rows.table(view), access)?;
     // The old ones wait for their time from now.
     for part in group {
-        let path = dir.join(part.file());
-        let file = std::fs::File::options().append(true).open(path);
-        let _ = file.and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        touch(&dir.join(part.file()));
     }
     Ok(added)
 }
@@ -1176,12 +1053,52 @@ pub(super) struct Chosen {
 
 /// The generations of a stream when a query began.
 pub(super) struct Listed<'a> {
-    /// Those that can be read instead of a part.
-    pub(super) segments: BTreeMap<u64, &'a SegmentMeta>,
+    /// Those that can be read instead of a part, and what [`replaced`] says of them.
+    pub(super) segments: BTreeMap<u64, (&'a SegmentMeta, Option<u64>)>,
     /// Those that have any file.
     pub(super) present: BTreeSet<u64>,
     /// Only use parts for what is not there.
     pub(super) history_only: bool,
+}
+
+/// What a part has the records of.
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Gone,
+    /// A segment that is still there.
+    Segment(&'a SegmentMeta),
+}
+
+impl<'a> Listed<'a> {
+    /// `None` if the part must not be used, as its records are read, or are not known
+    /// to be gone, or others have replaced some since.
+    fn origin(&self, part: Name) -> Option<Origin<'a>> {
+        if self.present.range(part.first..=part.last).next().is_none() {
+            return Some(Origin::Gone);
+        }
+        if self.history_only || part.first != part.last {
+            return None;
+        }
+        let (meta, replaced) = self.segments.get(&part.first)?;
+        (*replaced == Some(part.replaced)).then_some(Origin::Segment(meta))
+    }
+}
+
+/// A part, unless it is damaged or not of the segment that is there.
+fn read_part(
+    dir: &Path,
+    name: Name,
+    view: &View,
+    wanted: &Wanted,
+    origin: Origin<'_>,
+    pace: &Pacer,
+) -> Option<Table> {
+    part::read(dir, name, view, wanted, Some(pace)).filter(|table| match origin {
+        Origin::Gone => true,
+        Origin::Segment(meta) => {
+            table.raw_sha256.is_some() && table.raw_sha256 == meta.raw_prefix_sha256
+        }
+    })
 }
 
 /// What a view did for a query.
@@ -1253,36 +1170,25 @@ impl Chosen {
         engine: &mut Engine<'_>,
         stream: &Listed<'_>,
     ) -> Used {
-        let Listed {
-            segments,
-            present,
-            history_only,
-        } = stream;
         let mut used = Used::default();
         let (from_ms, to_ms) = bounds(spec);
         let mut across = BTreeSet::new();
+        let wanted = Wanted::all(&self.view);
         for part in &self.files.parts {
             if pace.expired() {
                 break;
             }
-            let gone = present.range(part.first..=part.last).count() == 0;
-            let live = (part.first == part.last)
-                .then(|| segments.get(&part.first))
-                .flatten();
-            if !gone && (*history_only || live.is_none()) {
+            let Some(origin) = stream.origin(*part) else {
                 continue;
-            }
+            };
+            let gone = matches!(origin, Origin::Gone);
             if part.max_ms < from_ms
                 || part.min_ms > to_ms
                 || !p.intersects(part.min_ms, part.max_ms)
             {
                 continue;
             }
-            let read = read_part(&self.dir, *part, &self.view, Some(pace)).filter(|table| {
-                live.is_none_or(|meta| {
-                    table.raw_sha256.is_some() && table.raw_sha256 == meta.raw_prefix_sha256
-                })
-            });
+            let read = read_part(&self.dir, *part, &self.view, &wanted, origin, pace);
             let Some(table) = read else {
                 used.damaged += usize::from(gone && !pace.expired());
                 continue;
@@ -1338,10 +1244,8 @@ impl Chosen {
         places: &[(u64, Place)],
     ) -> Option<()> {
         let fields = self.view.fields.len();
-        let measures = self.view.measures.len();
-        let width = fields + measures;
         // Whether the records of a row match depends on two of its cells.
-        let of = |row: usize, at: Option<usize>| at.map(|at| table.cells[row * width + at]);
+        let of = |row: usize, at: Option<usize>| at.map(|at| table.cells[at][row] as usize);
         let who = |row| (of(row, self.how.service), of(row, self.how.level));
         let text = |value: Option<usize>| match value.map(|i| &table.values[i]) {
             Some(Cell::Text(text)) => Some(text.clone()),
@@ -1354,7 +1258,7 @@ impl Chosen {
                 to_ms: None,
                 ..spec.clone()
             };
-            for row in 0..table.n.len() {
+            for row in 0..table.len() {
                 let who = who(row);
                 if matches.contains_key(&who) {
                     continue;
@@ -1370,34 +1274,59 @@ impl Chosen {
             }
         }
         let all_limits: Vec<&Vec<f64>> = self.view.measures.values().collect();
-        let scalars: Vec<S> = table.values.iter().map(Cell::scalar).collect();
+        let scalars = table.values();
+        // The numbers of each measure up to this row, and those in each bucket.
+        let mut numbers = vec![0; table.measures.len()];
+        let mut dense: Vec<Vec<u64>> = (all_limits.iter())
+            .map(|limits| vec![0; limits.len() + 1])
+            .collect();
         let mut places = places.iter().peekable();
         let mut slots = p.row();
-        for (row, (step, n)) in table.steps.iter().zip(&table.n).enumerate() {
+        for (row, (step, n)) in table.steps.iter().zip(&table.counts).enumerate() {
             if row % 4096 == 4095 && !pace.batch(0) {
                 break;
             }
             while places.next_if(|(at, _)| at < step).is_some() {}
+            // Of a measure, the number of its next row.
+            let mut here = vec![None; numbers.len()];
+            for ((here, at), measure) in here.iter_mut().zip(&mut numbers).zip(&table.measures) {
+                if measure.rows.get(*at) == Some(&(row as u32)) {
+                    *here = Some(*at);
+                    *at += 1;
+                }
+            }
             let inside = matches!(places.peek(), Some((_, Place::Inside)));
             if !inside || !matches.get(&who(row)).unwrap_or(&true) {
                 continue;
             }
+            for ((here, measure), counts) in here.iter().zip(&table.measures).zip(&mut dense) {
+                if let Some(at) = here {
+                    counts.fill(0);
+                    for &(bucket, n) in measure.buckets(*at) {
+                        counts[usize::from(bucket)] = n;
+                    }
+                }
+            }
             let mut summaries = Vec::with_capacity(self.how.cells.len());
             for (slot, &cell) in slots.0.iter_mut().zip(&self.how.cells) {
-                let tally = cell.checked_sub(fields).and_then(|measure| {
-                    let tally = table.tallies[row * measures + measure].as_ref()?;
-                    Some((tally, all_limits[measure]))
-                });
-                *slot = match tally {
-                    Some((tally, _)) => tally.min.clone(),
-                    None => scalars[table.cells[row * width + cell]].clone(),
+                let numbers = cell.checked_sub(fields).and_then(|i| Some((i, here[i]?)));
+                let Some((i, at)) = numbers else {
+                    *slot = scalars[table.cells[cell][row] as usize].clone();
+                    summaries.push(None);
+                    continue;
                 };
-                summaries.push(tally.map(|(tally, limits)| Summary {
-                    sum: tally.sum,
-                    min: &tally.min,
-                    max: &tally.max,
-                    counts: &tally.counts,
-                    bounds: limits,
+                let measure = &table.measures[i];
+                let min = &scalars[measure.min[at] as usize];
+                *slot = min.clone();
+                summaries.push(Some(Summary {
+                    sum: match measure.sums[at] {
+                        Sum::Ints(sum) => Some(sum),
+                        Sum::Doubles(_) => None,
+                    },
+                    min,
+                    max: &scalars[measure.max[at] as usize],
+                    counts: &dense[i],
+                    bounds: all_limits[i],
                 }));
             }
             engine.push_summary(*step, &mut slots, *n, &summaries);
@@ -1427,6 +1356,8 @@ pub struct ViewReport {
     pub bytes: u64,
     /// Segments without a part, mostly as they have too many kinds of records.
     pub skipped: usize,
+    /// Some segments had records with a `vela.key`.
+    pub keyed: bool,
 }
 
 /// The views of a stream.
@@ -1446,6 +1377,7 @@ pub fn report(stream: &Path) -> Vec<ViewReport> {
             parts: files.parts.len(),
             bytes: files.parts.iter().map(|part| size(&dir, *part)).sum(),
             skipped: files.none.len(),
+            keyed: state.keyed,
         });
     }
     reports
@@ -1456,6 +1388,10 @@ pub fn report(stream: &Path) -> Vec<ViewReport> {
 pub struct HistoryReport {
     /// The name of the directory of the stream.
     pub stream: String,
+    /// The name of the view, and what tells it from others with this name.
+    pub view: String,
+    #[serde(skip)]
+    pub key: String,
     pub fields: Vec<String>,
     /// Numbers that `sum`, `min`, `max` and `histogram` can use, with the bounds
     /// that a histogram can have. Nothing else can be done with them.
@@ -1468,37 +1404,47 @@ pub struct HistoryReport {
     /// Up to then, records are missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_up_to_ms: Option<u64>,
+    /// Some records had a `vela.key`. One that was replaced after its segment was
+    /// removed counts as well as the one that replaced it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keyed: bool,
 }
 
-/// What the views of all streams below `root` can answer.
+/// What the views of all streams below `root` can answer, and those directories of
+/// views that cannot be read, below `root`.
 pub fn histories(
     root: &Path,
     signal: crate::SignalFilter,
     pace: &Pacer,
-) -> Result<Vec<HistoryReport>, FsError> {
-    let mut all = Vec::new();
+) -> Result<(Vec<HistoryReport>, Vec<PathBuf>), FsError> {
+    let (mut all, mut lost) = (Vec::new(), Vec::new());
     crate::visit_data_streams(root, signal, Some(pace), |stream| {
         let name = stream
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let below = |dir: PathBuf| dir.strip_prefix(root).map(Path::to_path_buf).unwrap_or(dir);
+        lost.extend(unreadable(stream).into_iter().map(below));
         for known in report(stream) {
             if let (Some(from_ms), Some(to_ms)) = (known.from_ms, known.to_ms) {
                 let step = known.view.step_ms;
                 all.push(HistoryReport {
                     stream: name.clone(),
+                    view: known.view.name.clone(),
+                    key: known.view.key(),
                     fields: known.view.fields,
                     measures: known.view.measures,
                     step_ms: known.view.step_ms,
                     from_ms: from_ms / step * step,
                     to_ms: to_ms / step * step + step - 1,
                     missing_up_to_ms: known.missing_up_to_ms,
+                    keyed: known.keyed,
                 });
             }
         }
         Ok(vec![])
     })?;
-    Ok(all)
+    Ok((all, lost))
 }
 
 #[cfg(test)]
@@ -1705,6 +1651,118 @@ mod tests {
         let (values, reasons) = stream.ask();
         assert_eq!(values, answer(1));
         assert_eq!(reasons, ["requested range overlaps pruned data"]);
+    }
+
+    /// Writes one record with a key, and seals it if wanted.
+    fn keyed(stream: &mut Stream, second: u64, key: &str, ms: u64, seal: bool) {
+        let time = (T0 + second * 1000) * 1_000_000;
+        let mut record = LogRecord {
+            time_unix_nano: Some(time),
+            received_unix_nano: time,
+            ..LogRecord::default()
+        };
+        let of = &mut record.attributes;
+        of.insert("route".into(), json!("/0"));
+        of.insert("ms".into(), json!(ms));
+        of.insert("vela.key".into(), json!(key));
+        stream.store.write(&record, None).unwrap();
+        stream.store.maintain_report(T0, seal).unwrap();
+    }
+    fn total(stream: &Stream) -> (serde_json::Value, serde_json::Value, Vec<String>) {
+        let (rows, reasons) = stream.ask();
+        assert_eq!(rows.len(), 1, "{reasons:?} {:?}", stream.files().parts);
+        (rows[0][1].clone(), rows[0][2].clone(), reasons)
+    }
+
+    #[test]
+    fn a_part_is_made_again_for_replaced_records() {
+        let mut stream = Stream::new("replaced", &definition());
+        keyed(&mut stream, 0, "a", 1, false);
+        keyed(&mut stream, 0, "b", 10, true);
+        let first = stream.files().parts[0];
+        assert_eq!(first.replaced, 0);
+        // The part no longer fits, also if the later record is in no segment yet.
+        keyed(&mut stream, 1, "a", 100, false);
+        assert_eq!(stream.files().parts, [first]);
+        assert_eq!(total(&stream), (json!(2), json!(110), vec![]));
+        keyed(&mut stream, 2, "c", 1000, true);
+        assert_eq!(total(&stream), (json!(3), json!(1110), vec![]));
+        // After an hour it is made again, and the old one goes.
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_mins(61);
+        let state = std::fs::File::options()
+            .append(true)
+            .open(stream.view().join(STATE))
+            .unwrap();
+        state.set_modified(hour_ago).unwrap();
+        maintain(&stream.dir, ACCESS, T0, &|| false).unwrap();
+        let parts = stream.files().parts;
+        assert!(parts.len() == 2 && parts[0].replaced != 0, "{parts:?}");
+        assert_eq!(total(&stream), (json!(3), json!(1110), vec![]));
+        assert_eq!(
+            maintain(&stream.dir, ACCESS, T0, &|| false).unwrap(),
+            (0, 0)
+        );
+        // An interrupted owner leaves both, and the wrong one can be the first.
+        let view = stream.view();
+        std::fs::copy(
+            view.join(parts[0].file()),
+            view.join(
+                Name {
+                    replaced: 7,
+                    ..parts[0]
+                }
+                .file(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(total(&stream), (json!(3), json!(1110), vec![]));
+        // All records of a generation can be replaced, and the last ones before it goes.
+        keyed(&mut stream, 3, "b", 10_000, false);
+        // A removal that stops after the first file goes on with the part as it is.
+        before_removal(&stream.dir, 1).unwrap();
+        let done = stream.files().parts[0];
+        let segments = std::fs::read_dir(&stream.dir).unwrap();
+        let mut segments: Vec<_> = segments
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|end| end == "col"))
+            .collect();
+        segments.sort();
+        std::fs::remove_file(&segments[0]).unwrap();
+        before_removal(&stream.dir, 1).unwrap();
+        assert_eq!(stream.files().parts[0], done);
+        std::fs::remove_file(stream.dir.join(layout::idx_name(1))).unwrap();
+        stream.store.maintain_report(T0 + 9_000_000, false).unwrap();
+        assert_eq!(total(&stream), (json!(3), json!(11_100), vec![]));
+        assert!(stream.files().merged.is_empty());
+        // Nobody knows the key of a record that is gone.
+        keyed(&mut stream, 9000, "a", 5, false);
+        assert_eq!(total(&stream).0, json!(4));
+        assert!(report(&stream.dir)[0].keyed);
+    }
+
+    #[test]
+    fn a_part_without_knowledge_of_the_keys_does_not_outlive_its_segment() {
+        let mut stream = Stream::new("unknown-keys", &definition());
+        keyed(&mut stream, 0, "a", 1, true);
+        keyed(&mut stream, 1, "b", 10, true);
+        assert_eq!(stream.files().parts.len(), 2);
+        // Which records the damaged segment replaces cannot be told.
+        let _ = std::fs::remove_dir_all(stream.dir.join("keys"));
+        let damaged = std::fs::read_dir(&stream.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|end| end == "col"))
+            .max()
+            .unwrap();
+        let mut bytes = std::fs::read(&damaged).unwrap();
+        let len = bytes.len();
+        bytes[8..len / 2].fill(0x55);
+        std::fs::write(&damaged, bytes).unwrap();
+        crate::cache::forget(&damaged);
+        before_removal(&stream.dir, 1).unwrap();
+        let files = stream.files();
+        let first = files.parts.iter().any(|part| part.first == 1);
+        assert!(!first && files.none.contains(&1), "{:?}", files.parts);
     }
 
     #[test]

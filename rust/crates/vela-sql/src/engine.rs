@@ -3,7 +3,7 @@
 
 use crate::deadline::{Deadline, StopJoins};
 use crate::state::{SqlState, resolve_dirs};
-use crate::{SqlOutput, SqlRequest, late, metrics, stats, streams, syntax, views};
+use crate::{SqlOutput, SqlRequest, history, late, metrics, stats, streams, syntax, views};
 use anyhow::{Context as _, Result, anyhow, bail};
 use datafusion::arrow::array::{Array, AsArray as _, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field};
@@ -98,7 +98,9 @@ async fn session(state: &Arc<SqlState>, deadline: &Deadline) -> Result<SessionCo
         .build();
     let mut ctx = SessionContext::new_with_state(session);
     datafusion_functions_json::register_all(&mut ctx)?;
-    streams::register(&ctx, state).context("register logs and spans")?;
+    let gate = streams::Gate::new(state.pace.limits.max_threads);
+    streams::register(&ctx, state, &gate).context("register logs and spans")?;
+    history::register(&ctx, state, &gate).context("register the history of logs and spans")?;
     metrics::register(&ctx, state).context("register metrics")?;
     stats::register(&ctx, state).context("register statistics")?;
     views::register(&ctx, &state.memory).await?;
@@ -339,7 +341,8 @@ fn advice(message: &str) -> &'static str {
     } else if (has("Int64") && has("Timestamp(")) || (has("cast string") && has("Int64 type")) {
         TIMES
     } else if has("Error during planning: table '") && has("not found") {
-        "\nSHOW TABLES lists the tables, DESCRIBE logs the columns of one"
+        "\nSHOW TABLES lists the tables, DESCRIBE logs the columns of one. Those named view_... \
+            are the [[views]] of the server, once they have data"
     } else {
         ""
     }

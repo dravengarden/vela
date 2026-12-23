@@ -572,8 +572,20 @@ fn run(cli: Cli) -> Result<()> {
             json,
             limits,
         } => {
+            let resolved_data_dir = if dirs.is_empty() {
+                data_dir.or_else(|| {
+                    let default = PathBuf::from("/var/lib/vela");
+                    default.is_dir().then_some(default)
+                })
+            } else {
+                None
+            };
             if schema {
                 print!("{}", vela_sql::schema_ddl());
+                print!(
+                    "{}",
+                    vela_sql::history_ddl(resolved_data_dir.as_deref(), &dirs)
+                );
                 return Ok(());
             }
             let sql_text = match (query, file) {
@@ -590,14 +602,6 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             let (from_ms, to_ms) = diagnostic_window(from.as_deref(), to.as_deref(), now_ms);
-            let resolved_data_dir = if dirs.is_empty() {
-                data_dir.or_else(|| {
-                    let default = PathBuf::from("/var/lib/vela");
-                    default.is_dir().then_some(default)
-                })
-            } else {
-                None
-            };
             let encoding = if objects {
                 vela_core::protocol::OutputEncoding::Objects
             } else {

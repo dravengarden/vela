@@ -185,6 +185,8 @@ fn plans() -> Vec<PhysicalPlan> {
             "group_by": ["d"], "max_groups": 1024, "reduce": count}),
         json!({"fields": {"x": string("attributes.never")}, "group_by": ["x"], "reduce": count}),
         json!({"fields": {"o": {"attr": "attributes.otel.span", "type": "string"}}, "reduce": count}),
+        json!({"fields": {"k": string("attributes.otel.span.kind"), "d": {"attr": "attributes.otel.span.duration_ms", "type": "double"}},
+            "group_by": ["k"], "reduce": {"n": {"op": "count"}, "max": {"op": "max", "expr": "d"}}}),
         json!({"fields": {"a": int("attributes.status"), "c": string("attributes.cache")}, "group_by": ["c"], "max_groups": 2,
             "reduce": {"sum": {"op": "sum", "expr": "a * 4611686018427387"}, "least": {"op": "min", "expr": "a"}}}),
         json!({"fields": {"m": {"attr": "attributes.mixed", "type": "double", "missing": "exclude", "invalid": "exclude"}},
@@ -943,6 +945,44 @@ fn view(step_ms: u64) -> vela_fs::compute::views::View {
         retain_seconds: 0,
         max_bytes: 64 << 20,
         max_rows: 100_000,
+    }
+}
+
+#[test]
+fn members_of_a_span_are_fields_of_a_plan() {
+    let temp = Temp::new("span-members");
+    let mut store = LogFsStore::open(&temp.0, None).unwrap();
+    for (i, ms) in [2.5, 7.25, 4.0].into_iter().enumerate() {
+        let mut rec = LogRecord {
+            time_unix_nano: Some(T0 * 1_000_000 + i as u64),
+            received_unix_nano: T0 * 1_000_000,
+            event_name: Some("otel.span".into()),
+            ..LogRecord::default()
+        };
+        let kind = if i == 2 { "client" } else { "server" };
+        let span = json!({"duration_ms": ms, "kind": kind});
+        rec.attributes.insert("otel.span".into(), span);
+        store.write(&rec, None).unwrap();
+    }
+    let plan = json!({"version": 1, "group_by": ["k"], "reduce": {"n": {"op": "count"}, "max": {"op": "max", "expr": "d"}},
+        "fields": {"k": {"attr": "attributes.otel.span.kind", "type": "string"},
+            "d": {"attr": "attributes.otel.span.duration_ms", "type": "double"}}});
+    let plan = vela_cel::check(serde_json::from_value(plan).unwrap()).unwrap();
+    for sealed in [false, true] {
+        store.maintain_report(T0, sealed).unwrap();
+        let limits = Limits {
+            profile: Some("performance".into()),
+            ..Default::default()
+        };
+        let pace = Pacer::new(limits.resolve().unwrap(), false);
+        let out = filtered_scan(&temp.0, &plan, &pace, &QuerySpec::default()).unwrap();
+        let rows: Vec<_> = (out.results.iter())
+            .map(|r| json!([r.key, r.values["n"].value, r.values["max"].value]))
+            .collect();
+        assert_eq!(
+            rows,
+            [json!([["client"], 1, 4.0]), json!([["server"], 2, 7.25])]
+        );
     }
 }
 

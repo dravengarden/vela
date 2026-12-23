@@ -488,7 +488,7 @@ fn planned(
         let config = SessionConfig::new().with_target_partitions(partitions);
         let mut ctx = SessionContext::new_with_config(config);
         datafusion_functions_json::register_all(&mut ctx).unwrap();
-        super::register(&ctx, &state).unwrap();
+        super::register(&ctx, &state, &super::Gate::new(4)).unwrap();
         let frame = ctx.sql(sql).await.unwrap();
         let task = Arc::new(frame.task_ctx());
         let plan = frame.create_physical_plan().await.unwrap();

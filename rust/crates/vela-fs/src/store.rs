@@ -3256,13 +3256,13 @@ impl LogFsStore {
         let access = self.core.access;
         let (a1, b1) = retain_with_access(self.core.dir(), self.core.policy(), now_ms, access)?;
         self.compress_finished();
-        crate::compute::views::maintain(self.core.dir(), access, now_ms, &|| false)?;
         let owner = crate::keys::build::Owner {
             access,
             budget: None,
             stop: &|| false,
         };
         let keys = self.keeper.maintain(self.core.dir(), &owner);
+        crate::compute::views::maintain(self.core.dir(), access, now_ms, &|| false)?;
         let (a2, b2) = retain_with_access(self.core.dir(), self.core.policy(), now_ms, access)?;
         keys?;
         let (pruned_by_age, pruned_by_bytes) = (a1 + a2, b1 + b2);

@@ -39,7 +39,7 @@ fn reasons(dir: &Path, unreadable: usize, from: u64, view: Option<&Path>) -> Vec
         None => pruned_watermark_checked(dir).map_err(drop),
     };
     match missing {
-        Ok(Some(t)) if from <= t => issues.push("requested range overlaps pruned data".into()),
+        Ok(Some(t)) if from <= t => issues.push(super::PRUNED.into()),
         Err(()) => issues.push("unreadable retention watermark".into()),
         _ => {}
     }

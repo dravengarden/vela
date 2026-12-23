@@ -346,7 +346,7 @@ name = "http"
 service = "web-*"            # as in [[streams]]; all services without it
 signal = "logs"              # or "traces"; both without it
 fields = ["event_name", "attributes.route", "attributes.status"]
-measures = { "attributes.duration_ms" = [50, 100, 250, 500, 1000, 5000] }
+measures = { "attributes.duration_ms" = "auto", "attributes.bytes" = [1000, 1e6] }
 step = "1h"                  # default "1m"
 max_age = "365d"             # the default
 max_bytes_per_stream = "64 MiB"
@@ -354,17 +354,37 @@ max_rows = 20000             # kinds of records in one segment
 ```
 
 - `fields` can be used in any way: to select, to group, to count.
-- `measures` can be used in `sum` (of integers), `min`, `max` and `histogram`
-  with these bounds or some of them. A mean is a sum divided by a count.
+- `measures` keep the count, sum, least, greatest and distribution of a number. A
+  plan can use `sum` (of integers), `min`, `max` and `histogram` with these bounds or
+  some of them; SQL has all of it. `"auto"` stands for ten bounds for each power of ten
+  from 0.001 to a billion: a percentile is then known to within 28%, and mostly closer.
+- For spans use `signal = "traces"`, with `msg` (the name), `attributes.otel.span.kind`
+  and `attributes.otel.span.status` as fields and `attributes.otel.span.duration_ms` as
+  a measure.
 - Leave out fields whose values never repeat, such as identifiers. A segment with
   more than `max_rows` kinds of records gets no part, and its records are missing
   from the view once they are gone.
+- With a `vela.key`, only the latest record of each key counts, for example if a sender
+  repeats records. Keep the records longer than repeats and corrections take: once
+  they are gone, a later record with the same key counts as another one.
 - Two views, one with a step of `1h` and one of `1m` with more fields and a lower
   age, cost little. The reader takes the smallest that can answer.
 
-Queries stay as they are. `vela schema --data-dir DIR --from 1h --json` lists under
-`history` what can be asked of older data. A new view is also made of the records
-that are still there.
+Plans stay as they are. In SQL each view is a table, here `view_http`, with old and
+current records:
+
+```bash
+vela sql "SELECT date_trunc('month', to_timestamp_millis(ts_ms)) AS month, route, sum(records) AS n, histogram_quantile(0.95, duration_ms_hist) ->> 'value' AS p95 FROM view_http GROUP BY 1, 2 ORDER BY 1, 2" --data-dir DIR
+```
+
+[SQL](query-language.md#older-than-the-records) explains the columns. `vela schema
+--data-dir DIR --from 1h --json` lists under `history` what can be asked of older data.
+A new view is also made of the records that are still there. A changed definition
+starts a new table; the old one keeps what it has under a longer name, until its age.
+
+After an upgrade that changes the files of views, `vela serve` makes them again from the
+records that are there and removes the old ones. Numbers of records that are already gone
+are lost then; the changelog says so for each such version.
 
 ## Who maintains a stream
 

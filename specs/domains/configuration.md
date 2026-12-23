@@ -125,7 +125,7 @@ for 30 days. Surface early eviction as a gap.
 
 `[[views]]` is optional and declares what outlives the records of the streams that
 its `service` and `signal` select. The example shows it, and the skill tells agents to
-read `history` in `vela schema` for data older than the records. [Views](views.md)
+ask the SQL tables `view_<name>` for data older than the records. [Views](views.md)
 specifies it.
 
 ### req-b20029: Remote table defaults and validation

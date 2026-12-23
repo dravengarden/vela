@@ -23,6 +23,7 @@ use crate::{FsError, SegmentMeta, compute, layout};
 use build::{Expected, find, identity};
 use memchr::memmem;
 use run::{Received, Run, digest};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -94,8 +95,24 @@ pub(crate) struct Current {
 }
 
 impl Current {
+    /// Stands for the set of records of the file that later ones replace: `0` for
+    /// none. `None` if they are not known.
+    pub(crate) fn replaced(&self) -> Option<u64> {
+        if self.none || self.until.is_some() {
+            return None;
+        }
+        if self.hidden.is_empty() {
+            return Some(0);
+        }
+        let mut hash = Sha256::new();
+        for line in self.hidden.iter() {
+            hash.update(line.to_le_bytes());
+        }
+        let start = hash.finalize()[..8].try_into().unwrap_or_default();
+        Some(u64::from_le_bytes(start).max(1))
+    }
     /// Only records without a key.
-    fn unknown() -> Self {
+    pub(crate) fn unknown() -> Self {
         Self {
             until: Some(0),
             ..Self::default()

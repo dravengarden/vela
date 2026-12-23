@@ -8561,7 +8561,11 @@ max_bytes = "256KiB"
             service: Some("api*".into()),
             signal: Some(StreamSignal::Logs),
             fields: vec!["service".into(), "level".into()],
-            measures: [("attributes.ms".to_owned(), vec![10.0])].into(),
+            measures: [(
+                "attributes.ms".to_owned(),
+                crate::config::ViewBounds::Listed(vec![10.0]),
+            )]
+            .into(),
             step: "1m".into(),
             max_age: "30d".into(),
             max_bytes_per_stream: "1 MiB".into(),
@@ -8571,7 +8575,9 @@ max_bytes = "256KiB"
         let known = || {
             let pace =
                 vela_compute::Pacer::new(vela_compute::Limits::default().resolve().unwrap(), false);
-            vela_fs::compute::views::histories(&dir, vela_fs::SignalFilter::Logs, &pace).unwrap()
+            vela_fs::compute::views::histories(&dir, vela_fs::SignalFilter::Logs, &pace)
+                .unwrap()
+                .0
         };
         let sealed = |service: &str| {
             let listed = fs::read_dir(dir.join("logs").join(service)).unwrap();

@@ -29,6 +29,12 @@ shares one lockstep version.
   and distributions of chosen numbers, after their records are gone. Plans use
   them without naming them and give the same answers, and `vela schema` shows
   under `history` what can be asked of older data.
+- In `vela sql` each of these views is a table `view_<name>` with the numbers of old and
+  current records. `histogram_quantile(q, x_hist)` gives a percentile with its bounds. A
+  query of `logs` or `spans` that reaches records that are gone names the table that has
+  their numbers.
+- Views take `"auto"` as the bounds of a measure, keep sums of fractions, and can use `msg`
+  and the members of `otel.span`, such as the duration of a span.
 - `vela maintain --force-compact --config FILE` merges all blocks of raw metrics of a
   stopped server. It deletes no samples.
 - Reproducible reads with `capture_snapshot` and `snapshot`, and
@@ -54,6 +60,11 @@ shares one lockstep version.
 
 ### Changed
 
+- **Breaking:** the files of `[[views]]` have a new format. `vela serve` makes them again
+  from the logs and spans that are still there, and then removes the old ones. Numbers of
+  records that were already gone are lost.
+- Views work for streams with `vela.key`, also in plans, and count each key once. Before,
+  plans did not use them, and could count replaced records once all segments were gone.
 - Queries of a stream with `vela.key` cost what they read and the number of superseded
   records, not the number of keys, and no longer give up with `vela.key index exceeded
   memory limit` at some hundred thousand keys. `vela serve` keeps in `keys/` of the stream

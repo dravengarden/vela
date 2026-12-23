@@ -152,6 +152,10 @@ The dialect is Apache DataFusion 56 SQL: write what you know of it, such as `dat
   `counter_rate(sample, before) ->> 'rate'` and
   `histogram_quantile(0.95, sample, before) ->> 'value'`, with `GROUP BY`. They handle
   resets; do not subtract values yourself. Read `notes` in the result.
+- Records older than the retention are gone, and `reasons` say so. If they name a table
+  `view_<name>`, ask it: a row stands for `records` records, so write `sum(records)`, never
+  `count(*)`; `histogram_quantile(0.95, x_hist) ->> 'value'` gives a percentile. It has
+  current records too, so do not add `logs`.
 - A clause that the engine would ignore, such as `TABLESAMPLE`, is refused. The message
   names what to write instead.
 
@@ -241,7 +245,7 @@ vela replay --config /etc/vela/vela.toml --rule api-high-error-rate --dir /var/l
 **Data older than the records.** `history` in the output of `vela schema` lists what
 is still known when records are gone: `fields` to select and group by, `measures`
 for `sum`, `min`, `max` and `histogram`, and the times. Write the plan as usual; it
-gives the same answer as the records did. If a plan of old data is `partial`, use
+gives the same answer as the records did. In SQL it is the table named by `table`. If a plan of old data is `partial`, use
 only these fields and measures, and start and end the range on a multiple of `step_ms`.
 
 Use the same filters for discovery and execution. Both commands accept inclusive

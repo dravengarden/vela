@@ -29,3 +29,7 @@
 --   or not counted in full, such as those without a sample before the group. Null is no answer.
 -- Growth belongs to the bucket of the later sample. Nothing is extrapolated to the edges of a bucket:
 --   rate divides by the time from the sample before the group to its last one.
+--
+-- Distributions that a table view_<name> keeps:
+--   histogram_quantile(q, x_hist)           value, and lo and hi, between which the exact one is;
+--                                           count, sum. For one measure of one view at a time

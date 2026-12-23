@@ -22,8 +22,12 @@ Authoring uses versioned JSON and TOML plans (`PlanV1`, `RuleV1`) decoding into 
 
 Plans and rules support declarative `fields` bindings mapping telemetry paths to typed CEL variables with explicit `missing` (`exclude`, `unknown`, `default`) and `invalid` (`unknown`, `exclude`, `default`) policies, defaulting required bindings to `unknown`. Missing or type-mismatched telemetry must never be silently coerced to `0`, `false`, or success, and type drift counts must be surfaced in result metadata.
 
+`attributes.otel.span.<member>` reads a member of the span metadata, such as `duration_ms`
+or `kind`, in live rules and in plans over stored spans alike.
+
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::typed_policies_and_reducers`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::joint_unknowns_and_raw_membership`
+- Verified-by: `test:rust/crates/vela-cli/tests/columns.rs::members_of_a_span_are_fields_of_a_plan`
 
 ### req-c7m5s6: Minimal orthogonal computation primitives
 

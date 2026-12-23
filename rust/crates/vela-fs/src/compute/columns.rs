@@ -752,6 +752,8 @@ impl<'a> Columnar<'a> {
                 "msg" => Some(Origin::Message),
                 "event_name" => Some(Origin::Event),
                 "trace_id" => Some(Origin::Trace),
+                // Some are left out of the columns, as others imply them.
+                other if vela_compute::of_span(other).is_some() => None,
                 other => Origin::field(footer, other.strip_prefix("attributes.")?),
             })
             .collect::<Option<_>>()?;

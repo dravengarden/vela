@@ -32,16 +32,27 @@ const INDEXES: usize = 8 << 20;
 /// What a thread needs besides a partial state.
 const BUFFERS: usize = 6 << 20;
 
-struct File {
+pub(super) struct File {
     /// Its place in the listing of its stream.
     number: usize,
-    path: PathBuf,
-    meta: Option<SegmentMeta>,
-    current: Current,
+    pub(super) path: PathBuf,
+    pub(super) meta: Option<SegmentMeta>,
+    pub(super) current: Current,
     /// Which blocks can have matching records, if there are blocks.
     keep: Vec<bool>,
 }
 impl File {
+    /// With all of its blocks.
+    pub(super) fn new(number: usize, file: crate::scan::StoreFile) -> Self {
+        let blocks = file.meta.as_ref().and_then(|meta| meta.blocks.as_ref());
+        Self {
+            number,
+            keep: blocks.map_or_else(Vec::new, |blocks| vec![true; blocks.parts.len()]),
+            path: file.path,
+            meta: file.meta,
+            current: file.current,
+        }
+    }
     fn blocks(&self) -> Option<&Blocks> {
         self.meta.as_ref()?.blocks.as_deref()
     }
@@ -54,7 +65,7 @@ impl File {
             blocks,
         }
     }
-    fn whole(&self) -> Source<'_> {
+    pub(super) fn whole(&self) -> Source<'_> {
         self.source(0..self.keep.len())
     }
     /// Parts of a segment that are worth a thread, with their weights.
@@ -219,15 +230,8 @@ impl<'s> Stream<'s> {
             && spec.code.is_none()
             && spec.field_equals.is_empty()
             && spec.filter.is_none();
-        let history = if keys.is_unkeyed() {
-            History::of(dir, &mut listing, p, pace, spec, engine, counted)?
-        } else {
-            // A view has all records of its segments.
-            History {
-                view: None,
-                reasons: keys.reasons(),
-            }
-        };
+        let mut history = History::of(dir, &mut listing, &current, p, pace, spec, engine, counted)?;
+        history.reasons.extend(keys.reasons());
         if counted {
             push_counts(&listing.segments, &current, p, spec, engine);
         }
@@ -298,9 +302,11 @@ impl<'s> Stream<'s> {
 
 impl History {
     /// Account for what a view of the stream has, and take it off the listing.
+    #[allow(clippy::too_many_arguments)]
     fn of(
         dir: &Path,
         listing: &mut layout::Listing,
+        current: &BTreeMap<u64, Current>,
         p: &PhysicalPlan,
         pace: &Pacer,
         spec: &QuerySpec,
@@ -319,11 +325,13 @@ impl History {
             .collect();
         // One that went away since is in the listing, and one that is new is not.
         present.extend(layout::store_names(dir)?.into_iter().map(|(n, _)| n));
-        let segments: BTreeMap<u64, &SegmentMeta> = listing
-            .segments
-            .iter()
-            .filter_map(|(path, meta)| Some((views::generation(path)?, meta)))
-            .collect();
+        let all = Current::default();
+        let segments = listing.segments.iter().filter_map(|(path, meta)| {
+            let n = views::generation(path)?;
+            let replaced = views::replaced(meta, current.get(&n).unwrap_or(&all));
+            Some((n, (meta, replaced)))
+        });
+        let segments = segments.collect();
         let stream = views::Listed {
             segments,
             present,
@@ -342,7 +350,7 @@ impl History {
 }
 
 /// Project an active file. Returns whether it was intact.
-fn project_active(
+pub(super) fn project_active(
     file: &File,
     p: &PhysicalPlan,
     pace: &Pacer,

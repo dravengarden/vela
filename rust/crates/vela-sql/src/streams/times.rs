@@ -9,26 +9,26 @@ const NS_PER_MS: f64 = 1e6;
 
 /// Milliseconds, both inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Range {
-    pub(super) from: u64,
-    pub(super) to: u64,
+pub(crate) struct Range {
+    pub(crate) from: u64,
+    pub(crate) to: u64,
 }
 
 impl Range {
-    pub(super) const ALL: Self = Self {
+    pub(crate) const ALL: Self = Self {
         from: 0,
         to: u64::MAX,
     };
-    pub(super) const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         from: u64::MAX,
         to: 0,
     };
 
-    pub(super) fn is_empty(self) -> bool {
+    pub(crate) fn is_empty(self) -> bool {
         self.from > self.to
     }
 
-    pub(super) fn and(self, other: Self) -> Self {
+    pub(crate) fn and(self, other: Self) -> Self {
         Self {
             from: self.from.max(other.from),
             to: self.to.min(other.to),
@@ -36,7 +36,7 @@ impl Range {
     }
 
     /// The first and last millisecond, which may be those of an `i64`.
-    pub(super) fn between((from, to): (i64, i64)) -> Self {
+    pub(crate) fn between((from, to): (i64, i64)) -> Self {
         let Ok(last) = u64::try_from(to) else {
             return Self::NONE;
         };
@@ -222,7 +222,7 @@ fn nanoseconds(value: &ScalarValue) -> Option<f64> {
 }
 
 /// The times of a comparison of the time with a constant.
-pub(super) fn range(expr: &Expr) -> Option<Range> {
+pub(crate) fn range(expr: &Expr) -> Option<Range> {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
         return None;
     };

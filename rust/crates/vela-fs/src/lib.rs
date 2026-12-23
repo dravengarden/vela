@@ -697,6 +697,9 @@ fn has_pull_gap(dir: &Path) -> bool {
     !matches!(dir.join(PULL_GAP_FILE).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// The reason for records that retention has removed.
+pub const PRUNED: &str = "requested range overlaps pruned data";
+
 /// Newest effective time (ms) ever removed by retention, distinguishing absence from corruption (R15#13).
 pub fn pruned_watermark_checked(dir: impl AsRef<Path>) -> Result<Option<u64>, FsError> {
     store::read_pruned_checked(dir.as_ref())
@@ -1079,7 +1082,7 @@ pub fn aggregate_dir_paced(
     }
     match pruned_watermark_checked(dir) {
         Ok(Some(pruned_ts)) if spec.filter.from_ms.is_none_or(|from| from <= pruned_ts) => {
-            reasons.push("requested range overlaps pruned data".into());
+            reasons.push(PRUNED.into());
         }
         Err(_) => reasons.push("unreadable retention watermark".into()),
         _ => {}

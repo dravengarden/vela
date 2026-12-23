@@ -451,6 +451,10 @@ impl Reader {
             match self.read(unit, &mut result) {
                 Ok(issues) => {
                     answered = true;
+                    if issues.iter().any(|issue| issue == vela_fs::PRUNED) {
+                        let range = self.pushed.range();
+                        (self.state).note_gone(&unit.dir, (range.from, range.to), None);
+                    }
                     if !issues.is_empty() {
                         self.state.note_partial(issues);
                     }

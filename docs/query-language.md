@@ -377,6 +377,7 @@ columns with comments.
 | `metrics` | Samples of raw metrics; join `metric_series` with `USING (series_id)` |
 | `samples` | Samples with the one before each: the input of `counter_rate` and `histogram_quantile`. See [Rates and quantiles](#rates-and-quantiles) |
 | `annotations` | Judgements: logs with the event name `gen_ai.evaluation.result` |
+| `view_<name>` | Numbers of logs and spans that the server keeps longer than the records. See [Older than the records](#older-than-the-records) |
 | `trials`, `steps` | Runs, and what happened in them. See [Compare runs](#compare-runs) |
 | `requests`, `context`, `messages`, `transcript` | Model requests of agents, and the messages in each. Experimental. See [Agent contexts](#agent-contexts) |
 
@@ -449,6 +450,46 @@ They take cumulative and delta series and return a JSON object:
   a note says so.
 
 For a label, add `JOIN metric_series USING (series_id)`.
+
+### Older than the records
+
+A query of `logs` or `spans` whose range reaches records that are gone has the coverage
+`partial`. Its `reasons` name the tables that still have their numbers. These are the
+views that [`[[views]]`](runbook.md#keep-answers-longer-than-records-views) in the
+configuration declares, here one with the name `http`:
+
+```sql
+-- Requests and errors by month
+SELECT date_trunc('month', to_timestamp_millis(ts_ms)) AS month, sum(records) AS n,
+       sum(records) FILTER (WHERE status >= '500') AS errors
+FROM view_http GROUP BY 1 ORDER BY 1;
+
+-- The slowest routes, with a p95 and a mean
+SELECT route, sum(duration_ms_count) AS n,
+       histogram_quantile(0.95, duration_ms_hist) ->> 'value' AS p95,
+       sum(duration_ms_sum) / sum(duration_ms_count) AS mean, max(duration_ms_max) AS worst
+FROM view_http GROUP BY route ORDER BY max(duration_ms_max) DESC LIMIT 20;
+```
+
+| Column | Meaning |
+| --- | --- |
+| `ts_ms` | Start of the step, such as the hour |
+| `signal`, `stream` | `logs` or `traces`, and the directory, mostly the service |
+| One for each field | Text, as `->>` gives it. `(not kept)` stands for an object, a list or a null |
+| `records` | How many records the row stands for |
+| `x_count`, `x_sum`, `x_min`, `x_max` | Of the numbers in the measure `x` |
+| `x_hist` | Their distribution, for `histogram_quantile(q, x_hist)` |
+
+- Always write `sum(records)`, never `count(*)`: a row stands for many records, and one
+  kind can have several rows in a step.
+- The tables have old and current records, each once. Do not add a count of `logs`.
+- `histogram_quantile` returns JSON with `value`, `lo` and `hi`. The exact percentile is
+  between `lo` and `hi`; how close they are depends on the bounds of the view.
+- `--from` and `--to` take whole steps, also the ones that they cut.
+- `SHOW TABLES` lists the views, `DESCRIBE view_http` its columns, and
+  `vela sql --schema --data-dir DIR` has both with comments.
+- After a change of the fields of a view, `view_http` starts again with the records that are
+  there. The numbers from before are in a table with a longer name, which the reasons name.
 
 ### SQL limits
 

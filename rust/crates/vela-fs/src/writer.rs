@@ -1897,8 +1897,8 @@ impl Background {
                 self.disk_budget.as_deref(),
                 self.evidence_access,
             );
-            self.run_views();
             self.run_keys();
+            self.run_views();
             self.run_retain();
         }
         drop(turn);
@@ -1937,8 +1937,8 @@ impl Background {
                         .retain_lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    self.run_views();
                     self.run_keys();
+                    self.run_views();
                     self.run_retain();
                 }
                 next_sweep = Instant::now() + self.interval;

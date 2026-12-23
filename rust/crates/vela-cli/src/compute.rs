@@ -662,10 +662,23 @@ pub fn schema(scan: &Scan, options: &Offline) -> Result<()> {
     let mut out = json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":sources_tried});
     if scan.sources.is_none() {
         let root = scan.data_dir.as_ref().unwrap_or(&scan.dir);
-        let history = vela_fs::compute::views::histories(root, scan.signal_filter(), &pace)
-            .unwrap_or_default();
+        let (history, unreadable) =
+            vela_fs::compute::views::histories(root, scan.signal_filter(), &pace)
+                .unwrap_or_default();
         if !history.is_empty() {
-            out["history"] = json!(history);
+            // The table in SQL has the same.
+            let table = vela_sql::history_table(root);
+            let with_table = |known: &vela_fs::compute::views::HistoryReport| {
+                let mut out = json!(known);
+                if let Some(table) = table(&known.view, &known.key) {
+                    out["table"] = json!(table);
+                }
+                out
+            };
+            out["history"] = history.iter().map(with_table).collect();
+        }
+        if !unreadable.is_empty() {
+            out["history_unreadable"] = json!(unreadable);
         }
     }
     println!("{out}");

@@ -11,7 +11,7 @@ mod scan;
 mod sides;
 #[cfg(test)]
 mod tests;
-mod times;
+pub(crate) mod times;
 mod units;
 
 use crate::state::SqlState;
@@ -29,15 +29,18 @@ use scan::StreamScan;
 pub(crate) use sides::sides;
 use std::fmt;
 use std::sync::Arc;
-use units::Gate;
+pub(crate) use units::{Gate, Place};
 
-pub(crate) fn register(ctx: &SessionContext, state: &Arc<SqlState>) -> Result<()> {
-    let gate = Gate::new(state.pace.limits.max_threads);
+pub(crate) fn register(
+    ctx: &SessionContext,
+    state: &Arc<SqlState>,
+    gate: &Arc<Gate>,
+) -> Result<()> {
     for signal in [Signal::Logs, Signal::Spans, Signal::Messages] {
         let table = StreamTable {
             state: Arc::clone(state),
             signal,
-            gate: Arc::clone(&gate),
+            gate: Arc::clone(gate),
             schema: columns::schema(signal.columns()),
         };
         ctx.register_table(signal.table(), Arc::new(table))?;

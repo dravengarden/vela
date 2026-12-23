@@ -4,6 +4,7 @@
 //! bucket counts, and so that missing or mixed up rows are found.
 
 use super::sample::{self, Head, Key};
+use crate::history::Quantile;
 use crate::state::SqlState;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
@@ -125,9 +126,20 @@ impl AggregateUDFImpl for Function {
     }
 
     fn coerce_types(&self, given: &[DataType]) -> Result<Vec<DataType>> {
+        if self.call == Call::Histogram
+            && let Some(types) = Quantile::takes(given)
+        {
+            return Ok(types);
+        }
         let (first, usage) = (self.call.first(), self.call.usage());
         if given.len() != first + 2 {
-            return plan_err!("wrong number of arguments; use {usage}; {BEFORE}");
+            let or = match self.call {
+                Call::Counter => "",
+                Call::Histogram => {
+                    ", or histogram_quantile(q, hist) with a column ..._hist of a table view_..."
+                }
+            };
+            return plan_err!("wrong number of arguments; use {usage}; {BEFORE}{or}");
         }
         if first == 1 && !given[0].is_numeric() {
             return plan_err!("{usage}: q must be a number from 0 to 1, not {}", given[0]);
@@ -172,6 +184,9 @@ impl AggregateUDFImpl for Function {
                 }
             }
         };
+        if args.exprs.len() == 2 && self.call == Call::Histogram {
+            return Ok(Box::new(Quantile::new(q)));
+        }
         Ok(Box::new(Group {
             call: self.call,
             q,

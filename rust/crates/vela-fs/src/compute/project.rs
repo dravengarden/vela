@@ -56,6 +56,8 @@ pub(super) struct Projection<'a> {
     plan: &'a PhysicalPlan,
     row: RowSlots,
     attrs: BTreeMap<&'a str, usize>,
+    /// Some fields are members of `otel.span`, which only the full decoder restores.
+    of_span: bool,
     defs: BTreeMap<u32, Vec<(usize, S)>>,
     cache_bytes: usize,
 }
@@ -72,6 +74,8 @@ impl<'a> Projection<'a> {
         Self {
             plan,
             row: plan.row(),
+            of_span: (plan.logical.plan.fields.values())
+                .any(|b| vela_compute::of_span(&b.attr).is_some()),
             attrs,
             defs: BTreeMap::new(),
             cache_bytes: 0,
@@ -82,7 +86,8 @@ impl<'a> Projection<'a> {
             return true;
         }
         self.row.0.fill(S::Missing);
-        if !s.contains("\"vela_def\"")
+        if !self.of_span
+            && !s.contains("\"vela_def\"")
             && !s.contains("\"clio_def\"")
             && (s.contains("\"received_unix_nano\"") || s.contains("\"vela_c\""))
         {

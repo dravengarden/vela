@@ -11,6 +11,12 @@
 --   unnest(json_get_array(x, 'list'))    a row for each element
 --   body ~ 'regular expression'          and regexp_like, regexp_match; ~* ignores case
 --   CAST(x AS DOUBLE), TRY_CAST(...)     text from ->> is not a number until it is cast
+-- Older than the records: each [[views]] of the server is a table view_<name> with numbers of
+--   logs and spans, also of those that are gone. SHOW TABLES lists them, and --schema with
+--   --data-dir shows their columns. A row stands for `records` records, so write sum(records),
+--   never count(*):
+--   SELECT date_trunc('month', to_timestamp_millis(ts_ms)) AS t, sum(records) AS n,
+--          histogram_quantile(0.95, duration_ms_hist) ->> 'value' AS p95 FROM view_http GROUP BY t
 
 CREATE TABLE logs (
     ts_ms        BIGINT,  -- effective event timestamp (epoch ms)

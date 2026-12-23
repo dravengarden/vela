@@ -52,7 +52,7 @@ impl QueryReport {
             reasons.push(format!("{} unreadable or damaged files", self.unreadable));
         }
         if self.retention_gap {
-            reasons.push("requested range overlaps pruned data".into());
+            reasons.push(crate::PRUNED.into());
         }
         if self.out_of_time {
             reasons.push(vela_compute::EXHAUSTED.into());

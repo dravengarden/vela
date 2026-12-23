@@ -1,8 +1,9 @@
 //! What the tables of one query share: where the store is, limits, and the
 //! coverage that the answer reports.
 
+use crate::history::{History, histories};
 use datafusion::execution::memory_pool::MemoryPool;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use vela_compute::Pacer;
@@ -16,6 +17,8 @@ struct Evidence {
     any_partial: bool,
     any_unavailable: bool,
     reasons: Vec<String>,
+    /// Tables that have what is gone from another, and since when.
+    kept: BTreeMap<String, u64>,
 }
 
 pub(crate) struct SqlState {
@@ -29,6 +32,8 @@ pub(crate) struct SqlState {
     pub pace: Arc<Pacer>,
     /// Large state outside of `DataFusion`'s operators must be reserved here.
     pub memory: Arc<dyn MemoryPool>,
+    /// The views of the streams.
+    pub histories: Vec<History>,
     evidence: Mutex<Evidence>,
 }
 
@@ -43,6 +48,7 @@ impl SqlState {
     ) -> Self {
         Self {
             data_dir,
+            histories: histories(&dirs),
             dirs,
             from_ms: range.0,
             to_ms: range.1,
@@ -91,6 +97,16 @@ impl SqlState {
         }
     }
 
+    /// Notes which tables have some of a range of a stream whose records are gone.
+    pub(crate) fn note_gone(&self, stream: &Path, range: (u64, u64), not: Option<&str>) {
+        let kept = crate::history::kept(&self.histories, stream, range, not);
+        let mut evidence = self.evidence();
+        for (table, since) in kept {
+            let known = evidence.kept.entry(table).or_insert(since);
+            *known = since.min(*known);
+        }
+    }
+
     pub(crate) fn note_unavailable(&self, reason: String) {
         let mut evidence = self.evidence();
         evidence.any_unavailable = true;
@@ -115,9 +131,16 @@ impl SqlState {
         } else {
             Coverage::Complete
         };
+        let kept = evidence.kept.iter().filter_map(|(table, since)| {
+            let table = self
+                .histories
+                .iter()
+                .find(|history| history.table == *table)?;
+            Some(table.hint(*since))
+        });
         (
             coverage,
-            evidence.reasons.clone(),
+            evidence.reasons.iter().cloned().chain(kept).collect(),
             evidence.sources_tried.iter().cloned().collect(),
         )
     }

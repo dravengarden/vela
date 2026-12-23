@@ -357,10 +357,10 @@ fn project(row: &Row, event: Option<&str>, attr: &str, previous: Option<&S>) -> 
         "ts_ms" => i64::try_from(row.ts_ms).map_or(S::Invalid, S::Int),
         "trace_id" => row.trace_id.as_deref().map_or(S::Missing, text),
         "msg" => text(&row.msg),
-        k if k.starts_with("attributes.otel.span.") => row
+        k if let Some(member) = crate::of_span(k) => row
             .fields
             .get("otel.span")
-            .and_then(|v| v.get(&k["attributes.otel.span.".len()..]))
+            .and_then(|v| v.get(member))
             .map_or(S::Missing, json),
         k => row
             .fields

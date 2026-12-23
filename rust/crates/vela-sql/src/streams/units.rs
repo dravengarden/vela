@@ -110,16 +110,16 @@ fn starts(
 }
 
 /// Bounds the threads that read at the same time, over all scans of a query.
-pub(super) struct Gate {
+pub(crate) struct Gate {
     free: Mutex<usize>,
     changed: Condvar,
 }
 
 /// A place among the readers, for as long as this exists.
-pub(super) struct Place(Arc<Gate>);
+pub(crate) struct Place(Arc<Gate>);
 
 impl Gate {
-    pub(super) fn new(places: usize) -> Arc<Self> {
+    pub(crate) fn new(places: usize) -> Arc<Self> {
         Arc::new(Self {
             free: Mutex::new(places.max(1)),
             changed: Condvar::new(),
@@ -127,7 +127,7 @@ impl Gate {
     }
 
     /// Waits for a place, unless `stop` is true.
-    pub(super) fn enter(self: &Arc<Self>, stop: impl Fn() -> bool) -> Option<Place> {
+    pub(crate) fn enter(self: &Arc<Self>, stop: impl Fn() -> bool) -> Option<Place> {
         const LOOK: Duration = Duration::from_millis(50);
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         while *free == 0 {

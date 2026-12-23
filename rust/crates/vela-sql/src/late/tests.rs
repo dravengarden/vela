@@ -159,7 +159,7 @@ fn measure(sql: &str, root: &Path) -> (usize, Vec<usize>, String) {
             .with_physical_optimizer_rules(late::rules())
             .build();
         let ctx = SessionContext::new_with_state(session);
-        streams::register(&ctx, &state).unwrap();
+        streams::register(&ctx, &state, &streams::Gate::new(4)).unwrap();
         metrics::register(&ctx, &state).unwrap();
         let frame = ctx.sql(sql).await.unwrap();
         let task = Arc::new(frame.task_ctx());

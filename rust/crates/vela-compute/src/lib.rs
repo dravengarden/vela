@@ -175,6 +175,12 @@ impl PhysicalPlan {
     }
 }
 
+/// The member of the attribute `otel.span` that a plan names so.
+#[must_use]
+pub fn of_span(attr: &str) -> Option<&str> {
+    attr.strip_prefix("attributes.otel.span.")
+}
+
 #[derive(Clone, Debug)]
 pub struct RowSlots(pub Vec<Scalar>);
 impl RowSlots {
@@ -190,6 +196,11 @@ impl RowSlots {
                     .as_deref()
                     .map_or(Scalar::Missing, Scalar::text),
                 "msg" => Scalar::text(&row.msg),
+                key if let Some(member) = of_span(key) => row
+                    .fields
+                    .get(vela_core::compact::SPAN)
+                    .and_then(|span| span.get(member))
+                    .map_or(Scalar::Missing, Scalar::from_json),
                 key => row
                     .fields
                     .get(key.strip_prefix("attributes.").unwrap_or(key))

@@ -189,6 +189,16 @@ statement does not read does not make its answer partial.
 - Verified-by: `test:rust/crates/vela-cli/tests/limits.rs::every_command_takes_limits_and_says_when_time_is_up`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::sql_cli_exec_and_mcp_roundtrip`
 
+### req-sq7h2v: SQL says where older numbers are
+
+A statement on `logs` or `spans` whose range reaches records that are gone is `partial`.
+Its reasons name each table `view_<name>` that has numbers from before the oldest record,
+since when, and by which fields. A count of records is never answered from a view
+in silence. [Views](views.md#req-vw9s4q-a-view-is-a-table-in-sql) specifies the tables.
+
+- Verified-by: `test:rust/crates/vela-cli/tests/sql_views.rs::a_view_gives_what_the_records_gave_through_rounds_of_retention`
+- Verified-by: `test:rust/crates/vela-cli/tests/sql_views.rs::a_view_can_be_of_spans`
+
 ### req-ev3t7s: Runs, their steps and judgements in SQL
 
 Provide the views `trials` (root spans with `task.id` or `variant`), `steps`

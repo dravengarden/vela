@@ -137,8 +137,9 @@ values there, and the block is kept instead.
 ### Views (`views/<key>/`)
 
 What is kept of the records after they are gone: `view.json` with the definition,
-one `<first>-<last>-<min>-<max>.view` per range of generations, and `<n>.none` for
-generations without one. [Views](../specs/domains/views.md) specifies them.
+one `<first>-<last>-<min>-<max>-<replaced>.view` per range of generations, and `<n>.none` for
+generations without one. A part has one column of numbers for each field and measure, so
+that a query reads only those that it uses. [Views](../specs/domains/views.md) specifies them.
 
 ### Superseded records (`keys/`)
 

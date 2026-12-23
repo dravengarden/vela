@@ -3,6 +3,7 @@
 
 mod deadline;
 mod engine;
+mod history;
 mod late;
 mod metrics;
 mod state;
@@ -14,6 +15,7 @@ mod tests;
 mod views;
 
 pub use engine::execute_sql;
+pub use history::{history_ddl, history_table};
 pub use views::schema_ddl;
 
 use serde::{Deserialize, Serialize};

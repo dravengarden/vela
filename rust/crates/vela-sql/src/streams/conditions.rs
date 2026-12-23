@@ -29,8 +29,11 @@ pub(super) enum Condition {
 impl Condition {
     /// What `filter` requires of a record, if it can be told. `scrubbed` tells
     /// that the query sees texts without secrets, unlike the store.
-    pub(super) fn of(filter: &Expr, scrubbed: bool) -> Option<Self> {
-        let of = |expr: &Expr| Self::of(expr, scrubbed);
+    pub(super) fn of(filter: &Expr, columns: &[Column], scrubbed: bool) -> Option<Self> {
+        let of = |expr: &Expr| Self::of(expr, columns, scrubbed);
+        let exists = |expr: &Expr| Self::exists(expr, columns);
+        // A comparison with NULL is never true.
+        let either_exists = |left: &Expr, right: &Expr| exists(left).or_else(|| exists(right));
         match filter {
             Expr::Alias(alias) => of(&alias.expr),
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
@@ -40,9 +43,9 @@ impl Condition {
                 },
                 Operator::Or => Some(Self::Any(vec![of(left)?, of(right)?])),
                 Operator::Eq => {
-                    let equal = |expr, value| Self::one_of(expr, &[value], scrubbed);
+                    let equal = |expr, value| Self::one_of(expr, &[value], columns, scrubbed);
                     let equal = equal(left, &**right).or_else(|| equal(right, &**left));
-                    equal.or_else(|| Self::either_exists(left, right))
+                    equal.or_else(|| either_exists(left, right))
                 }
                 Operator::NotEq
                 | Operator::Lt
@@ -52,36 +55,33 @@ impl Condition {
                 | Operator::RegexMatch
                 | Operator::RegexIMatch
                 | Operator::RegexNotMatch
-                | Operator::RegexNotIMatch => Self::either_exists(left, right),
+                | Operator::RegexNotIMatch => either_exists(left, right),
                 _ => None,
             },
             Expr::InList(list) if !list.negated => {
                 let values: Vec<_> = list.list.iter().collect();
-                Self::one_of(&list.expr, &values, scrubbed)
+                Self::one_of(&list.expr, &values, columns, scrubbed)
             }
-            Expr::Like(like) => Self::exists(&like.expr),
-            Expr::IsNotNull(expr) => Self::exists(expr),
-            Expr::IsNull(expr) => (column(expr)? == Column::ParentSpanId).then_some(Self::NoParent),
+            Expr::Like(like) => exists(&like.expr),
+            Expr::IsNotNull(expr) => exists(expr),
+            Expr::IsNull(expr) => {
+                (column(expr, columns)? == Column::ParentSpanId).then_some(Self::NoParent)
+            }
             Expr::ScalarFunction(call) if call.name() == "json_contains" => {
-                Some(Self::Attribute(path(filter)?.1, None))
+                Some(Self::Attribute(path(filter, columns)?.1, None))
             }
             _ => None,
         }
     }
 
-    /// A comparison with NULL is never true.
-    fn either_exists(left: &Expr, right: &Expr) -> Option<Self> {
-        Self::exists(left).or_else(|| Self::exists(right))
-    }
-
     /// `expr` is NULL, or false, unless an attribute is there.
-    fn exists(expr: &Expr) -> Option<Self> {
+    fn exists(expr: &Expr, columns: &[Column]) -> Option<Self> {
         match expr {
-            Expr::Cast(cast) => Self::exists(&cast.expr),
-            Expr::TryCast(cast) => Self::exists(&cast.expr),
-            Expr::Alias(alias) => Self::exists(&alias.expr),
+            Expr::Cast(cast) => Self::exists(&cast.expr, columns),
+            Expr::TryCast(cast) => Self::exists(&cast.expr, columns),
+            Expr::Alias(alias) => Self::exists(&alias.expr, columns),
             _ => {
-                let (function, path) = path(expr)?;
+                let (function, path) = path(expr, columns)?;
                 // Others are not NULL without the attribute.
                 let strict = ["as_text", "get_str", "get_int", "get_float", "get_bool"];
                 let strict = strict.contains(&function.strip_prefix("json_")?);
@@ -90,7 +90,7 @@ impl Condition {
         }
     }
 
-    fn one_of(expr: &Expr, values: &[&Expr], scrubbed: bool) -> Option<Self> {
+    fn one_of(expr: &Expr, values: &[&Expr], columns: &[Column], scrubbed: bool) -> Option<Self> {
         let mut texts = Texts::new();
         for value in values {
             let Expr::Literal(value, _) = value else {
@@ -110,10 +110,16 @@ impl Condition {
             texts.insert(text.to_owned());
         }
         let expr = same_text(expr);
-        if let Some(("json_as_text" | "json_get_str", path)) = path(expr) {
+        if let Expr::ScalarFunction(call) = expr
+            && call.name() == "first_text"
+        {
+            let one = |arg| Self::one_of(arg, values, columns, scrubbed);
+            return Some(Self::Any(call.args.iter().map(one).collect::<Option<_>>()?));
+        }
+        if let Some(("json_as_text" | "json_get_str", path)) = path(expr, columns) {
             return Some(Self::Attribute(path, Some(texts)));
         }
-        let column = column(expr).filter(|column| column.is_plain_text())?;
+        let column = column(expr, columns).filter(|column| column.is_plain_text())?;
         Some(Self::Text(column, texts))
     }
 
@@ -188,10 +194,14 @@ impl Condition {
 
     /// An attribute and its only possible text, for the index of the store.
     pub(super) fn indexed(&self) -> Option<(&str, &str)> {
-        let Self::Attribute(path, Some(texts)) = self else {
-            return None;
+        let (key, texts) = match self {
+            Self::Attribute(path, Some(texts)) => match path.as_slice() {
+                [key] => (key.as_str(), texts),
+                _ => return None,
+            },
+            Self::Text(column, texts) => (column.attribute()?, texts),
+            _ => return None,
         };
-        let [key] = path.as_slice() else { return None };
         // In the index, these can be of something else than the attribute.
         let other = ["legacy.", "resource.", "scope.", "otel.span"];
         let known = !key.is_empty() && !other.iter().any(|other| key.starts_with(other));
@@ -233,20 +243,22 @@ fn same_text(expr: &Expr) -> &Expr {
     }
 }
 
-fn column(expr: &Expr) -> Option<Column> {
+/// One of the columns of the table.
+fn column(expr: &Expr, columns: &[Column]) -> Option<Column> {
     match expr {
-        Expr::Column(column) => Column::named(&column.name),
+        Expr::Column(column) => (columns.iter().copied()).find(|own| own.name() == column.name),
         _ => None,
     }
 }
 
 /// The function that reads `attributes`, and the keys that it follows.
-fn path(expr: &Expr) -> Option<(&str, Vec<String>)> {
+fn path<'a>(expr: &'a Expr, columns: &[Column]) -> Option<(&'a str, Vec<String>)> {
     let Expr::ScalarFunction(call) = expr else {
         return None;
     };
     let (json, keys) = call.args.split_first()?;
-    if !call.name().starts_with("json_") || column(json)? != Column::Attributes || keys.is_empty() {
+    let of_attributes = column(json, columns)? == Column::Attributes;
+    if !call.name().starts_with("json_") || !of_attributes || keys.is_empty() {
         return None;
     }
     let keys = keys.iter().map(|key| match key {

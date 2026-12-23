@@ -18,6 +18,8 @@ CREATE TABLE spans AS SELECT * FROM (VALUES
     parent_span_id, attributes, resource, scope, vela_key, ts_ns);
 CREATE TABLE metrics AS SELECT 1 AS ts_ms, 1 AS series_id, 'h' AS service, 'n' AS name,
     'sum' AS kind, '1' AS sample;
+CREATE TABLE messages AS SELECT 'r' AS run, 'm' AS message_id, 'h' AS service, 'user' AS role,
+    'text' AS type, '[]' AS tool_call_ids, 'n' AS name, 1 AS bytes, false AS cut, 'b' AS body;
 CREATE TABLE logs AS SELECT * FROM (VALUES
     (1005, 1, 'h', 'info', NULL, 'a', 'a0', 'said', '{}', '{}', '{}', NULL, 1005000000),
     (1006, 1, 'h', 'info', 'gen_ai.evaluation.result', 'a', 'a0', NULL,
@@ -28,7 +30,9 @@ CREATE TABLE logs AS SELECT * FROM (VALUES
     for table in tables.split(';').filter(|table| !table.trim().is_empty()) {
         ctx.sql(table).await.unwrap();
     }
-    register(&ctx).await.unwrap();
+    register(&ctx, &ctx.runtime_env().memory_pool)
+        .await
+        .unwrap();
     ctx
 }
 

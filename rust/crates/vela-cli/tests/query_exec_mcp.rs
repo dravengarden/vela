@@ -881,3 +881,93 @@ fn sql_cli_exec_and_mcp_roundtrip() {
     assert_eq!(q_res["coverage"], "complete");
     assert_eq!(q_res["data"]["rows"], json!([{ "service": "api", "n": 2 }]));
 }
+
+/// What the collector writes is what SQL reads.
+#[test]
+fn contexts_sent_to_the_collector_are_read_with_sql() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpStream;
+
+    let d = Data::new("contexts");
+    fs::write(
+        d.0.join("vela.toml"),
+        format!(
+            "machine = \"node\"\n[server]\nhttp_listen = \"127.0.0.1:0\"\n[storage]\ndata_dir = \"{}\"\n[signals.traces]\nmode = \"full\"\n",
+            d.0.display()
+        ),
+    )
+    .unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_vela"))
+        .args(["serve", "--config"])
+        .arg(d.0.join("vela.toml"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Kept to the end, or the server could not write to it.
+    let mut lines = BufReader::new(server.stderr.take().unwrap()).lines();
+    let address = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|line| Some(line.split_once("listening on http://")?.1.to_owned()))
+        .expect("the server says where it listens");
+
+    let start = (now_epoch_ms() - 10_000) * 1_000_000;
+    let message = |text: &str| json!({"role":"user","parts":[{"type":"text","content":text}]});
+    let (a, b, c) = (message("a"), message("b"), message("c"));
+    for (at, input) in [(0, json!([a, b])), (1, json!([a, c, c]))] {
+        let begin = start + at * 1_000_000_000;
+        let body = json!({"resourceSpans":[{
+            "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"agent"}}]},
+            "scopeSpans":[{"spans":[{
+                "traceId":TRACE,"spanId":format!("{:016x}", at + 1),"name":"chat","kind":3,
+                "startTimeUnixNano":begin.to_string(),
+                "endTimeUnixNano":(begin + 1_000_000).to_string(),
+                "attributes":[
+                    {"key":"gen_ai.operation.name","value":{"stringValue":"chat"}},
+                    {"key":"gen_ai.input.messages","value":{"stringValue":input.to_string()}}]
+            }]}]
+        }]})
+        .to_string();
+        let mut stream = TcpStream::connect(&address).unwrap();
+        write!(
+            stream,
+            "POST /v1/traces HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(!reply.contains("rejected"), "{reply}");
+    }
+    let requests = d.query(&[
+        "sql",
+        "SELECT messages, kept, added, removed FROM requests ORDER BY ts_ms",
+    ]);
+    let transcript = d.query(&[
+        "sql",
+        "SELECT position, role, json_get_str(body, 'parts', 0, 'content'), missing
+         FROM transcript WHERE span_id = '0000000000000002' ORDER BY position",
+    ]);
+    let spans = d.query(&["sql", "SELECT count(*) FROM spans WHERE service = 'agent'"]);
+    server.kill().unwrap();
+    server.wait().unwrap();
+    drop(lines);
+    assert_eq!(
+        requests["rows"],
+        json!([[2, null, null, null], [3, 1, 2, 1]]),
+        "{requests}"
+    );
+    assert_eq!(
+        transcript["rows"],
+        json!([
+            [0, "user", "a", false],
+            [1, "user", "c", false],
+            [2, "user", "c", false]
+        ]),
+        "{transcript}"
+    );
+    assert_eq!(spans["rows"], json!([[2]]), "{spans}");
+}

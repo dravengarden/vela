@@ -201,6 +201,33 @@ differing steps instead of aligning them badly.
 - Verified-by: `test:rust/crates/vela-sql/src/views/tests.rs::steps_are_spans_events_and_logs_in_order`
 - Verified-by: `test:rust/crates/vela-sql/src/stats/tests.rs::path_diff_aligns_two_paths`
 
+### req-ac7x4m: Contexts of agents in SQL
+
+Provide `requests`, `context`, `messages` and `transcript`, marked experimental, over the
+spans with lists of message ids and the streams `traces/_messages.*`. `spans` and `steps` do
+not show message records. A span of a whole agent call is no request. The previous request is the one that the span names, if it is in the
+same service and run, or else the last one before it of the same agent, marked as inferred.
+A filter in the statement does not change which one that is. `kept`, `added` and `removed`
+count equal ids as often as they occur, and are NULL if a context is not known.
+
+Give a message once for each service and run, however many copies the store has. Look for it
+from a day before the time range, and after its end. Never leave out a row of `transcript`
+whose message is gone: mark it. Scrub secrets here too. Read the text of messages only for a
+statement that uses `body`, and of a single request only its own.
+
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::the_four_questions_have_one_statement_each`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::requests_show_what_the_span_says`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::the_previous_request_is_the_named_one_or_the_last_of_the_agent`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::requests_can_be_filtered_and_joined_in_any_shape`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::repeated_messages_count_as_often_as_they_are_there`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::a_run_and_its_messages_belong_to_one_service`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::a_missing_message_is_shown_as_missing`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::messages_are_found_outside_of_the_time_range`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::bodies_are_shown_as_stored_and_without_secrets`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::filters_on_messages_give_the_same_rows`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::a_query_reads_only_the_bodies_that_it_shows`
+- Verified-by: `test:rust/crates/vela-sql/src/views/contexts/tests.rs::ids_are_kept_as_often_as_both_lists_have_them`
+
 ### req-st5c9k: Intervals that count a cluster once
 
 Provide the SQL aggregates `mean_ci`, `ratio_ci`, `diff_ci`, `paired_diff_ci`

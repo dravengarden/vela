@@ -1,7 +1,7 @@
 //! What a query asks of a table, as far as the store can use it to read less.
 //! Everything here is a necessary condition: `DataFusion` checks the rows again.
 
-use super::columns::level;
+use super::columns::{Column, level};
 use super::conditions::Condition;
 use super::rows::matching;
 use super::times::{self, Range};
@@ -16,6 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vela_core::{Filter, LogRecord, QuerySpec, Severity};
+use vela_fs::MESSAGES;
 use vela_fs::compute::{Member, Rows};
 
 /// The most ids that the index of the blocks can look for.
@@ -32,14 +33,21 @@ pub(super) struct Pushed {
     event_name: Option<String>,
     trace_ids: Option<Ids>,
     conditions: Vec<Condition>,
+    /// Of the table.
+    columns: &'static [Column],
     force_redact: bool,
     /// No time can match.
     never: bool,
 }
 
 impl Pushed {
-    pub(super) fn new(range: (Option<u64>, Option<u64>), force_redact: bool) -> Self {
+    pub(super) fn new(
+        columns: &'static [Column],
+        range: (Option<u64>, Option<u64>),
+        force_redact: bool,
+    ) -> Self {
         Self {
+            columns,
             from_ms: range.0,
             to_ms: range.1,
             force_redact,
@@ -69,7 +77,7 @@ impl Pushed {
     }
 
     fn add_condition(&mut self, filter: &Expr) -> bool {
-        let condition = Condition::of(filter, self.force_redact);
+        let condition = Condition::of(filter, self.columns, self.force_redact);
         let is_some = condition.is_some();
         self.conditions.extend(condition);
         is_some
@@ -285,7 +293,10 @@ impl Pushed {
             // A stream of its own outside of a store can have any service, and
             // `_other` has those for which there was no room.
             !matches!(parent.as_deref(), Some("logs" | "traces"))
-                || name(dir).is_some_and(|name| name == "_other" || name == slug)
+                || name(dir).is_some_and(|name| {
+                    let name = name.strip_prefix(MESSAGES).unwrap_or(&name);
+                    name == "_other" || name == slug
+                })
         };
         dirs.iter().filter(wanted).cloned().collect()
     }

@@ -47,6 +47,21 @@ CREATE TABLE spans (
     ts_ns          BIGINT   -- ts_ms with full precision (epoch ns)
 );
 
+-- EXPERIMENTAL. The messages of the requests of agents, each once in its run: also tools and
+--   instructions. No filter on time, as many requests share one; see `context` and `transcript`.
+CREATE TABLE messages (
+    run            TEXT,    -- gen_ai.conversation.id, or the trace id
+    message_id     TEXT,    -- digest of the content
+    service        TEXT,
+    role           TEXT,    -- user | assistant | tool | system ...; NULL for tool definitions
+    type           TEXT,    -- types of its parts, joined by commas (text, tool_call ...), or tool
+    tool_call_ids  TEXT,    -- JSON list of the tool calls and responses in it
+    name           TEXT,    -- names of its tools, joined by commas
+    bytes          BIGINT,  -- size of the whole message
+    cut            BOOLEAN, -- body is only the beginning, as text
+    body           TEXT     -- the message as JSON
+);
+
 CREATE TABLE metric_series (
     series_id    BIGINT,  -- deterministic 1-based id within this query snapshot
     service      TEXT,

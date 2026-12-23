@@ -204,6 +204,37 @@ metadata, and orthogonal `coverage` and `trace_completeness` fields.
 - Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_red_loss_and_silence_are_local_to_enrichment`
 - Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::mixed_sources_fallback_counts_once_and_correlates_only_the_winner`
 
+### req-ac3w9t: Contexts of agents stored once
+
+In mode `full`, take the messages out of the spans that carry
+`gen_ai.system_instructions`, `gen_ai.tool.definitions`, `gen_ai.input.messages` or
+`gen_ai.output.messages` as a list of objects or as JSON text of one. After redaction,
+give each element the first 128 bits of the SHA-256 of its canonical JSON as its id. Store
+it as a record `vela.message` in the stream `traces/_messages.<stream of the span>`, once
+for its run. The span keeps ordered lists of ids in `vela.context.instructions`, `.tools`,
+`.input` and `.output`, and its run in `vela.context.run`: `gen_ai.conversation.id`, or
+the trace id. Keep any other value of these attributes as it is.
+
+Write messages before their span, and do not acknowledge a span if one of its messages
+was not written. Write a message that is still in use again after a day, or a quarter of
+the retention if that is shorter, and after its stream was pruned past it. Equal records
+are harmless: readers take any of them. Cut a message that is over the record limit, and
+mark it. Without room for another stream, the span keeps its text.
+
+Do not show message streams to readers of spans: plans, rules, views, `vela trace` and
+discovery. Apply the retention of the stream of the spans to them.
+
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::a_context_comes_back_as_it_was_sent`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::a_message_says_what_it_is`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::messages_in_use_are_written_again`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::a_restarted_server_writes_messages_again`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::a_span_without_its_messages_is_not_acknowledged`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::secrets_leave_neither_text_nor_a_hash`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::large_contexts_fit_and_large_messages_are_cut`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::what_is_no_list_of_messages_stays`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::without_room_for_a_stream_the_span_keeps_its_messages`
+- Verified-by: `test:rust/crates/vela-server/src/contexts/tests.rs::readers_of_spans_do_not_find_messages`
+
 ### req-a1s001: Domain-neutral running-span lifecycle conventions
 
 Enable observing long-running or crashed executions before OTel span export

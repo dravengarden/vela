@@ -1,8 +1,9 @@
-//! The columns of `logs` and `spans`, and the batches made of them.
+//! The columns of `logs`, `spans` and `messages`, and the batches made of them.
 
 use super::json::Documents;
 use datafusion::arrow::array::{
-    ArrayRef, Float64Builder, Int64Builder, RecordBatch, RecordBatchOptions, StringBuilder,
+    ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, RecordBatch, RecordBatchOptions,
+    StringBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::error::Result as DfResult;
@@ -34,6 +35,14 @@ pub(super) enum Column {
     Scope,
     VelaKey,
     TsNs,
+    Run,
+    MessageId,
+    Role,
+    Type,
+    ToolCallIds,
+    ToolName,
+    Bytes,
+    Cut,
 }
 
 pub(super) const LOGS: &[Column] = &[
@@ -71,8 +80,25 @@ pub(super) const SPANS: &[Column] = &[
     Column::TsNs,
 ];
 
+pub(super) const MESSAGES: &[Column] = &[
+    Column::Run,
+    Column::MessageId,
+    Column::Service,
+    Column::Role,
+    Column::Type,
+    Column::ToolCallIds,
+    Column::ToolName,
+    Column::Bytes,
+    Column::Cut,
+    Column::Body,
+];
+
+/// What tells one message from another. Records that agree in it are copies.
+pub(super) const MESSAGE_KEY: [Column; 3] = [Column::Service, Column::Run, Column::MessageId];
+
 pub(super) enum Cell<'a> {
-    Int(i64),
+    Int(Option<i64>),
+    Bool(bool),
     Float(f64),
     Text(Option<Cow<'a, str>>),
 }
@@ -87,7 +113,7 @@ impl Column {
             Self::Service => "service",
             Self::Level => "level",
             Self::EventName => "event_name",
-            Self::Name => "name",
+            Self::Name | Self::ToolName => "name",
             Self::Kind => "kind",
             Self::Status => "status",
             Self::TraceId => "trace_id",
@@ -99,12 +125,29 @@ impl Column {
             Self::Scope => "scope",
             Self::VelaKey => "vela_key",
             Self::TsNs => "ts_ns",
+            Self::Run => "run",
+            Self::MessageId => "message_id",
+            Self::Role => "role",
+            Self::Type => "type",
+            Self::ToolCallIds => "tool_call_ids",
+            Self::Bytes => "bytes",
+            Self::Cut => "cut",
         }
     }
 
-    pub(super) fn named(name: &str) -> Option<Self> {
-        let all = LOGS.iter().chain(SPANS);
-        all.copied().find(|column| column.name() == name)
+    /// The attribute that a column of `messages` shows.
+    pub(super) fn attribute(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Run => "vela.context.run",
+            Self::MessageId => "vela.message.id",
+            Self::Role => "vela.message.role",
+            Self::Type => "vela.message.type",
+            Self::ToolCallIds => "vela.message.tool_call_ids",
+            Self::ToolName => "vela.message.name",
+            Self::Bytes => "vela.message.bytes",
+            Self::Cut => "vela.message.cut",
+            _ => return None,
+        })
     }
 
     /// A text that a record has without its definition.
@@ -120,13 +163,16 @@ impl Column {
     pub(super) fn text(self, rec: &LogRecord) -> Option<Cow<'_, str>> {
         match self.cell(rec, None) {
             Cell::Text(text) => text,
-            Cell::Int(_) | Cell::Float(_) => None,
+            Cell::Int(_) | Cell::Bool(_) | Cell::Float(_) => None,
         }
     }
 
     fn data_type(self) -> DataType {
         match self {
-            Self::TsMs | Self::EndMs | Self::ReceivedNs | Self::TsNs => DataType::Int64,
+            Self::TsMs | Self::EndMs | Self::ReceivedNs | Self::TsNs | Self::Bytes => {
+                DataType::Int64
+            }
+            Self::Cut => DataType::Boolean,
             Self::DurationMs => DataType::Float64,
             _ => DataType::Utf8,
         }
@@ -142,7 +188,7 @@ impl Column {
                 | Self::ParentSpanId
                 | Self::Body
                 | Self::VelaKey
-        )
+        ) || self.attribute().is_some_and(|_| self != Self::Cut)
     }
 
     /// Whether scrubbing a record can change this column.
@@ -156,11 +202,12 @@ impl Column {
     pub(super) fn cell<'a>(self, rec: &'a LogRecord, def: Option<&'a Definition>) -> Cell<'a> {
         let text = |text: &'a Option<String>| Cell::Text(text.as_deref().map(Cow::Borrowed));
         let some = |text: Cow<'a, str>| Cell::Text(Some(text));
+        let int = |number| Cell::Int(Some(number));
         match self {
-            Self::TsMs => Cell::Int(ts_ms(rec)),
-            Self::EndMs => Cell::Int(end_ms(rec)),
+            Self::TsMs => int(ts_ms(rec)),
+            Self::EndMs => int(end_ms(rec)),
             Self::DurationMs => Cell::Float(duration_ms(rec)),
-            Self::ReceivedNs => Cell::Int(rec.received_unix_nano.cast_signed()),
+            Self::ReceivedNs => int(rec.received_unix_nano.cast_signed()),
             Self::Service => some(def.map_or("unknown", Definition::row_service).into()),
             Self::Level => some(level(rec.severity_number, rec.severity_text.as_deref()).into()),
             Self::EventName => text(&rec.event_name),
@@ -181,8 +228,21 @@ impl Column {
                 let key = vela_core::extract_vela_key_map(&rec.attributes);
                 Cell::Text(key.map(Cow::Borrowed))
             }
-            Self::TsNs => Cell::Int(rec.effective_unix_nano().cast_signed()),
+            Self::TsNs => int(rec.effective_unix_nano().cast_signed()),
+            Self::Bytes => Cell::Int(self.stored(rec).and_then(Value::as_i64)),
+            Self::Cut => Cell::Bool(self.stored(rec).is_some_and(|cut| cut == true)),
+            Self::Run
+            | Self::MessageId
+            | Self::Role
+            | Self::Type
+            | Self::ToolCallIds
+            | Self::ToolName => Cell::Text(self.stored(rec).map(value_text)),
         }
+    }
+
+    fn stored(self, rec: &LogRecord) -> Option<&Value> {
+        let value = rec.attributes.get(self.attribute()?)?;
+        (!value.is_null()).then_some(value)
     }
 }
 
@@ -214,10 +274,14 @@ pub(super) fn level(number: Option<u8>, text: Option<&str>) -> &'static str {
 }
 
 fn body(rec: &LogRecord) -> Option<Cow<'_, str>> {
-    rec.body.as_ref().map(|body| match body {
+    rec.body.as_ref().map(value_text)
+}
+
+fn value_text(value: &Value) -> Cow<'_, str> {
+    match value {
         Value::String(text) => text.into(),
         other => other.to_string().into(),
-    })
+    }
 }
 
 fn resource(def: Option<&Definition>) -> Cow<'static, str> {
@@ -311,6 +375,7 @@ impl Output {
 
 pub(super) enum Cells {
     Int(Int64Builder),
+    Bool(BooleanBuilder),
     Float(Float64Builder),
     Text(StringBuilder),
     Json(super::json::Documents),
@@ -339,8 +404,9 @@ impl Needs {
         let any = |wanted: &[Column]| columns().any(|column| wanted.contains(&column));
         let mut keys = Vec::new();
         for output in outputs {
-            if let Output::Json(json) = output {
-                keys.extend(json.scrubbed_with().map(str::to_owned));
+            match output {
+                Output::Json(json) => keys.extend(json.scrubbed_with().map(str::to_owned)),
+                Output::Column(column) => keys.extend(column.attribute().map(str::to_owned)),
             }
         }
         let known = [
@@ -455,6 +521,7 @@ fn empty(outputs: &[Output]) -> Vec<Cells> {
         Output::Column(column) => match column.data_type() {
             DataType::Int64 => Cells::Int(Int64Builder::new()),
             DataType::Float64 => Cells::Float(Float64Builder::new()),
+            DataType::Boolean => Cells::Bool(BooleanBuilder::new()),
             _ => Cells::Text(StringBuilder::new()),
         },
         Output::Json(_) => Cells::Json(Documents::default()),
@@ -524,7 +591,8 @@ impl Batch {
                 (Output::Json(_), _) => unreachable!("the builder has the type of the column"),
             };
             match (cells, cell) {
-                (Cells::Int(cells), Cell::Int(value)) => cells.append_value(value),
+                (Cells::Int(cells), Cell::Int(value)) => cells.append_option(value),
+                (Cells::Bool(cells), Cell::Bool(value)) => cells.append_value(value),
                 (Cells::Float(cells), Cell::Float(value)) => cells.append_value(value),
                 (Cells::Text(cells), Cell::Text(value)) => {
                     self.bytes += value.as_ref().map_or(0, |text| text.len());
@@ -542,6 +610,7 @@ impl Batch {
         let arrays = cells.map(|(output, cells)| -> DfResult<ArrayRef> {
             Ok(match (output, cells) {
                 (_, Cells::Int(cells)) => Arc::new(cells.finish()),
+                (_, Cells::Bool(cells)) => Arc::new(cells.finish()),
                 (_, Cells::Float(cells)) => Arc::new(cells.finish()),
                 (_, Cells::Text(cells)) => Arc::new(cells.finish()),
                 (Output::Json(json), Cells::Json(documents)) => documents.finish(json)?,

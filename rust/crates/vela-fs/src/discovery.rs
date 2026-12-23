@@ -39,6 +39,11 @@ fn stream_marker(dir: &Path, pace: Option<&Pacer>) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Begins the names of trace streams that hold the messages of the spans in
+/// the stream with the rest of the name. No service has such a stream, and only
+/// readers that ask for messages find them.
+pub const MESSAGES: &str = "_messages.";
+
 /// Which signal roots to discover under a `vela serve` data directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalFilter {
@@ -180,6 +185,13 @@ pub(crate) fn open_data_streams<T>(
             };
             match entry.file_type() {
                 Ok(ft) if ft.is_dir() => {
+                    if entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(MESSAGES.as_bytes())
+                    {
+                        continue;
+                    }
                     let path = entry.path();
                     if !*collection {
                         match stream_marker(&path, pace) {

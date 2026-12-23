@@ -125,7 +125,15 @@ pub fn discover(data_dir: Option<&Path>, extra_dirs: &[PathBuf]) -> Streams {
                                         p.display()
                                     ));
                                 }
-                                Ok(ft) if ft.is_dir() => subdirs.push(p),
+                                Ok(ft) if ft.is_dir() => {
+                                    if !entry
+                                        .file_name()
+                                        .as_encoded_bytes()
+                                        .starts_with(vela_fs::MESSAGES.as_bytes())
+                                    {
+                                        subdirs.push(p);
+                                    }
+                                }
                                 Ok(_) => {}
                                 Err(err) => {
                                     sources_tried.push(p.display().to_string());

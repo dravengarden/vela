@@ -169,6 +169,18 @@ vela sql "SELECT paired_diff_ci(a.score_value, t.variant = 'new', t.task_id) AS 
   --data-dir /var/lib/vela --from 7d
 ```
 
+To see what an agent sent to its model, use `requests` (tokens, and messages `kept`, `added`
+and `removed` since the previous request), `context` (their ids), `messages` and `transcript`
+(with the text). They are experimental. Ask without `body` first, and look at `missing`.
+`docs/query-language.md` has queries for edits of a context and what they cost:
+
+```bash
+vela sql "SELECT run, span_id, input_tokens, cached_tokens, added, removed FROM requests WHERE removed > 0" \
+  --data-dir /var/lib/vela --from 1d
+vela sql "SELECT part, position, role, name, missing, left(body, 300) AS body FROM transcript WHERE span_id = '<sid>'" \
+  --data-dir /var/lib/vela
+```
+
 Always constrain time ranges (`--from`/`--to` or `WHERE ts_ms >= ...`) and
 check `coverage`, `truncated`, and `reasons` before drawing conclusions. A query
 stops after 30 seconds (`--max-wall-ms`) and 1,000 rows (`--limit`) with what it has

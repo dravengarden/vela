@@ -8,6 +8,7 @@ use crate::config::{
     EffectiveTraceSettings, ServiceSelector, StreamSignal, TraceMode, VelaConfig, parse_byte_size,
     parse_duration_ms,
 };
+use crate::contexts;
 use crate::definitions::{self, Definitions};
 use crate::limits::{Limits, LimitsStats};
 use crate::series_cache::{Points, SeriesCache};
@@ -848,7 +849,7 @@ fn unknown_decode_loss(count: u64, received_ns: u64, max_age_ms: u64) -> raw::Lo
         count,
     }
 }
-fn sha256(input: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(input: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(input).into()
 }
@@ -935,6 +936,7 @@ pub struct StreamManager {
     series: Mutex<SeriesCache>,
     metric_queue: MetricQueue,
     definitions: Definitions,
+    written_messages: contexts::Written,
     raw_watermark: raw::Watermark,
     compute: Option<crate::live::Worker>,
     retention: Option<(vela_compute::Retention, vela_compute::Program)>,
@@ -1340,6 +1342,7 @@ impl StreamManager {
             series: Mutex::default(),
             metric_queue: MetricQueue::default(),
             definitions: Definitions::default(),
+            written_messages: contexts::Written::default(),
             retention,
             compute: None,
             data_dir,
@@ -2572,6 +2575,21 @@ impl StreamManager {
         outcome
     }
 
+    /// Whether the stream of a service and that of its messages have a slot.
+    /// Spans in `_other` keep their messages.
+    fn has_room_for_messages(&self, slug: &str) -> bool {
+        let pool = self
+            .trace_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let messages = format!("{}{slug}", vela_fs::MESSAGES);
+        let new = [slug, &messages]
+            .iter()
+            .filter(|name| !pool.known.contains(**name))
+            .count();
+        pool.known.len() + new <= self.max_streams
+    }
+
     fn store_trace_batch(
         &self,
         spans: Vec<(Arc<Definition>, OtlpSpan)>,
@@ -2588,6 +2606,11 @@ impl StreamManager {
         let mut provisional_slugs: Vec<String> = Vec::new();
         let mut grouped = BTreeMap::new();
         let mut kept_count = 0_u64;
+        // By the stream of their spans.
+        let mut message_streams: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+        let mut pruned = HashMap::new();
+        let mut in_batch = HashSet::new();
+        let mut written = Vec::new();
 
         for ((((def, span), keep), tier), mode) in spans.into_iter().zip(keep).zip(tiers).zip(modes)
         {
@@ -2637,7 +2660,59 @@ impl StreamManager {
             if let Some(e) = edits {
                 e.attach(&mut record);
             }
-            let is_kept = self.effective_traces_policy(service).keep;
+            let policy = self.effective_traces_policy(service);
+            let is_kept = policy.keep;
+            if tier == SpanProjection::Full
+                && !marker
+                && contexts::has_messages(&record)
+                && self.has_room_for_messages(slug)
+            {
+                let stream = message_streams
+                    .entry(Arc::clone(slug))
+                    .or_insert_with(|| format!("{}{slug}", vela_fs::MESSAGES).into());
+                let target = contexts::Target {
+                    stream,
+                    max_age_ms: policy.retain_seconds.saturating_mul(1_000),
+                    pruned_ms: *pruned.entry(Arc::clone(stream)).or_insert_with(|| {
+                        vela_fs::pruned_watermark(self.stream_dir_for("traces", stream))
+                    }),
+                    max_record_bytes,
+                };
+                if let Some(mut context) =
+                    contexts::Context::of(&record, &target, &self.written_messages)
+                {
+                    let at = context.time_ms;
+                    let messages = std::mem::take(&mut context.messages);
+                    let lines = messages
+                        .into_iter()
+                        .filter(|(key, _)| !in_batch.contains(key));
+                    let lines = lines.map(|(key, mut message)| {
+                        // Not in `_other`, where spans are.
+                        self.prepare_stream_record(
+                            &self.trace_streams,
+                            &mut dest_cache,
+                            &mut provisional_slugs,
+                            stream,
+                            true,
+                            store_record(&mut message, max_record_bytes),
+                        )
+                        .map(|(_, line)| (key, line))
+                    });
+                    if let Ok(lines) = lines.collect::<Result<Vec<_>, _>>() {
+                        if !lines.is_empty() {
+                            let group = grouped
+                                .entry(Arc::clone(stream))
+                                .or_insert_with(|| Destination::new(policy));
+                            for (key, line) in lines {
+                                in_batch.insert(key);
+                                written.push((Arc::clone(stream), key, at));
+                                group.push(Arc::clone(&def), line, def_bytes);
+                            }
+                        }
+                        context.apply(&mut record);
+                    }
+                }
+            }
             match self.prepare_stream_record(
                 &self.trace_streams,
                 &mut dest_cache,
@@ -2684,6 +2759,11 @@ impl StreamManager {
         // Enforce per-stream `max_bytes` atomically for `keep = true` streams before global reservation.
         let mut kept_res = KeptStreamReservation::new(Arc::clone(&self.disk_acct));
         let mut over_kept: Vec<Arc<str>> = Vec::new();
+        // Without its messages, a span is not stored.
+        let with_spans = |failed: Arc<str>| {
+            let spans = failed.strip_prefix(vela_fs::MESSAGES).map(Arc::from);
+            std::iter::once(failed).chain(spans)
+        };
         for (dest_key, group) in &grouped {
             if group.policy.keep {
                 let dir = self.stream_dir_for("traces", dest_key);
@@ -2697,9 +2777,10 @@ impl StreamManager {
                 }
             }
         }
-        for bad_key in over_kept {
+        for bad_key in over_kept.into_iter().flat_map(with_spans) {
             if let Some(bad_group) = grouped.remove(&bad_key) {
-                let n = bad_group.lines.len() as u64;
+                kept_res.release(&self.stream_dir_for("traces", &bad_key));
+                let n = spans_of(&bad_key, &bad_group);
                 kept_count = kept_count.saturating_sub(n);
                 if let Some(pos) = provisional_slugs.iter().position(|x| x == bad_key.as_ref()) {
                     let slug = provisional_slugs.swap_remove(pos);
@@ -2741,11 +2822,15 @@ impl StreamManager {
                     Err(err) => unwritable.push((Arc::clone(dest_key), err)),
                 }
             }
+            let unwritable = unwritable
+                .into_iter()
+                .flat_map(|(key, err)| with_spans(key).map(move |key| (key, err.clone())));
             for (bad_key, err) in unwritable {
                 if let Some(bad_group) = grouped.remove(&bad_key) {
                     let dir = self.stream_dir_for("traces", &bad_key);
                     kept_res.release(&dir);
-                    let n = bad_group.lines.len() as u64;
+                    pinned_writers.remove(&bad_key);
+                    let n = spans_of(&bad_key, &bad_group);
                     kept_count = kept_count.saturating_sub(n);
                     let freed_res = bad_group.reservation();
                     exact_growth = exact_growth.saturating_sub(freed_res);
@@ -2798,8 +2883,23 @@ impl StreamManager {
             return outcome;
         };
 
-        for (dest_key, group) in grouped {
+        let (messages, spans): (Vec<_>, Vec<_>) = grouped
+            .into_iter()
+            .partition(|(key, _)| key.starts_with(vela_fs::MESSAGES));
+        let mut without_messages: Vec<Arc<str>> = Vec::new();
+        for (dest_key, group) in messages.into_iter().chain(spans) {
             let stream_res = group.reservation();
+            let is_messages = dest_key.starts_with(vela_fs::MESSAGES);
+            if without_messages.contains(&dest_key) {
+                let count = group.lines.len() as u64;
+                kept_res.release(&self.stream_dir_for("traces", &dest_key));
+                disk_guard.release(stream_res);
+                self.traces_dropped_overflow
+                    .fetch_add(count, Ordering::Relaxed);
+                outcome.storage_failed += count;
+                outcome.set_error("failed to store the messages of a span");
+                continue;
+            }
             let policy = group.policy;
             let lines = group.lines;
             let count = lines.len() as u64;
@@ -2824,6 +2924,22 @@ impl StreamManager {
                     &mut disk_guard,
                 );
                 kept_res.release(&stream_dir);
+                if is_messages {
+                    if outcomes.contains(&WriteOutcome::Unsynced) {
+                        outcome.set_unsynced("trace");
+                    }
+                    if outcomes
+                        .iter()
+                        .all(|out| matches!(out, WriteOutcome::Accepted | WriteOutcome::Unsynced))
+                    {
+                        let own = written.iter().filter(|(stream, ..)| *stream == dest_key);
+                        self.written_messages
+                            .add(own.map(|&(_, key, at)| (key, at)));
+                    } else {
+                        without_messages.extend(with_spans(dest_key).skip(1));
+                    }
+                    continue;
+                }
                 for item_out in outcomes {
                     let record = records.next();
                     if item_out == WriteOutcome::Unsynced {
@@ -2861,6 +2977,10 @@ impl StreamManager {
                 drop(commit);
                 kept_res.release(&self.stream_dir_for("traces", &dest_key));
                 disk_guard.release(stream_res);
+                if is_messages {
+                    without_messages.extend(with_spans(dest_key).skip(1));
+                    continue;
+                }
                 self.traces_dropped_overflow
                     .fetch_add(count, Ordering::Relaxed);
                 outcome.storage_failed += count;
@@ -3673,6 +3793,7 @@ impl StreamManager {
                 } else if is_logs {
                     self.effective_logs_policy(name)
                 } else {
+                    let name = name.strip_prefix(vela_fs::MESSAGES).unwrap_or(name);
                     self.effective_traces_policy(name)
                 };
                 if eff_policy.keep {
@@ -4948,6 +5069,9 @@ impl StreamManager {
     }
 
     fn views_of(&self, kind: &str, slug: &str) -> Vec<vela_fs::compute::views::View> {
+        if slug.starts_with(vela_fs::MESSAGES) {
+            return Vec::new();
+        }
         let signal = if kind == "traces" {
             crate::config::StreamSignal::Traces
         } else {
@@ -5317,6 +5441,15 @@ type PoolBatchWriteResult = (PathBuf, Vec<WriteOutcome>, u64, u64, Option<LogPos
 const REDACTED_SLUG: &str = "_enc-redacted-";
 
 /// [`StreamManager::prepare_stream_record`] for a record.
+/// Spans of a destination. Messages are not counted.
+fn spans_of<T>(stream: &str, group: &Destination<'_, T>) -> u64 {
+    if stream.starts_with(vela_fs::MESSAGES) {
+        0
+    } else {
+        group.lines.len() as u64
+    }
+}
+
 fn store_record(
     record: &mut LogRecord,
     max_bytes: usize,

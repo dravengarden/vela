@@ -26,6 +26,9 @@ pub(super) fn members(output: &Output) -> Option<Vec<Member<'_>>> {
 impl Column {
     pub(super) fn members(self) -> Option<Vec<Member<'static>>> {
         use Member::{Attribute, OfSpan};
+        if let Some(name) = self.attribute() {
+            return Some(vec![Attribute(name)]);
+        }
         Some(match self {
             Self::TsMs | Self::TsNs => vec![Member::Time],
             Self::ReceivedNs => vec![Member::Received],
@@ -57,7 +60,7 @@ impl Column {
                 members.push(OfSpan("end_ms"));
                 members
             }
-            Self::Attributes => return None,
+            _ => return None,
         })
     }
 }
@@ -441,7 +444,8 @@ impl Writer<'_> {
             (Cell::Text(text), _) => {
                 return Ok(Some(Shown::Text(text.map(std::borrow::Cow::into_owned))));
             }
-            (Cell::Int(value), Cells::Int(cells)) => cells.append_value(value),
+            (Cell::Int(value), Cells::Int(cells)) => cells.append_option(value),
+            (Cell::Bool(value), Cells::Bool(cells)) => cells.append_value(value),
             (Cell::Float(value), Cells::Float(cells)) => cells.append_value(value),
             _ => unreachable!("the builder has the type of the column"),
         }

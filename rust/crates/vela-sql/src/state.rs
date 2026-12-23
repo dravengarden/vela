@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use vela_compute::Pacer;
 use vela_core::Coverage;
+use vela_fs::MESSAGES;
 
 #[derive(Default)]
 struct Evidence {
@@ -139,6 +140,8 @@ fn discover_subdirs_checked(root: &Path) -> Result<Vec<PathBuf>, String> {
 pub(crate) struct ResolvedDirs {
     pub log_dirs: Vec<PathBuf>,
     pub trace_dirs: Vec<PathBuf>,
+    /// The messages of agents, which are no spans.
+    pub message_dirs: Vec<PathBuf>,
     pub log_error: Option<String>,
     pub trace_error: Option<String>,
     pub store_exists: bool,
@@ -209,9 +212,24 @@ pub(crate) fn resolve_dirs(
     log_dirs.dedup();
     trace_dirs.sort();
     trace_dirs.dedup();
+    let name = |dir: &Path| dir.file_name()?.to_str().map(str::to_owned);
+    let of_messages = |dir: &PathBuf| name(dir).is_some_and(|name| name.starts_with(MESSAGES));
+    let (mut message_dirs, trace_dirs): (Vec<_>, Vec<_>) =
+        trace_dirs.into_iter().partition(of_messages);
+    // Those of streams that are named one by one.
+    let beside = |dir: &PathBuf| Some(dir.with_file_name(format!("{MESSAGES}{}", name(dir)?)));
+    message_dirs.extend(
+        trace_dirs
+            .iter()
+            .filter_map(beside)
+            .filter(|dir| dir.is_dir()),
+    );
+    message_dirs.sort();
+    message_dirs.dedup();
     ResolvedDirs {
         log_dirs,
         trace_dirs,
+        message_dirs,
         log_error,
         trace_error,
         store_exists,

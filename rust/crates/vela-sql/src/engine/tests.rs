@@ -194,6 +194,7 @@ fn the_schema_text_names_the_columns_that_exist() {
             let kinds: &[&str] = match kind {
                 "BIGINT" => &["Int64"],
                 "DOUBLE" => &["Float64"],
+                "BOOLEAN" => &["Boolean"],
                 "TEXT" => &["Utf8", "Utf8View"],
                 other => panic!("{table}.{name}: {other}"),
             };
@@ -204,7 +205,7 @@ fn the_schema_text_names_the_columns_that_exist() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 4);
+    assert_eq!(seen, 5);
 }
 
 #[test]

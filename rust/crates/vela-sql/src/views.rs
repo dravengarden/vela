@@ -5,6 +5,7 @@ use datafusion::arrow::array::{Array as _, StringBuilder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::cast::as_string_array;
 use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::SessionContext;
 use serde_json::Value;
@@ -128,11 +129,128 @@ SELECT
 FROM metrics"
     };
 }
-const VIEWS: [&str; 4] = [annotations!(), trials!(), steps!(), samples!()];
+macro_rules! requests {
+    () => {
+        r"
+-- EXPERIMENTAL, as are `context`, `messages` and `transcript`: the contexts of agents.
+-- One model request: a span with the lists of its messages, or whose operation is one.
+-- A run is a conversation, or a trace without one. The previous request is the one that
+-- `gen_ai.request.previous_response.id` names, or else the last one of the agent before it
+-- (`previous_inferred`). Filters here do not change which one that is; --from does.
+CREATE VIEW requests AS
+SELECT
+    trace_id,
+    span_id,
+    parent_span_id,
+    ts_ms,
+    duration_ms,
+    status,
+    service,
+    run,
+    agent,
+    model,
+    response_id,
+    finish_reasons, -- JSON list
+    input_tokens, -- all, with those of the cache
+    cached_tokens,
+    cache_write_tokens,
+    output_tokens,
+    messages, -- how many were sent, without instructions and tools
+    previous['span_id'] AS previous_span_id,
+    previous['inferred'] AS previous_inferred,
+    previous['kept'] AS kept, -- messages, instructions and tools that both have
+    previous['added'] AS added,
+    previous['removed'] AS removed
+FROM (
+    SELECT
+        *,
+        previous_request(span_id, response_id, previous_response_id, agent, lists)
+            OVER (PARTITION BY service, run ORDER BY ts_ns, span_id) AS previous
+    FROM (
+        SELECT
+            trace_id, span_id, parent_span_id, ts_ms, ts_ns, duration_ms, status, service,
+            first_text(attributes ->> 'vela.context.run',
+                attributes ->> 'gen_ai.conversation.id', trace_id) AS run,
+            COALESCE(attributes ->> 'gen_ai.agent.id', attributes ->> 'gen_ai.agent.name') AS agent,
+            COALESCE(attributes ->> 'gen_ai.request.model',
+                attributes ->> 'gen_ai.response.model') AS model,
+            attributes ->> 'gen_ai.response.id' AS response_id,
+            attributes ->> 'gen_ai.request.previous_response.id' AS previous_response_id,
+            attributes ->> 'gen_ai.response.finish_reasons' AS finish_reasons,
+            TRY_CAST(attributes ->> 'gen_ai.usage.input_tokens' AS BIGINT) AS input_tokens,
+            TRY_CAST(attributes ->> 'gen_ai.usage.cache_read.input_tokens' AS BIGINT)
+                AS cached_tokens,
+            TRY_CAST(COALESCE(attributes ->> 'gen_ai.usage.cache_write.input_tokens',
+                attributes ->> 'gen_ai.usage.cache_creation.input_tokens') AS BIGINT)
+                AS cache_write_tokens,
+            TRY_CAST(attributes ->> 'gen_ai.usage.output_tokens' AS BIGINT) AS output_tokens,
+            json_length(attributes, 'vela.context.input')::BIGINT AS messages,
+            context_lists(attributes ->> 'vela.context.instructions',
+                attributes ->> 'vela.context.tools', attributes ->> 'vela.context.input') AS lists
+        FROM spans
+        -- A span of a whole agent call repeats the tokens of the requests in it.
+        WHERE attributes ->> 'gen_ai.operation.name'
+                IN ('chat', 'generate_content', 'text_completion')
+            OR (attributes ->> 'vela.context.run' IS NOT NULL
+                AND COALESCE(attributes ->> 'gen_ai.operation.name', '')
+                    NOT IN ('invoke_agent', 'invoke_workflow'))
+    )
+)"
+    };
+}
+macro_rules! context {
+    () => {
+        r"
+-- What a request sent (`part` is instructions, tools or input) and got (output), in order.
+CREATE VIEW context AS
+SELECT
+    trace_id,
+    span_id,
+    ts_ms,
+    service,
+    run,
+    item['part'] AS part,
+    item['position'] AS position, -- from 0 in its part
+    item['message_id'] AS message_id
+FROM (
+    SELECT
+        trace_id, span_id, ts_ms, service, attributes ->> 'vela.context.run' AS run,
+        unnest(context_items(
+            attributes ->> 'vela.context.instructions', attributes ->> 'vela.context.tools',
+            attributes ->> 'vela.context.input', attributes ->> 'vela.context.output')) AS item
+    FROM spans
+    WHERE attributes ->> 'vela.context.run' IS NOT NULL
+)"
+    };
+}
+macro_rules! transcript {
+    () => {
+        r"
+-- `context` with the messages. `missing` is true where the store has the message no longer.
+CREATE VIEW transcript AS
+SELECT
+    c.trace_id, c.span_id, c.ts_ms, c.service, c.run, c.part, c.position, c.message_id,
+    m.role, m.type, m.tool_call_ids, m.name, m.bytes, m.cut, m.body,
+    m.message_id IS NULL AS missing
+FROM context AS c
+LEFT JOIN messages AS m
+    ON m.message_id = c.message_id AND m.run = c.run AND m.service = c.service"
+    };
+}
+const VIEWS: [&str; 7] = [
+    annotations!(),
+    trials!(),
+    steps!(),
+    samples!(),
+    requests!(),
+    context!(),
+    transcript!(),
+];
 
 /// Creates the views. The tables must be there, and DDL still allowed.
-pub(crate) async fn register(ctx: &SessionContext) -> Result<()> {
+pub(crate) async fn register(ctx: &SessionContext, memory: &Arc<dyn MemoryPool>) -> Result<()> {
     ctx.register_udf(json_remove());
+    contexts::register(ctx, memory);
     for view in VIEWS {
         ctx.sql(view).await.context("create a view")?;
     }
@@ -191,10 +309,17 @@ pub const fn schema_ddl() -> &'static str {
         ";\n",
         samples!(),
         ";\n",
+        requests!(),
+        ";\n",
+        context!(),
+        ";\n",
+        transcript!(),
+        ";\n",
         include_str!("functions.txt")
     )
 }
 
+mod contexts;
 #[cfg(test)]
 mod tests;
 mod through;

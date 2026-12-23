@@ -17,6 +17,12 @@ shares one lockstep version.
   happened in them and the judgements about them. `mean_ci`, `ratio_ci`, `diff_ci`,
   `paired_diff_ci` and `cuminc_ci` give intervals that count a session or a task once,
   and `path_diff` puts two runs side by side.
+- In trace mode `full`, `vela serve` stores each message of a model request
+  (`gen_ai.input.messages` and its relatives) once for its run, and the span keeps a list of
+  ids. Requests with a context above 1 MiB are no longer rejected.
+- The SQL tables `requests`, `context`, `messages` and `transcript` (experimental) show
+  what an agent sent with each model request, and what it kept, added and removed since the
+  one before.
 - `counter_rate` and `histogram_quantile` over the SQL view `samples` correct resets and
   agree with `vela metrics query`.
 - `[[views]]` keeps logs and spans by chosen fields, with counts, sums, extremes

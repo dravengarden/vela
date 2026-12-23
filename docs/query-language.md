@@ -378,6 +378,7 @@ columns with comments.
 | `samples` | Samples with the one before each: the input of `counter_rate` and `histogram_quantile`. See [Rates and quantiles](#rates-and-quantiles) |
 | `annotations` | Judgements: logs with the event name `gen_ai.evaluation.result` |
 | `trials`, `steps` | Runs, and what happened in them. See [Compare runs](#compare-runs) |
+| `requests`, `context`, `messages`, `transcript` | Model requests of agents, and the messages in each. Experimental. See [Agent contexts](#agent-contexts) |
 
 A `series_id` is valid within one query only. Of several records with the same
 `vela.key`, only the latest is there. Secrets are redacted before SQL sees a
@@ -555,3 +556,99 @@ WHERE a.name = 'pass' AND a.grader = 'tests' AND t.variant IN ('old', 'new');
 
 `rust/crates/vela-sql/testdata/statistics.R` writes the reference that the tests
 compare with, from `t.test`, `survey::svyratio` and `survival::survfit`.
+
+### Agent contexts
+
+These tables are experimental: names and columns can still change. They show what an
+agent sent with each model request, and how one context came from another.
+
+| Table | Rows |
+| --- | --- |
+| `requests` | A model request: tokens, the previous request, and how many messages were `kept`, `added` and `removed` since then |
+| `context` | A message of a request: `part` (`instructions`, `tools`, `input`, `output`), `position` from 0, `message_id` |
+| `messages` | A message, once in its run, with its text in `body` |
+| `transcript` | `context` with the columns of `messages`, and `missing` |
+
+`vela serve` fills them from spans with the attributes `gen_ai.input.messages`,
+`gen_ai.system_instructions`, `gen_ai.tool.definitions` and `gen_ai.output.messages` of
+OpenTelemetry. A span with `gen_ai.operation.name` of `chat`, `generate_content` or
+`text_completion` is in `requests` also without them. A span of a whole agent call
+(`invoke_agent`, `invoke_workflow`) is not, as it repeats the tokens of its requests; its
+messages are in `context`.
+
+- A **run** is a `gen_ai.conversation.id`, or a trace without one. Join messages by
+  `service`, `run` and `message_id`.
+- The previous request is the one that `gen_ai.request.previous_response.id` names. If it is
+  not in the run, it is the last request of the same agent that began before, and
+  `previous_inferred` is true. Doubt that one where an agent sends requests in parallel.
+- `kept`, `added` and `removed` count instructions, tools and input. A changed message is one
+  that was removed and one that was added. They are `NULL` if one of the two contexts is not known.
+- If a client sends only what is new because the provider keeps the rest, the store has only
+  that, and `removed` counts the rest.
+- `input_tokens` has the cached tokens in it, as OpenTelemetry asks for. Check that your client does so.
+- `missing` is true where the store has the message no longer. Such rows stay, so count them
+  before you say what a model saw.
+- `--from` hides earlier requests, so the first one after it has no previous one. A filter in
+  the statement does not. Messages are found up to a day before `--from`, and after `--to`.
+- Only `body` makes a query read the text of messages. Leave it out where `role`, `name` or
+  `bytes` is enough.
+
+What did the model see at a request?
+
+```sql
+SELECT part, position, role, name, missing, left(body, 500) AS body
+FROM transcript
+WHERE span_id = '00f0...' AND part <> 'output'
+ORDER BY array_position(['instructions', 'tools', 'input'], part), position;
+```
+
+What did an edit remove, and was the same content read again later? The same result of
+another tool call is another message, so this compares the responses:
+
+```sql
+WITH gone AS (
+    SELECT r.run, r.span_id, r.ts_ms, c.message_id
+    FROM requests r JOIN context c ON c.span_id = r.previous_span_id AND c.run = r.run
+    WHERE r.removed > 0 AND c.part = 'input'
+        AND NOT EXISTS (SELECT 1 FROM context n
+            WHERE n.span_id = r.span_id AND n.run = r.run AND n.message_id = c.message_id)
+), results AS (
+    SELECT m.run, m.message_id, m.name, f.first_ms,
+        json_get_json(m.body, 'parts', 0, 'response') AS response
+    FROM messages m JOIN (SELECT run, message_id, min(ts_ms) AS first_ms
+        FROM context GROUP BY run, message_id) f USING (run, message_id)
+    WHERE m.type = 'tool_call_response'
+)
+SELECT g.run, g.span_id, old.message_id, old.name,
+    EXISTS (SELECT 1 FROM results new WHERE new.run = g.run AND new.response = old.response
+        AND new.first_ms >= g.ts_ms) AS again
+FROM gone g JOIN results old USING (run, message_id)
+ORDER BY g.run, g.ts_ms, old.name;
+```
+
+How many cached tokens did an edit cost, and how many tokens did it save?
+
+```sql
+SELECT r.span_id, r.removed, r.added,
+    p.input_tokens - r.cached_tokens AS cache_lost,
+    p.input_tokens - r.input_tokens AS smaller_by
+FROM requests r JOIN requests p ON p.run = r.run AND p.span_id = r.previous_span_id
+WHERE r.removed > 0;
+```
+
+Do runs that failed differ in what they removed? This needs `task.id` or `variant` on the
+root span; see [Compare runs](#compare-runs):
+
+```sql
+SELECT t.status, m.name, count(DISTINCT t.trace_id) AS runs, count(m.message_id) AS n
+FROM trials t LEFT JOIN (
+    SELECT r.trace_id, c.message_id, r.run, r.service
+    FROM requests r JOIN context c ON c.span_id = r.previous_span_id AND c.run = r.run
+    WHERE r.removed > 0 AND c.part = 'input'
+        AND NOT EXISTS (SELECT 1 FROM context n
+            WHERE n.span_id = r.span_id AND n.run = r.run AND n.message_id = c.message_id)
+) gone USING (trace_id)
+LEFT JOIN messages m ON m.message_id = gone.message_id AND m.run = gone.run
+    AND m.service = gone.service
+GROUP BY t.status, m.name ORDER BY t.status, m.name;
+```

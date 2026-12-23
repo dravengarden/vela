@@ -216,6 +216,29 @@ One interval file:
   `(base − 1)/(base + 1)` with `base = 2^(2^−scale)` and is reported as
   `relative_error`.
 
+## Contexts of agents
+
+With `signals.traces.mode = "full"`, `vela serve` stores each message of a model
+request once for its run. The span keeps lists of ids:
+
+| Attribute from the client | On the stored span |
+| --- | --- |
+| `gen_ai.system_instructions` | `vela.context.instructions` |
+| `gen_ai.tool.definitions` | `vela.context.tools` |
+| `gen_ai.input.messages` | `vela.context.input` |
+| `gen_ai.output.messages` | `vela.context.output` |
+| `gen_ai.conversation.id`, else the trace id | `vela.context.run` |
+
+Clients need no change: a list and JSON text of a list both work. So a request may
+have a context far above the record limit of 1 MiB; a single message above it is cut
+and marked. `vela sql` puts contexts together again: see
+[Agent contexts](query-language.md#agent-contexts). The messages are in
+`<data_dir>/traces/_messages.<service>/`, a stream with the retention of the spans. It
+counts towards `max_streams`; if there is no room, the span keeps the text.
+
+The other trace modes do not keep these attributes, and spans stored by an older
+version stay as they are.
+
 ## Not mapped in 0.2.0
 
 - OTLP metrics and traces import.

@@ -883,7 +883,8 @@ pub fn replay(args: &Replay) -> Result<()> {
                 let ft = entry.file_type()?;
                 if ft.is_dir() {
                     let name = entry.file_name();
-                    if !name.to_string_lossy().starts_with('.') {
+                    let name = name.to_string_lossy();
+                    if !name.starts_with('.') && !name.starts_with(vela_fs::MESSAGES) {
                         paths.push(entry.path());
                     }
                 } else if ft.is_file() {

@@ -1,7 +1,8 @@
 //! Reads the streams of one table for one scan of a query.
 
 use super::Signal;
-use super::columns::{Batch, Column, Output, schema};
+use super::columns::{Batch, Column, MESSAGE_KEY, Output, schema};
+use super::copies::{Copies, Seen};
 use super::json::absorb;
 use super::pushdown::{Pushed, joined_trace_ids};
 use super::rows::{Sources, members};
@@ -73,6 +74,8 @@ pub(super) struct StreamScan {
     times: Vec<Arc<dyn PhysicalExpr>>,
     units: Arc<Vec<Unit>>,
     gate: Arc<Gate>,
+    /// The messages that some partition gives.
+    seen: Arc<Seen>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -104,6 +107,7 @@ impl StreamScan {
             Boundedness::Bounded,
         );
         Self {
+            seen: Arc::new(Seen::new(&state)),
             state,
             signal,
             outputs: columns.into_iter().map(Output::Column).collect(),
@@ -119,12 +123,16 @@ impl StreamScan {
         }
     }
 
+    pub(super) fn signal(&self) -> Signal {
+        self.signal
+    }
+
     /// Notes what the answer can say without reading, and whether that is all.
     fn note_source(&self) -> bool {
         let (state, source) = (&self.state, self.signal.source());
         let (dirs, error) = match self.signal {
             Signal::Logs => (&state.dirs.log_dirs, &state.dirs.log_error),
-            Signal::Spans => (&state.dirs.trace_dirs, &state.dirs.trace_error),
+            Signal::Spans | Signal::Messages => (&state.dirs.trace_dirs, &state.dirs.trace_error),
         };
         state.note_source_tried(source);
         if let Some(error) = error {
@@ -168,7 +176,12 @@ impl StreamScan {
         let batch = Batch::new(Arc::clone(&self.schema), &self.outputs, force_redact);
         let mut stream =
             RecordBatchReceiverStream::builder(Arc::clone(&self.schema), CHANNEL_CAPACITY);
+        let copies = (self.signal == Signal::Messages).then(|| {
+            let seen = Arc::clone(&self.seen);
+            Copies::new(seen, &self.outputs, self.joins.clone(), force_redact)
+        });
         let mut reader = Reader {
+            copies,
             state: Arc::clone(&self.state),
             signal: self.signal,
             pushed,
@@ -196,6 +209,7 @@ fn streams(state: &SqlState, signal: Signal, pushed: &Pushed) -> Vec<PathBuf> {
     let dirs = match signal {
         Signal::Logs => &state.dirs.log_dirs,
         Signal::Spans => &state.dirs.trace_dirs,
+        Signal::Messages => &state.dirs.message_dirs,
     };
     if pushed.impossible() {
         Vec::new()
@@ -284,6 +298,13 @@ impl ExecutionPlan for StreamScan {
         }
     }
 
+    /// A recursive query reads all messages each time.
+    fn reset_state(self: Arc<Self>) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let mut scan = Self::clone(&self);
+        scan.seen = Arc::new(Seen::new(&self.state));
+        Ok(Arc::new(scan))
+    }
+
     /// Takes over what a projection only extracts from `attributes`, so that
     /// they need not become one JSON text first.
     fn try_swapping_with_projection(
@@ -317,14 +338,19 @@ impl ExecutionPlan for StreamScan {
         _config: &ConfigOptions,
     ) -> DfResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
         let mut joins = Vec::new();
-        if let (FilterPushdownPhase::Post, Some(at)) = (phase, self.place(Column::TraceId)) {
+        if phase == FilterPushdownPhase::Post {
+            let useful = |filter: &&Arc<dyn PhysicalExpr>| {
+                let columns = collect_columns(filter);
+                let mut columns = (columns.iter()).map(|c| self.outputs[c.index()].column());
+                let of_key = |c: Option<Column>| c.is_some_and(|c| MESSAGE_KEY.contains(&c));
+                filter.is::<DynamicFilterPhysicalExpr>()
+                    && match self.signal {
+                        Signal::Messages => columns.all(of_key),
+                        _ => columns.any(|c| c == Some(Column::TraceId)),
+                    }
+            };
             let filters = result.parent_filters.iter().map(|parent| &parent.filter);
-            let useful = filters.filter(|filter| {
-                filter
-                    .downcast_ref::<DynamicFilterPhysicalExpr>()
-                    .is_some_and(|_| collect_columns(filter).iter().any(|c| c.index() == at))
-            });
-            joins.extend(useful.cloned());
+            joins.extend(filters.filter(useful).cloned());
         }
         let mut times = Vec::new();
         // With a limit, other rows would take the place of those left out.
@@ -390,6 +416,8 @@ impl ExecutionPlan for StreamScan {
 }
 
 struct Reader {
+    /// Tells which messages to give.
+    copies: Option<Copies>,
     state: Arc<SqlState>,
     signal: Signal,
     pushed: Pushed,
@@ -460,7 +488,12 @@ impl Reader {
         result: &mut DfResult<()>,
     ) -> Result<Vec<String>, vela_fs::FsError> {
         let state = Arc::clone(&self.state);
-        let from_ms = self.pushed.from_ms.unwrap_or(0);
+        // Messages from before the request are looked for, but not asked for.
+        let from_ms = match self.signal {
+            Signal::Messages => state.from_ms,
+            _ => self.pushed.from_ms,
+        };
+        let from_ms = from_ms.unwrap_or(0);
         let query = self.pushed.clone();
         self.pushed.narrow(unit.range.and(self.range));
         let spec = self.pushed.spec();
@@ -513,6 +546,11 @@ impl Reader {
         }
         let ts_ms = rec.effective_unix_nano() / 1_000_000;
         if !(self.range.from..=self.range.to).contains(&ts_ms) {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if let Some(copies) = &mut self.copies
+            && !copies.takes(rec, def)?
+        {
             return Ok(ControlFlow::Continue(()));
         }
         self.batch.push(rec, def);
@@ -573,11 +611,26 @@ impl Reader {
             };
             wanted.extend(members);
         }
+        if let Some(copies) = &mut self.copies {
+            match copies.first(rows)? {
+                Ok(Some(first)) => rows.keep(first),
+                Ok(None) => return Ok(Took::Nothing),
+                Err(error) => {
+                    *result = Err(error);
+                    return Ok(Took::Enough);
+                }
+            }
+            if rows.all().is_empty() {
+                return Ok(Took::All);
+            }
+        }
         if rows.all().len() > self.left {
             rows.keep(rows.all()[..self.left].to_vec());
         }
-        if !rows.load(&wanted)? {
-            return Ok(Took::Nothing);
+        if !matches!(rows.load(&wanted), Ok(true)) {
+            // Another copy may be readable.
+            self.copies.iter_mut().for_each(Copies::give_back);
+            return rows.load(&wanted).map(|_| Took::Nothing);
         }
         let rows = &*rows;
         let mut sources = Sources::new(rows, &outputs, self.batch.scrub);

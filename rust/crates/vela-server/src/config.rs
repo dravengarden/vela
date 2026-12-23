@@ -2642,6 +2642,7 @@ fn warn_shortened_max_age(cfg: &VelaConfig, data_dir: &Path, report: &mut Config
             .collect();
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
         for (slug, stream_dir) in dirs {
+            let slug = slug.strip_prefix(vela_fs::MESSAGES).unwrap_or(&slug);
             let pol_path = stream_dir.join(vela_fs::POLICY_FILE);
             let Ok(raw_pol) = vela_fs::fs_security::read_regular_file_bounded(&pol_path, 64 * 1024)
             else {
@@ -2655,14 +2656,14 @@ fn warn_shortened_max_age(cfg: &VelaConfig, data_dir: &Path, report: &mut Config
                     if slug == "_other" {
                         cfg.logs_policy()
                     } else {
-                        cfg.logs_policy_for_service(&slug)
+                        cfg.logs_policy_for_service(slug)
                     }
                 }
                 StreamSignal::Traces => {
                     if slug == "_other" {
                         cfg.traces_policy()
                     } else {
-                        cfg.traces_policy_for_service(&slug)
+                        cfg.traces_policy_for_service(slug)
                     }
                 }
                 StreamSignal::Metrics => continue,

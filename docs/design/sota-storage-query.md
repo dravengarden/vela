@@ -113,10 +113,20 @@ Therefore:
 
 Built cleanly on top of Phase D/E with **zero proprietary client SDKs** and **zero extra HTTP ports** (~300–500 LOC each, single-owner):
 
-1. **Transparent OTLP-Native Local Blob Store (`<data_dir>/blobs/`)**:
-   - Clients continue emitting standard OTel GenAI attributes (e.g. `gen_ai.input.messages`, large tool outputs) over standard OTLP/HTTP.
-   - At ingest, Vela chunks per message, **scrubs first** (preserving `req-a0f001`), hashes the post-scrub chunk (`sha256`), writes immutable zstd-packed blobs under a bounded pending-upload lease, and stores a compact append-only prefix reference list (`base_ref` + `[new_chunk_sha256, ...]`, bounded chain depth with periodic checkpoints) on the span/event — achieving genuine $O(N)$ storage with zero client SDK changes and zero hash-vs-scrub mismatch.
-   - **Zero-row-scan Blob GC**: every columnar Part's metadata carries a sorted, compressed `blob_ref_set`; GC marks strictly by unioning live Part metadata sets + active journals + annotations + exported bundles (with transitive marking across prefix chains and crash-safe pack compaction).
+1. **Agent contexts as messages and lists** (built; replaces the blob store planned here):
+   each message of a request is a record, once for its run, and the span keeps the full list
+   of ids. See `req-ac3w9t` in `specs/domains/traces.md` and `req-ac7x4m` in
+   `specs/domains/query.md`. The SQL tables stay experimental until agents that edit their
+   context have used them.
+   - Rejected: a store for all runs with prefix chains and garbage collection. Over 111 runs,
+     sharing between runs saved nothing more (14.66 against 14.68 MB).
+   - Replay of 8 runs (928 requests, 769 MB of contexts): 3.7 MB on disk with every request
+     stored. Whole contexts took 29.7 MB, and 326 requests were over the record limit. For the
+     requests that both take: 2.1 against 23.2 MB, equal CPU, and 39 against 32 ms for each.
+   - Lists grow with the square of the requests until the context is full. A synthetic run
+     of 3,000 requests had 317 MB of lists, 6 MB on disk. A span whose list passes the record
+     limit, at about 30,000 messages, is rejected.
+   - Open: is the inferred previous request right when one agent sends requests in parallel?
 2. **OTLP-Native Append-Only Annotations (`<data_dir>/annotations/`)**:
    - Ingested via standard OTLP log events (`event_name = "vela.annotation.*"`) into an independent long-retention stream `(target_id, key, source, value, recorded_ns, note?, blob_refs?)` (default `max_age = "365d"` or `"0"`), latest-write-wins per `(target_id, key, source)` with full history preserved, queryable through `vela query` / `vela exec` / stdio MCP.
    - Combined with `[[streams]]` long retention and `vela export --run-id / --session-id`, this delivers complete agent trajectory analysis and frontier eval support at <10% of the retired code footprint.

@@ -93,7 +93,7 @@ async fn session(state: &Arc<SqlState>, deadline: &Deadline) -> Result<SessionCo
     let session = SessionStateBuilder::new_with_default_features()
         .with_config(config)
         .with_runtime_env(runtime)
-        .with_physical_optimizer_rules(views::through(late::rules()))
+        .with_physical_optimizer_rules(views::through(streams::sides(late::rules())))
         .with_physical_optimizer_rule(Arc::new(StopJoins::new(deadline.clone())))
         .build();
     let mut ctx = SessionContext::new_with_state(session);
@@ -101,7 +101,7 @@ async fn session(state: &Arc<SqlState>, deadline: &Deadline) -> Result<SessionCo
     streams::register(&ctx, state).context("register logs and spans")?;
     metrics::register(&ctx, state).context("register metrics")?;
     stats::register(&ctx, state).context("register statistics")?;
-    views::register(&ctx).await?;
+    views::register(&ctx, &state.memory).await?;
     Ok(ctx)
 }
 

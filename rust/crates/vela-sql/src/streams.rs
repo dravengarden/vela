@@ -1,12 +1,14 @@
-//! The tables `logs` and `spans`. A scan reads the committed files of each
+//! The tables `logs`, `spans` and `messages`. A scan reads the committed files of each
 //! stream on a blocking thread and sends the rows on in small batches.
 
 mod columns;
 mod conditions;
+mod copies;
 mod json;
 mod pushdown;
 mod rows;
 mod scan;
+mod sides;
 #[cfg(test)]
 mod tests;
 mod times;
@@ -24,13 +26,14 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use pushdown::Pushed;
 use scan::StreamScan;
+pub(crate) use sides::sides;
 use std::fmt;
 use std::sync::Arc;
 use units::Gate;
 
 pub(crate) fn register(ctx: &SessionContext, state: &Arc<SqlState>) -> Result<()> {
     let gate = Gate::new(state.pace.limits.max_threads);
-    for signal in [Signal::Logs, Signal::Spans] {
+    for signal in [Signal::Logs, Signal::Spans, Signal::Messages] {
         let table = StreamTable {
             state: Arc::clone(state),
             signal,
@@ -46,6 +49,8 @@ pub(crate) fn register(ctx: &SessionContext, state: &Arc<SqlState>) -> Result<()
 enum Signal {
     Logs,
     Spans,
+    /// The messages of agents, each once, and without a time.
+    Messages,
 }
 
 impl Signal {
@@ -53,6 +58,7 @@ impl Signal {
         match self {
             Self::Logs => "logs",
             Self::Spans => "spans",
+            Self::Messages => "messages",
         }
     }
 
@@ -60,7 +66,7 @@ impl Signal {
     fn source(self) -> &'static str {
         match self {
             Self::Logs => "logs",
-            Self::Spans => "traces",
+            Self::Spans | Self::Messages => "traces",
         }
     }
 
@@ -68,6 +74,18 @@ impl Signal {
         match self {
             Self::Logs => columns::LOGS,
             Self::Spans => columns::SPANS,
+            Self::Messages => columns::MESSAGES,
+        }
+    }
+
+    /// The times to read for a request with this range.
+    fn range(self, from_ms: Option<u64>, to_ms: Option<u64>) -> (Option<u64>, Option<u64>) {
+        // A message is written again once a day while a run uses it, so it can
+        // be older than the first span of the range, or newer than the last.
+        const DAY_MS: u64 = 86_400_000;
+        match self {
+            Self::Logs | Self::Spans => (from_ms, to_ms),
+            Self::Messages => (from_ms.map(|from| from.saturating_sub(DAY_MS)), None),
         }
     }
 }
@@ -88,7 +106,8 @@ impl fmt::Debug for StreamTable {
 impl StreamTable {
     fn pushed(&self) -> Pushed {
         Pushed::new(
-            (self.state.from_ms, self.state.to_ms),
+            self.signal.columns(),
+            self.signal.range(self.state.from_ms, self.state.to_ms),
             self.state.force_redact,
         )
     }

@@ -197,6 +197,10 @@ RED flushes every 15 seconds by default. Each tuple consumes two series.
 The default caps are 2,000 series per service (minimum 32), 16,000 globally,
 64 services and 4 MiB of accumulator memory. Use stable operation names.
 
+To record what an agent sends to its model, set the mode to `full` and let the
+instrumentation record message content, which OpenTelemetry leaves off by default. Vela stores
+[each message once](otel-mapping.md#contexts-of-agents).
+
 ### Inspect retained errors offline
 
 ```bash

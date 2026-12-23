@@ -16,7 +16,7 @@ pub mod compute;
 mod discovery;
 mod format;
 pub use discovery::{
-    SignalFilter, check_log_root, stream_inside, visit_data_streams, visit_log_streams,
+    MESSAGES, SignalFilter, check_log_root, stream_inside, visit_data_streams, visit_log_streams,
 };
 pub mod fs_security;
 pub mod keys;

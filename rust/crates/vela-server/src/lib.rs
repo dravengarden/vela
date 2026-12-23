@@ -4,6 +4,7 @@
 mod ancestors;
 mod compaction;
 pub mod config;
+mod contexts;
 mod definitions;
 pub mod journal;
 pub mod limits;

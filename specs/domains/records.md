@@ -95,6 +95,7 @@ persisting removed secret key names:
   at most 12 digits as its value. A name with a credential word in it, such as
   `access_tokens`, a quoted value, and a word with any other pair in it do not count as one.
 - Detect credential prefixes (AWS, Google, JWT, bearer and basic) in any case.
+  A word of more than 20 characters, all lowercase hexadecimal, has no AWS key in it.
   The quick scan may only pass a text that no rule would change.
   A text with several matches must yield the same bytes as applying every
   rule in order, including when a pattern spans a scan boundary.
@@ -118,6 +119,7 @@ persisting removed secret key names:
 
 - Verified-by: `test:rust/crates/vela-core/src/diagnostics/mod.rs::gen_ai_openinference_golden`
 - Verified-by: `test:rust/crates/vela-core/src/lib.rs::counts_of_tokens_stay_and_credentials_do_not`
+- Verified-by: `test:rust/crates/vela-core/src/diagnostics/mod.rs::ids_in_hexadecimal_stay_and_keys_of_aws_do_not`
 - Verified-by: `test:rust/crates/vela-core/src/diagnostics/scan.rs::quick_scan_never_hides_a_rule`
 - Verified-by: `test:rust/crates/vela-core/src/record.rs::legacy_rows_mentioning_record_names_stay_legacy_and_unknown_defs_are_ignored`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`

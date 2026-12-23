@@ -244,7 +244,26 @@ fn scrub_every_rule(s: &str) -> String {
     } else {
         Cow::Borrowed(clean.as_str())
     };
-    SECRET.replace_all(&clean, "[REDACTED]").into_owned()
+    SECRET
+        .replace_all(&clean, |c: &Captures<'_>| {
+            let m = c.get(0).unwrap();
+            if hex_id(clean.as_bytes(), m.range()) {
+                m.as_str().to_owned()
+            } else {
+                "[REDACTED]".to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// Whether a match is in a digest or another id in lowercase hexadecimal, which
+/// can have `acca` in it by chance. A key of AWS has 20 characters in capitals.
+fn hex_id(text: &[u8], found: std::ops::Range<usize>) -> bool {
+    let letter = |b: &&u8| b.is_ascii_alphanumeric();
+    let before = text[..found.start].iter().rev().take_while(letter).count();
+    let after = text[found.end..].iter().take_while(letter).count();
+    let word = &text[found.start - before..found.end + after];
+    word.len() > 20 && word.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -568,6 +587,25 @@ pub fn group(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn ids_in_hexadecimal_stay_and_keys_of_aws_do_not() {
+        for id in [
+            "3b29acca1e864c2dc8ec72c78b72a92f",
+            "accaef1ecfb7bff1e4cf6e4e4e1bc61d",
+            "commit 8c04b5c088f1926edbacca938172d6f7d15e9e9c, sha256:accaef1ecfb7bff1e4cf6e4e4e1bc61d",
+        ] {
+            assert_eq!(scrub_text(id), id);
+        }
+        for key in [
+            "ACCAEF1ECFB7BFF1E4CF",
+            "accaef1ecfb7bff1e4cf",
+            "3B29ACCA1E864C2DC8EC72C78B72A92F",
+            "3b29acca1e864c2dc8ec72c78b72a92z",
+            "3b29AKIA1e864c2dc8ec72c78b72a92f",
+        ] {
+            assert!(scrub_text(key).contains("[REDACTED]"), "{key}");
+        }
+    }
     #[test]
     fn scrub_preserves_symbols_and_redacts_addresses_and_jwts() {
         for symbol in [

@@ -55,6 +55,8 @@ shares one lockstep version.
 ### Changed
 
 - Redaction keeps counts of tokens in text, such as `input_tokens: 1234`.
+- Redaction keeps ids in lowercase hexadecimal that have `acca` in them, such as a digest
+  or a `vela.key`. It took that for the start of an AWS key.
 - `plan`, `schema`, `metrics query` and `replay` without `--config` default to the
   profile `interactive`, as the other commands do.
 - A metric query over a long range is answered in parts instead of refused when all

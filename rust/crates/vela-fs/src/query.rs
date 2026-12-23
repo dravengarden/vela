@@ -1,6 +1,7 @@
 //! Queries that return records: the newest ones, or all of them in turn.
 
 use crate::blocks::{Block, Blocks};
+use crate::keys::Current;
 use crate::prefilter::{LinePrefilter, Need};
 use crate::scan::{self, Gaps, Visit};
 use crate::{FsError, SegmentMeta, has_pull_gap, layout, pruned_watermark_checked};
@@ -189,11 +190,16 @@ pub fn interactive() -> Pacer {
 struct FindNewest<'a> {
     spec: &'a QuerySpec,
     newest: Newest,
-    keys: &'a crate::keys::KeyResolution,
 }
 
 impl Visit<(Row, usize)> for FindNewest<'_> {
-    fn select(&mut self, blocks: &Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize> {
+    fn select(
+        &mut self,
+        blocks: &Blocks,
+        _: &Current,
+        pace: &Pacer,
+        damaged: &mut bool,
+    ) -> Vec<usize> {
         let selected = blocks.select(self.spec, Some(pace), damaged);
         (0..selected.len()).rev().filter(|&n| selected[n]).collect()
     }
@@ -222,12 +228,6 @@ impl Visit<(Row, usize)> for FindNewest<'_> {
         line: u64,
         (row, bytes): (Row, usize),
     ) -> ControlFlow<()> {
-        if !self
-            .keys
-            .admit(file, line, vela_core::extract_vela_key(&row.fields))
-        {
-            return ControlFlow::Continue(());
-        }
         let ts_ms = row.ts_ms;
         self.newest.offer(RowRank { ts_ms, file, line }, row, bytes);
         ControlFlow::Continue(())
@@ -247,15 +247,14 @@ pub fn query_dir_paced(
     let dir = dir.as_ref();
     let listing = layout::list_for_query(dir, Some(pace))?;
     let unreadable = listing.unreadable;
-    let files = scan::newest_first(listing);
-    let keys = crate::keys::resolve_for_files(&files, unreadable, None, pace);
+    let mut files = scan::newest_first(listing);
+    let keys = crate::keys::resolve_for_files(dir, &mut files, unreadable, None, pace);
     let mut visitor = FindNewest {
         spec,
         newest: Newest::new(spec),
-        keys: &keys,
     };
-    let use_proj = keys.is_unkeyed()
-        && (spec.filter.is_some() || spec.contains.is_some() || !spec.field_equals.is_empty());
+    let use_proj =
+        spec.filter.is_some() || spec.contains.is_some() || !spec.field_equals.is_empty();
     let mut gaps = scan::projected(
         &files,
         Some(&LinePrefilter::from_query(spec)),
@@ -305,12 +304,17 @@ fn gap_report(dir: &Path, spec: &QuerySpec, gaps: &Gaps) -> QueryReport {
 struct Each<'a, F> {
     /// Without it, the function sees everything.
     spec: Option<&'a QuerySpec>,
-    keys: &'a crate::keys::KeyResolution,
     visit: F,
 }
 
 impl<F: FnMut(&Row)> Visit<Row> for Each<'_, F> {
-    fn select(&mut self, blocks: &Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize> {
+    fn select(
+        &mut self,
+        blocks: &Blocks,
+        _: &Current,
+        pace: &Pacer,
+        damaged: &mut bool,
+    ) -> Vec<usize> {
         match self.spec {
             Some(spec) => {
                 let selected = blocks.select(spec, Some(pace), damaged);
@@ -322,13 +326,7 @@ impl<F: FnMut(&Row)> Visit<Row> for Each<'_, F> {
     fn wants_segment(&mut self, meta: &SegmentMeta) -> bool {
         self.spec.is_none_or(|spec| meta.matches_query(spec))
     }
-    fn accept(&mut self, file: (u8, u64), line: u64, row: Row) -> ControlFlow<()> {
-        if !self
-            .keys
-            .admit(file, line, vela_core::extract_vela_key(&row.fields))
-        {
-            return ControlFlow::Continue(());
-        }
+    fn accept(&mut self, _: (u8, u64), _: u64, row: Row) -> ControlFlow<()> {
         (self.visit)(&row);
         ControlFlow::Continue(())
     }
@@ -382,11 +380,7 @@ fn visit_files_with_reasons(
         prefilter.as_ref(),
         pace,
         |row| spec.is_none_or(|spec| spec.matches(&row)).then_some(row),
-        &mut Each {
-            spec,
-            keys: &keys,
-            visit,
-        },
+        &mut Each { spec, visit },
     );
     gaps.unreadable += unreadable;
     gaps.out_of_time |= keys.out_of_time();
@@ -401,7 +395,7 @@ struct Tail {
 
 impl Visit<Row> for Tail {
     /// Only the last blocks.
-    fn select(&mut self, blocks: &Blocks, _: &Pacer, _: &mut bool) -> Vec<usize> {
+    fn select(&mut self, blocks: &Blocks, _: &Current, _: &Pacer, _: &mut bool) -> Vec<usize> {
         let mut first = blocks.parts.len();
         let mut records = 0;
         while first > 0 && records < self.n as u64 {

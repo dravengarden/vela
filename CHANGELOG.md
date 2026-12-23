@@ -54,6 +54,13 @@ shares one lockstep version.
 
 ### Changed
 
+- Queries of a stream with `vela.key` cost what they read and the number of superseded
+  records, not the number of keys, and no longer give up with `vela.key index exceeded
+  memory limit` at some hundred thousand keys. `vela serve` keeps in `keys/` of the stream
+  which sealed records a later one replaces, and does so for existing streams once they
+  are written to; `vela maintain` does it for the others.
+- A stream with `vela.key` that is not kept loses its oldest generations first for its
+  size and for the total size too, so that an older record never comes back.
 - Redaction keeps counts of tokens in text, such as `input_tokens: 1234`.
 - Redaction keeps ids in lowercase hexadecimal that have `acca` in them, such as a digest
   or a `vela.key`. It took that for the start of an AWS key.

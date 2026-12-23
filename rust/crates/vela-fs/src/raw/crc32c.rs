@@ -42,7 +42,7 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
 
 /// Extend an existing Castagnoli CRC32C with `bytes`.
 #[must_use]
-pub(super) fn crc32c_append(crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32c_append(crc: u32, bytes: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sse4.2") {
         // SAFETY: `sse4.2` feature availability was just checked at runtime.

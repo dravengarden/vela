@@ -640,12 +640,25 @@ fn a_split_scan_gives_every_row_once() {
 }
 
 #[test]
-fn a_stream_with_keys_is_not_split() {
+fn the_parts_of_a_split_scan_agree_on_the_latest_records() {
     let tmp = TempDir::new("keyed");
-    write_spans(&tmp.0, 8_000, true);
-    let (rows, _, plan) = measure("SELECT ts_ms FROM spans", &tmp.0, 4);
+    let mut spans = write_spans(&tmp.0, 8_000, true);
+    let (batches, _, plan) = planned("SELECT ts_ms FROM spans", &tmp.0, 4, || {
+        for i in 0..150 {
+            let span = json!({ "otel.span": {}, "vela.key": format!("k{i}") });
+            let def = Arc::new(Definition::service("api"));
+            let at = i * 7_919 % 8_000;
+            spans
+                .write(&record(at, "s", "t", &span), Some(&def))
+                .unwrap();
+        }
+        spans.flush().unwrap();
+        spans.rotate_now(T0).unwrap();
+    });
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(rows, 100, "{plan}");
-    assert!(plan.contains("units=1"), "{plan}");
+    assert!(!plan.contains("units=1"), "{plan}");
+    assert_eq!(ask("SELECT ts_ms FROM spans", &tmp.0).len(), 150);
 }
 
 #[test]

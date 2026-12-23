@@ -2886,6 +2886,8 @@ pub fn assemble_evidence_packet(
 }
 
 #[cfg(test)]
+mod keys;
+#[cfg(test)]
 mod tests {
     use super::*;
     use vela_core::protocol::{OutputEncoding, QueryDepth};

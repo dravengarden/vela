@@ -60,6 +60,7 @@ ingest.
   active-<n>.jsonl                # current file, appended by the owner
   seg-<n>.col                     # finished file in columns, immutable
   seg-<n>.idx.json                # index; its presence marks the segment complete
+  keys/                           # which records with a vela.key a later one replaces
 ```
 
 `<n>` is a 20-digit increasing file number. Only the owner creates, renames,

@@ -698,7 +698,13 @@ fn projection_refuses_bodies_without_their_column() {
             footer.blocks[0].1.forget(part);
         }
         for spec in [&contains, &filter] {
-            let read = Projection::<()>::Query(spec).read(&blocks, &mut reader, 0, |_| ());
+            let read = Projection::<()>::Query(spec).read(
+                &blocks,
+                &crate::keys::Current::default(),
+                &mut reader,
+                0,
+                |_| (),
+            );
             let read = read.map(|read| matches!(read, Projected::Selected(_)));
             assert_eq!(read.ok(), works.then_some(true), "{part:?}");
         }

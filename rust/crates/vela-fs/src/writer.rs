@@ -12,6 +12,7 @@ use crate::store::{
     retain_with_delta_with_access,
 };
 use crate::{FsError, Policy, now_epoch_ms};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -655,6 +656,7 @@ impl AsyncLogWriter {
             stop: Arc::clone(&stop_background),
             retain_lock: Arc::clone(&retain_lock),
             disk_budget: options.disk_budget.clone(),
+            keeper: RefCell::default(),
         };
         let background = std::thread::Builder::new()
             .name("vela-background".into())
@@ -1771,6 +1773,7 @@ struct Background {
     stop: Arc<AtomicBool>,
     retain_lock: Arc<Mutex<()>>,
     disk_budget: Option<Arc<dyn DiskBudgetHook>>,
+    keeper: RefCell<crate::keys::build::Keeper>,
 }
 
 impl Background {
@@ -1833,6 +1836,18 @@ impl Background {
         }
     }
 
+    /// Find which records the keys of new segments replace. What fails is tried again
+    /// later, and queries read all keys of these segments until then.
+    fn run_keys(&self) {
+        let started = Instant::now();
+        let owner = crate::keys::build::Owner {
+            access: self.evidence_access,
+            budget: self.disk_budget.as_deref(),
+            stop: &|| self.stopping() || started.elapsed() >= Duration::from_secs(2),
+        };
+        let _ = self.keeper.borrow_mut().maintain(&self.dir, &owner);
+    }
+
     /// Compress one file, reserving a checked upper bound for both compressed output and sidecar
     /// index BEFORE touching disk and settling net deltas atomically (R10#19, R11#7, R11#8).
     fn compress_throttled(&self, n: u64) {
@@ -1883,6 +1898,7 @@ impl Background {
                 self.evidence_access,
             );
             self.run_views();
+            self.run_keys();
             self.run_retain();
         }
         drop(turn);
@@ -1922,6 +1938,7 @@ impl Background {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.run_views();
+                    self.run_keys();
                     self.run_retain();
                 }
                 next_sweep = Instant::now() + self.interval;

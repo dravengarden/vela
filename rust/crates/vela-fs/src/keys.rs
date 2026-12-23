@@ -1,132 +1,68 @@
-//! One-record-per-key (`vela.key`) latest-wins resolution within a stream.
+//! Which records of a stream are current: of those with the same `vela.key`,
+//! only the last one in the order of files and lines, whatever their times say.
 //!
-//! Within a single stream directory, when multiple records share the same non-empty
-//! string `attributes["vela.key"]` (up to [`vela_core::MAX_VELA_KEY_BYTES`]), readers
-//! see only the latest record ordered by physical stream write position
-//! `(file_order, line)` — never by event timestamp — so historical corrections
-//! supersede older facts even when timestamps stay equal or move earlier, and never
-//! ghost-reappear behind narrower filter predicates.
+//! The owner of a stream keeps, for its sealed segments, which records a later
+//! one replaces and where the last one of each key is (`keys/`). So a query
+//! decodes only the keys of the files that these do not cover yet, looks them
+//! up there, and learns which lines to leave out. What is missing or does not
+//! fit is found by reading all keys instead.
 //!
-//! Fast path: when every sealed segment footer proves `"vela.key"` is absent (all
-//! block path directories complete and none mention `"vela.key"`) and no active
-//! generation's committed prefix contains `"vela.key"`, returns [`KeyResolution::Unkeyed`]
-//! with zero extra decoding or memory.
+//! A stream without any key costs no more than a look at the footers and a
+//! search of the active file.
 
-use crate::blocks::Blocks;
+pub(crate) mod build;
+mod run;
+#[cfg(test)]
+mod tests;
+
+use crate::blocks::{BlockReader, Blocks};
+use crate::compute::columns;
+use crate::raw::fold::Map;
 use crate::scan::{self, MAX_OFFLINE_LINE_BYTES, StoreFile, read_bounded_line};
 use crate::{FsError, SegmentMeta, compute, layout};
+use build::{Expected, find, identity};
 use memchr::memmem;
-use std::collections::HashMap;
-use std::io::{BufReader, Read};
+use run::{Received, Run, digest};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
+use std::sync::Arc;
 use vela_compute::Pacer;
-use vela_core::{Line, MAX_VELA_KEY_BYTES, VELA_KEY_ATTR, classify};
+use vela_core::{Line, VELA_KEY_ATTR, classify, extract_vela_key_map};
 
-/// Physical record position within a stream: `(file_order, line_index)`.
-/// Monotonically increases with generation number and line position inside each file.
-pub type KeyPos = ((u8, u64), u64);
+/// The order of a file, and the line there.
+type Order = (u8, u64);
 
-/// Result of resolving `vela.key` winners across a pinned stream listing.
+/// What is known of the keys of a stream.
 #[derive(Debug, Default)]
-pub enum KeyResolution {
-    /// Proven absent across every segment and active file in the listing.
-    #[default]
-    Unkeyed,
-    /// At least one file may contain `vela.key` records (or was unreadable during check).
-    Resolved(KeyIndex),
-}
-
-impl KeyResolution {
-    /// Returns `true` if no `vela.key` deduplication is needed for this listing.
-    #[must_use]
-    pub fn is_unkeyed(&self) -> bool {
-        matches!(self, Self::Unkeyed)
-    }
-
-    /// Whether a record at `(file_order, line)` with optional `key` is admitted.
-    #[must_use]
-    pub fn admit(&self, file_order: (u8, u64), line: u64, key: Option<&str>) -> bool {
-        match self {
-            Self::Unkeyed => true,
-            Self::Resolved(idx) => idx.admit(file_order, line, key),
-        }
-    }
-
-    /// Extra coverage gap reasons introduced by incomplete key resolution.
-    #[must_use]
-    pub fn reasons(&self) -> Vec<String> {
-        match self {
-            Self::Unkeyed => Vec::new(),
-            Self::Resolved(idx) => idx.reasons(),
-        }
-    }
-
-    /// Whether winner resolution encountered unreadable files, time limits, or key-map overflow.
-    #[must_use]
-    pub fn incomplete(&self) -> bool {
-        match self {
-            Self::Unkeyed => false,
-            Self::Resolved(idx) => idx.incomplete(),
-        }
-    }
-
-    /// Count of unreadable files observed during winner resolution.
-    #[must_use]
-    pub fn unreadable(&self) -> usize {
-        match self {
-            Self::Unkeyed => 0,
-            Self::Resolved(idx) => idx.unreadable,
-        }
-    }
-
-    /// Whether winner resolution hit the time limit.
-    #[must_use]
-    pub fn out_of_time(&self) -> bool {
-        match self {
-            Self::Unkeyed => false,
-            Self::Resolved(idx) => idx.out_of_time,
-        }
-    }
-}
-
-/// Resolved latest position per `vela.key` across a stream.
-#[derive(Debug, Default)]
-pub struct KeyIndex {
-    winners: HashMap<Box<str>, KeyPos>,
-    /// Highest `file_order` that could not be fully read while resolving winners.
-    /// Keyed records from older or equal generations (`file_order <= unreadable_max_order`)
-    /// cannot be proven current and are conservatively suppressed.
-    unreadable_max_order: Option<(u8, u64)>,
+pub struct KeyResolution {
+    pub(crate) keyed: bool,
     unreadable: usize,
     out_of_time: bool,
     budget_exceeded: bool,
-    mem_bytes: usize,
 }
 
-impl KeyIndex {
-    /// Whether a record at `(file_order, line)` with optional `vela.key` should be emitted.
+impl KeyResolution {
+    /// Whether no record can have a key.
     #[must_use]
-    pub fn admit(&self, file_order: (u8, u64), line: u64, key: Option<&str>) -> bool {
-        let Some(k) = key.filter(|s| !s.is_empty() && s.len() <= MAX_VELA_KEY_BYTES) else {
-            return true;
-        };
-        if self.budget_exceeded || self.out_of_time {
-            return false;
-        }
-        if self
-            .unreadable_max_order
-            .is_some_and(|bad| file_order <= bad)
-        {
-            return false;
-        }
-        self.winners.get(k) == Some(&(file_order, line))
+    pub fn is_unkeyed(&self) -> bool {
+        !self.keyed
     }
-
+    /// Whether current records may be left out.
     #[must_use]
     pub fn incomplete(&self) -> bool {
         self.unreadable > 0 || self.out_of_time || self.budget_exceeded
     }
-
+    /// Files whose keys could not be read.
+    #[must_use]
+    pub fn unreadable(&self) -> usize {
+        self.unreadable
+    }
+    #[must_use]
+    pub fn out_of_time(&self) -> bool {
+        self.out_of_time
+    }
+    /// Why coverage is partial.
     #[must_use]
     pub fn reasons(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -144,31 +80,77 @@ impl KeyIndex {
         }
         out
     }
+}
 
-    fn note_unreadable(&mut self, order: (u8, u64)) {
-        self.unreadable += 1;
-        self.unreadable_max_order = Some(
-            self.unreadable_max_order
-                .map_or(order, |prev| prev.max(order)),
-        );
-    }
+/// Which records of a file are current. By default all are.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Current {
+    /// Lines that a later record replaces, which rise.
+    hidden: Arc<[u32]>,
+    /// From this line on, whether a record with a key is current is not known.
+    until: Option<u64>,
+    /// Not even which records have a key is known.
+    none: bool,
+}
 
-    fn record_key(&mut self, key: &str, pos: KeyPos, mem_cap: usize) -> bool {
-        if let Some(existing) = self.winners.get_mut(key) {
-            if pos > *existing {
-                *existing = pos;
-            }
-            return true;
+impl Current {
+    /// Only records without a key.
+    fn unknown() -> Self {
+        Self {
+            until: Some(0),
+            ..Self::default()
         }
-        let entry_bytes = key.len() + size_of::<Box<str>>() + size_of::<KeyPos>() + 32;
-        if self.mem_bytes.saturating_add(entry_bytes) > mem_cap {
-            self.budget_exceeded = true;
+    }
+    /// Whether it takes more than the number of a line to tell.
+    pub(crate) fn needs_keys(&self) -> bool {
+        self.until.is_some()
+    }
+    /// Whether a line is current, and `keyed` tells whether it has a key.
+    pub(crate) fn has(&self, line: u64, keyed: impl FnOnce() -> bool) -> bool {
+        let hidden = || u32::try_from(line).is_ok_and(|at| self.hidden.binary_search(&at).is_ok());
+        let unknown = || self.until.is_some_and(|until| line >= until) && keyed();
+        if self.none || unknown() {
             return false;
         }
-        self.mem_bytes = self.mem_bytes.saturating_add(entry_bytes);
-        self.winners.insert(key.into(), pos);
-        true
+        self.hidden.is_empty() || !hidden()
     }
+    pub(crate) fn has_line(&self, line: u64, text: &str) -> bool {
+        self.has(line, || has_key(text))
+    }
+    fn hidden_in(&self, blocks: &Blocks, number: usize) -> &[u32] {
+        let first = blocks.parts[number].first_line;
+        let end = first + blocks.columns.blocks[number].1.lines as u64;
+        let at = |line| self.hidden.partition_point(|&at| u64::from(at) < line);
+        &self.hidden[at(first)..at(end)]
+    }
+    /// Whether all records of a block are current.
+    pub(crate) fn has_all(&self, blocks: &Blocks, number: usize) -> bool {
+        if self.needs_keys() && blocks.columns.block_may_contain_path(number, VELA_KEY_ATTR) {
+            return false;
+        }
+        self.hidden.is_empty() || self.hidden_in(blocks, number).is_empty()
+    }
+    /// The rows of a block that are not current, unless it
+    /// [needs keys](Self::needs_keys).
+    pub(crate) fn hidden_rows(
+        &self,
+        blocks: &Blocks,
+        number: usize,
+        reader: &mut crate::col::file::Reader,
+    ) -> io::Result<Vec<u32>> {
+        if self.hidden.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first = blocks.parts[number].first_line;
+        let lines = self.hidden_in(blocks, number).iter();
+        let lines: Vec<u32> = lines.map(|&at| (u64::from(at) - first) as u32).collect();
+        columns::keys::rows_of(blocks, number, reader, &lines)
+    }
+}
+
+/// Whether the text of a line is a record with a key.
+pub(crate) fn has_key(line: &str) -> bool {
+    line.contains("\"vela.key\"") && matches!(key_of(line), Ok(Some(_)))
 }
 
 /// Fast negative check for a sealed segment (`VLC1` footer paths).
@@ -184,7 +166,7 @@ pub(crate) fn segment_may_have_key(meta: &SegmentMeta) -> bool {
 /// Returns `Ok(true)` if `"vela.key"` appears in the committed prefix, `Ok(false)` if proven absent,
 /// or `Err` if the file could not be read.
 fn active_may_have_key(path: &Path, pace: &Pacer) -> Result<bool, std::io::Error> {
-    let (mut reader, _expected) = match layout::open_active_bounded(path) {
+    let (reader, _expected) = match layout::open_active_bounded(path) {
         Ok(opened) => opened,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if let Some((_, meta)) = layout::sealed_since(path, Some(pace)) {
@@ -194,6 +176,11 @@ fn active_may_have_key(path: &Path, pace: &Pacer) -> Result<bool, std::io::Error
         }
         Err(err) => return Err(err),
     };
+    names_key(reader, pace)
+}
+
+/// Whether `"vela.key"` appears in a text, or could.
+fn names_key(mut reader: impl Read, pace: &Pacer) -> io::Result<bool> {
     let finder = memmem::Finder::new(b"\"vela.key\"");
     let mut buf = vec![0_u8; 64 * 1024];
     let mut overlap = [0_u8; 16];
@@ -254,365 +241,522 @@ pub(crate) fn dir_may_have_keys(dir: &Path) -> bool {
     false
 }
 
-/// Extract a valid `vela.key` and `received_unix_nano` from a classified record line.
-fn extract_line_key(line: &str, as_of_received_ns: Option<u64>) -> Result<Option<String>, ()> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let Some(parsed) = classify(trimmed) else {
-        return Err(());
-    };
-    match parsed {
-        Line::Definition(..) | Line::Epoch(..) | Line::UnknownKind => Ok(None),
-        Line::Record(rec) => {
-            if as_of_received_ns.is_some_and(|cut| rec.received_unix_nano > cut) {
-                return Ok(None);
-            }
-            Ok(rec
-                .attributes
-                .get(VELA_KEY_ATTR)
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty() && s.len() <= MAX_VELA_KEY_BYTES)
-                .map(str::to_owned))
+/// The key of a line and when it was received.
+fn key_of(line: &str) -> Result<Option<(String, u64)>, Stop> {
+    Ok(match classify(line).ok_or(Stop::Damaged)? {
+        Line::Record(record) => extract_vela_key_map(&record.attributes)
+            .map(|key| (key.to_owned(), record.received_unix_nano)),
+        Line::Legacy(row) => {
+            vela_core::extract_vela_key(&row.fields).map(|key| (key.to_owned(), 0))
         }
-        Line::Legacy(row) => Ok(row
-            .fields
-            .get(VELA_KEY_ATTR)
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= MAX_VELA_KEY_BYTES)
-            .map(str::to_owned)),
+        Line::Definition(..) | Line::Epoch(..) | Line::UnknownKind => None,
+    })
+}
+
+/// For the owner of a stream.
+fn unlimited() -> Pacer {
+    compute::fast()
+}
+
+/// Why reading keys ended early.
+#[derive(Debug)]
+enum Stop {
+    /// Not all of the file can be read.
+    Damaged,
+    OutOfTime,
+    /// Whoever got them wants no more.
+    Full,
+    Failed(io::Error),
+}
+impl Stop {
+    fn of(err: io::Error, pace: &Pacer) -> Self {
+        match err.kind() {
+            _ if pace.expired() => Self::OutOfTime,
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Self::Damaged,
+            _ => Self::Failed(err),
+        }
     }
 }
 
-/// Scan one `VLC1` segment for `vela.key` winners.
-fn scan_segment_keys(
+/// Takes the line of a record in its file, its key, and when it was received.
+/// `false` ends it.
+type Take<'t> = dyn FnMut(u64, &str, u64) -> bool + 't;
+
+/// Reads the keys of one block. Without `received`, the times are not right.
+fn in_block(
     blocks: &Blocks,
-    order: (u8, u64),
-    as_of_received_ns: Option<u64>,
+    number: usize,
+    reader: &mut BlockReader<'_>,
     pace: &Pacer,
-    mem_cap: usize,
-    index: &mut KeyIndex,
-) {
-    let Ok(mut reader) = blocks.reader() else {
-        index.note_unreadable(order);
-        return;
+    received: bool,
+    take: &mut Take<'_>,
+) -> Result<(), Stop> {
+    let block = &blocks.parts[number];
+    let failed = |err| Stop::of(err, pace);
+    let mut go_on = true;
+    let from_columns = &mut |line: u32, key: &str, time| {
+        go_on = go_on && take(block.first_line + u64::from(line), key, time);
     };
-    for (num, block) in blocks.parts.iter().enumerate() {
-        if index.budget_exceeded {
-            return;
+    let columns = &mut reader.columns;
+    let known = columns::keys::visit(blocks, number, columns, pace, received, from_columns);
+    if known.map_err(failed)?.is_none() {
+        if !pace.batch(block.stored_bytes()) {
+            return Err(Stop::OutOfTime);
         }
-        if pace.expired() {
-            index.out_of_time = true;
-            return;
+        let text = reader.read(number).map_err(failed)?;
+        for (at, line) in (block.first_line..).zip(text.lines.lines()) {
+            if at % 256 == 255 && !pace.batch(0) {
+                return Err(Stop::OutOfTime);
+            }
+            if line.contains("\"vela.key\"")
+                && let Some((key, time)) = key_of(line)?
+            {
+                go_on = go_on && take(at, &key, time);
+            }
         }
-        if !blocks.columns.block_may_contain_path(num, VELA_KEY_ATTR) {
+    }
+    if go_on { Ok(()) } else { Err(Stop::Full) }
+}
+
+/// Reads all keys of a segment.
+fn in_blocks(blocks: &Blocks, pace: &Pacer, take: &mut Take<'_>) -> Result<(), Stop> {
+    let mut reader = blocks.reader().map_err(|err| Stop::of(err, pace))?;
+    for number in 0..blocks.parts.len() {
+        if !blocks.columns.block_may_contain_path(number, VELA_KEY_ATTR) {
             continue;
         }
-        if !pace.batch(block.stored_bytes()) {
-            index.out_of_time = true;
-            return;
+        if pace.expired() {
+            return Err(Stop::OutOfTime);
         }
-        let Ok(text) = reader.read(num) else {
-            index.note_unreadable(order);
-            return;
-        };
-        let mut damaged = false;
-        for (at, line) in text.lines.lines().enumerate() {
-            if line.is_empty() {
-                continue;
+        in_block(blocks, number, &mut reader, pace, true, take)?;
+    }
+    Ok(())
+}
+
+/// Reads all keys of a file without blocks, and returns the number of its lines.
+/// The last line of an active file can still be incomplete.
+fn in_lines(
+    text: impl Read,
+    active: bool,
+    expected: Option<u64>,
+    pace: &Pacer,
+    take: &mut Take<'_>,
+) -> Result<u64, Stop> {
+    let mut reader = BufReader::with_capacity(64 * 1024, text);
+    let mut buf = Vec::with_capacity(4096);
+    let (mut lines, mut read) = (0_u64, 0_u64);
+    loop {
+        if lines.is_multiple_of(256) && !pace.batch(0) {
+            return Err(Stop::OutOfTime);
+        }
+        let next = next_line(&mut reader, &mut buf).map_err(|err| Stop::of(err, pace))?;
+        let Some((len, line)) = next else { break };
+        read += len as u64;
+        if active && !line.ends_with('\n') {
+            if expected.is_some() {
+                return Err(Stop::Damaged);
             }
-            if at % 256 == 255 && !pace.batch(0) {
-                index.out_of_time = true;
-                return;
+            break;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains("\"vela.key\"")
+            && let Some((key, time)) = key_of(line)?
+            && !take(lines, &key, time)
+        {
+            return Err(Stop::Full);
+        }
+        lines += 1;
+    }
+    if expected.is_some_and(|expected| expected != read) {
+        return Err(Stop::Damaged);
+    }
+    Ok(lines)
+}
+
+fn next_line<'b>(
+    reader: &mut impl BufRead,
+    buf: &'b mut Vec<u8>,
+) -> io::Result<Option<(usize, &'b str)>> {
+    let Some((len, long)) = read_bounded_line(reader, buf, MAX_OFFLINE_LINE_BYTES)? else {
+        return Ok(None);
+    };
+    match std::str::from_utf8(buf) {
+        Ok(line) if !long => Ok(Some((len, line))),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// Reads all keys of a file. Returns the number of its lines if it can grow.
+fn in_file(file: &StoreFile, pace: &Pacer, take: &mut Take<'_>) -> Result<Option<u64>, Stop> {
+    let failed = |err| Stop::of(err, pace);
+    let sealed;
+    let (path, meta) = if let Some(meta) = &file.meta {
+        (&file.path, meta)
+    } else {
+        match layout::open_active_bounded(&file.path) {
+            Ok((text, expected)) => {
+                let text = compute::metered(text, pace, true);
+                return in_lines(text, true, expected, pace, take).map(Some);
             }
-            if !line.contains("\"vela.key\"") {
-                continue;
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                sealed = layout::sealed_since(&file.path, Some(pace)).ok_or(Stop::Damaged)?;
+                (&sealed.0, &sealed.1)
             }
-            match extract_line_key(line, as_of_received_ns) {
-                Ok(Some(k)) => {
-                    let pos = (order, block.first_line + at as u64);
-                    if !index.record_key(&k, pos, mem_cap) {
-                        return;
+            Err(err) => return Err(failed(err)),
+        }
+    };
+    if let Some(blocks) = &meta.blocks {
+        return in_blocks(blocks, pace, take).map(|()| None);
+    }
+    if !meta.is_trusted_for(path) {
+        return Err(Stop::Damaged);
+    }
+    let text = meta.sealed_text(path).map_err(failed)?;
+    in_lines(compute::metered(text, pace, false), false, None, pace, take).map(|_| None)
+}
+
+/// Whether readers can meet keys in a file that can have some, but cannot be
+/// read as a whole.
+fn shows_keys(file: &StoreFile, pace: &Pacer) -> bool {
+    let has_blocks = |meta: &SegmentMeta| meta.blocks.is_some();
+    file.meta.as_ref().is_none_or(has_blocks)
+        || crate::col::file::unverified_text(&file.path)
+            .is_ok_and(|text| names_key(text, pace).unwrap_or(false))
+}
+
+/// The files in `keys/` that fit the files of a query.
+#[derive(Default)]
+struct Covering {
+    runs: Vec<Run>,
+    /// The generations of the query that they cover. An active file has been
+    /// sealed since.
+    files: BTreeMap<u64, Option<SegmentMeta>>,
+    /// Those of them that cannot be read.
+    damaged: Vec<Order>,
+}
+
+impl Covering {
+    /// `keyed` are the files that can have keys.
+    fn of(dir: &Path, files: &[StoreFile], keyed: &[usize], pace: &Pacer) -> Self {
+        let mut all = Self::default();
+        let mut listed = BTreeMap::new();
+        for (at, file) in files.iter().enumerate() {
+            if file.order.0 == 2 {
+                listed.insert(file.order.1, (at, false));
+            }
+        }
+        for &at in keyed {
+            if let Some(file) = listed.get_mut(&files[at].order.1) {
+                file.1 = true;
+            }
+        }
+        let mut from = 0;
+        // What comes after a file that does not fit was made with it.
+        for run in build::open(dir) {
+            if run.covered.is_empty() || run.first() < from {
+                break;
+            }
+            let mut fits = BTreeMap::new();
+            let mut damaged = Vec::new();
+            for (&n, &(at, keyed)) in listed.range(from..=run.last()) {
+                let file = &files[at];
+                let Some(covered) = run.covered(n) else {
+                    if keyed {
+                        return all;
                     }
+                    continue;
+                };
+                if covered.damaged {
+                    // It could have been repaired.
+                    match in_file(file, pace, &mut |_, _, _| true) {
+                        Err(Stop::Damaged) => damaged.push(file.order),
+                        _ => return all,
+                    }
+                    fits.insert(n, None);
+                    continue;
+                }
+                let sealed = match &file.meta {
+                    Some(_) => None,
+                    None if file.path.symlink_metadata().is_ok() => return all,
+                    None => layout::sealed_since(&file.path, Some(pace)).map(|(_, meta)| meta),
+                };
+                if identity(sealed.as_ref().or(file.meta.as_ref())) != Some(covered.id) {
+                    return all;
+                }
+                fits.insert(n, sealed);
+            }
+            from = run.last() + 1;
+            all.runs.push(run);
+            all.files.append(&mut fits);
+            all.damaged.append(&mut damaged);
+        }
+        all
+    }
+}
+
+/// What a query knows of the keys of its files.
+#[derive(Default)]
+struct Found {
+    /// By the order of their files.
+    hidden: BTreeMap<Order, Vec<u32>>,
+    /// The number of lines of files that can grow.
+    ends: BTreeMap<Order, u64>,
+    /// Older records can have a later one there.
+    damaged: Option<Order>,
+    keys: KeyResolution,
+    /// Whether there is any key at all.
+    any: bool,
+}
+
+/// What an entry of a map of hashes takes.
+const ENTRY: usize = 64;
+
+impl Found {
+    fn damaged(&mut self, order: Order) {
+        self.keys.unreadable += 1;
+        self.damaged = self.damaged.max(Some(order));
+    }
+
+    /// Reads the keys of the files that `covering` does not have, and looks
+    /// them up there. An error is one of what it has.
+    fn read(
+        files: &[StoreFile],
+        keyed: &[usize],
+        covering: &Covering,
+        as_of: Option<u64>,
+        pace: &Pacer,
+    ) -> io::Result<Self> {
+        let mut found = Self {
+            keys: KeyResolution {
+                keyed: true,
+                ..KeyResolution::default()
+            },
+            any: !covering.runs.is_empty(),
+            ..Self::default()
+        };
+        for &order in &covering.damaged {
+            found.damaged(order);
+        }
+        let limit = (pace.limits.max_memory_bytes / 4).max(1024 * 1024);
+        let mut newest: Map<u128, (Order, u32)> = Map::default();
+        let mut held = 0;
+        let mut received: Option<Received> = None;
+        for &at in keyed {
+            let file = &files[at];
+            let order = file.order;
+            if order.0 == 2 && covering.files.contains_key(&order.1) {
+                continue;
+            }
+            let hidden = &mut found.hidden;
+            let read = in_file(file, pace, &mut |line, key, time| {
+                let one = Received::at(time);
+                received = Some(received.map_or(one, |all| all.then(one)));
+                if as_of.is_some_and(|as_of| time > as_of) {
+                    return true;
+                }
+                let Ok(line) = u32::try_from(line) else {
+                    return false;
+                };
+                if let Some((order, line)) = newest.insert(digest(key), (order, line)) {
+                    hidden.entry(order).or_default().push(line);
+                    held += size_of::<u32>();
+                } else {
+                    held += ENTRY;
+                }
+                held <= limit
+            });
+            match read {
+                Ok(Some(lines)) => {
+                    found.ends.insert(order, lines);
                 }
                 Ok(None) => {}
-                Err(()) => damaged = true,
+                Err(Stop::Full) => {
+                    found.any = true;
+                    found.keys.budget_exceeded = true;
+                    return Ok(found);
+                }
+                Err(Stop::OutOfTime) => {
+                    found.keys.out_of_time = true;
+                    return Ok(found);
+                }
+                Err(Stop::Damaged | Stop::Failed(_)) => {
+                    found.any |= shows_keys(file, pace);
+                    found.damaged(order);
+                }
             }
         }
-        if damaged {
-            index.note_unreadable(order);
-            return;
+        found.any |= received.is_some();
+        if covering.runs.is_empty() {
+            return Ok(found);
         }
+
+        // Where the clock went back, the record that replaces another can be
+        // later than a time that the one after it is not later than.
+        let times = covering.runs.iter().filter(|run| run.keys > 0);
+        let times = times.map(|run| run.received).chain(received);
+        let back = times.reduce(Received::then).map_or(0, |all| all.back);
+        if as_of.is_some_and(|as_of| as_of < back) {
+            return Err(io::Error::other("the records are not in the order of time"));
+        }
+        let last = files.iter().map(|file| file.order.1).max().unwrap_or(0);
+        for run in &covering.runs {
+            let mut superseded = run.superseded(pace);
+            let mut lines: (u64, Option<&mut Vec<u32>>) = (0, None);
+            while let Some(one) = superseded.next()? {
+                if one.by > last || as_of.is_some_and(|as_of| one.received > as_of) {
+                    continue;
+                }
+                if lines.0 != one.n {
+                    let known = covering.files.contains_key(&one.n);
+                    let of_file = known.then(|| found.hidden.entry((2, one.n)).or_default());
+                    lines = (one.n, of_file);
+                }
+                if let Some(lines) = &mut lines.1 {
+                    lines.push(one.line);
+                    held += size_of::<u32>();
+                }
+            }
+            if held > limit {
+                found.keys.budget_exceeded = true;
+                return Ok(found);
+            }
+        }
+        let mut hashes: Vec<u128> = newest.into_keys().collect();
+        hashes.sort_unstable();
+        let segment = |n: u64| {
+            let Some(sealed) = covering.files.get(&n) else {
+                return Ok(None);
+            };
+            let listed = || files.iter().find(|file| file.order == (2, n))?.meta.clone();
+            Ok(sealed.clone().or_else(listed))
+        };
+        let mut unread = std::collections::BTreeSet::new();
+        find(
+            &covering.runs,
+            &hashes,
+            pace,
+            segment,
+            |_, n, line, expected| {
+                found.hidden.entry((2, n)).or_default().push(line);
+                if expected == Expected::Unread {
+                    unread.insert(n);
+                }
+            },
+        )?;
+        found.keys.unreadable += unread.len();
+        Ok(found)
+    }
+
+    /// Tells each file which of its records are current.
+    fn tell(mut self, files: &mut [StoreFile]) -> KeyResolution {
+        let none = self.keys.out_of_time || self.keys.budget_exceeded;
+        for file in files {
+            let order = file.order;
+            // Damage can have changed the names of fields.
+            let is_salvaged = (file.meta.as_ref())
+                .is_some_and(|meta| meta.blocks.is_none() && !meta.is_trusted_for(&file.path));
+            file.current = if is_salvaged {
+                Current {
+                    none: true,
+                    ..Current::unknown()
+                }
+            } else if none || self.damaged.is_some_and(|damaged| order <= damaged) {
+                Current::unknown()
+            } else {
+                let mut hidden = self.hidden.remove(&order).unwrap_or_default();
+                hidden.sort_unstable();
+                hidden.dedup();
+                Current {
+                    hidden: hidden.into(),
+                    until: self.ends.get(&order).copied(),
+                    none: false,
+                }
+            };
+        }
+        self.keys
     }
 }
 
-/// Scan a non-block (legacy `.jsonl.zst` or unblocked) sealed segment for `vela.key` winners.
-fn scan_unblocked_segment_keys(
-    path: &Path,
-    meta: &SegmentMeta,
-    order: (u8, u64),
-    as_of_received_ns: Option<u64>,
-    pace: &Pacer,
-    mem_cap: usize,
-    index: &mut KeyIndex,
-) {
-    let trusted = meta.is_trusted_for(path);
-    let text = if trusted {
-        meta.sealed_text(path)
-    } else {
-        crate::col::file::unverified_text(path)
-    };
-    let Ok(text) = text else {
-        index.note_unreadable(order);
-        return;
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, compute::metered(text, pace, false));
-    let mut buf = Vec::with_capacity(4096);
-    let mut line_no: u64 = 0;
-    let mut damaged = !trusted;
-    loop {
-        if index.budget_exceeded {
-            return;
-        }
-        if line_no.is_multiple_of(256) && !pace.batch(0) {
-            index.out_of_time = true;
-            return;
-        }
-        match read_bounded_line(&mut reader, &mut buf, MAX_OFFLINE_LINE_BYTES) {
-            Ok(None) => break,
-            Ok(Some((_, long))) => {
-                if long {
-                    damaged = true;
-                    continue;
-                }
-                let Ok(raw_line) = std::str::from_utf8(&buf) else {
-                    damaged = true;
-                    continue;
-                };
-                let line = raw_line.trim_end_matches(['\r', '\n']);
-                if line.is_empty() {
-                    continue;
-                }
-                if line.contains("\"vela.key\"") {
-                    match extract_line_key(line, as_of_received_ns) {
-                        Ok(Some(k)) => {
-                            if !index.record_key(&k, (order, line_no), mem_cap) {
-                                return;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(()) => damaged = true,
-                    }
-                }
-                line_no += 1;
-            }
-            Err(_) => {
-                if pace.expired() {
-                    index.out_of_time = true;
-                } else {
-                    index.note_unreadable(order);
-                }
-                return;
-            }
-        }
-    }
-    if damaged {
-        index.note_unreadable(order);
-    }
-}
-
-/// Scan one active NDJSON file's committed prefix for `vela.key` winners (`reader_group` safe).
-fn scan_active_keys(
-    path: &Path,
-    order: (u8, u64),
-    as_of_received_ns: Option<u64>,
-    pace: &Pacer,
-    mem_cap: usize,
-    index: &mut KeyIndex,
-) {
-    let (file, expected) = match layout::open_active_bounded(path) {
-        Ok(opened) => opened,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some((sealed_path, meta)) = layout::sealed_since(path, Some(pace)) {
-                if let Some(blocks) = &meta.blocks {
-                    scan_segment_keys(blocks, order, as_of_received_ns, pace, mem_cap, index);
-                } else {
-                    scan_unblocked_segment_keys(
-                        &sealed_path,
-                        &meta,
-                        order,
-                        as_of_received_ns,
-                        pace,
-                        mem_cap,
-                        index,
-                    );
-                }
-                return;
-            }
-            index.note_unreadable(order);
-            return;
-        }
-        Err(_) => {
-            index.note_unreadable(order);
-            return;
-        }
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, compute::metered(file, pace, true));
-    let mut raw = Vec::with_capacity(4096);
-    let mut line_no: u64 = 0;
-    let mut total_read: u64 = 0;
-    let mut damaged = false;
-    loop {
-        if index.budget_exceeded {
-            return;
-        }
-        if line_no.is_multiple_of(256) && !pace.batch(0) {
-            index.out_of_time = true;
-            return;
-        }
-        match read_bounded_line(&mut reader, &mut raw, MAX_OFFLINE_LINE_BYTES) {
-            Ok(None) => break,
-            Ok(Some((n, long))) => {
-                total_read += n as u64;
-                if long {
-                    damaged = true;
-                    continue;
-                }
-                if raw.last() != Some(&b'\n') {
-                    // Trailing uncommitted partial line when no `.len` sidecar exists.
-                    if expected.is_some() {
-                        damaged = true;
-                    }
-                    break;
-                }
-                let slice = raw.strip_suffix(b"\n").unwrap_or(&raw);
-                let slice = slice.strip_suffix(b"\r").unwrap_or(slice);
-                let Ok(line) = std::str::from_utf8(slice) else {
-                    damaged = true;
-                    continue;
-                };
-                if line.is_empty() {
-                    continue;
-                }
-                if line.contains("\"vela.key\"") {
-                    match extract_line_key(line, as_of_received_ns) {
-                        Ok(Some(k)) => {
-                            if !index.record_key(&k, (order, line_no), mem_cap) {
-                                return;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(()) => damaged = true,
-                    }
-                }
-                line_no += 1;
-            }
-            Err(_) => {
-                if pace.expired() {
-                    index.out_of_time = true;
-                } else {
-                    index.note_unreadable(order);
-                }
-                return;
-            }
-        }
-    }
-    if expected.is_some_and(|e| e != total_read) {
-        damaged = true;
-    }
-    if damaged {
-        index.note_unreadable(order);
-    }
-}
-
-/// Resolve `vela.key` winners over an already-listed set of store files.
-///
-/// Both caller and winner resolution MUST use the exact same [`StoreFile`] slice so
-/// committed files and generations match 1:1.
+/// Finds which records of `files` are current, and tells each file. These must
+/// be the files that are read then.
 pub(crate) fn resolve_for_files(
-    files: &[StoreFile],
+    dir: &Path,
+    files: &mut [StoreFile],
     listing_unreadable: usize,
     as_of_received_ns: Option<u64>,
     pace: &Pacer,
 ) -> KeyResolution {
-    // Pass 0: check whether ANY segment or active file may contain `"vela.key"`.
-    let mut candidates: Vec<usize> = Vec::new();
-    let mut fast_unreadable: Vec<(u8, u64)> = Vec::new();
-    for (idx, file) in files.iter().enumerate() {
-        if let Some(meta) = &file.meta {
-            if segment_may_have_key(meta) {
-                candidates.push(idx);
-            }
-        } else {
-            match active_may_have_key(&file.path, pace) {
-                Ok(true) => candidates.push(idx),
-                Ok(false) => {}
-                Err(_) => fast_unreadable.push(file.order),
-            }
+    let mut keyed = Vec::new();
+    let mut found = Found::default();
+    for (at, file) in files.iter().enumerate() {
+        match &file.meta {
+            Some(meta) if !segment_may_have_key(meta) => {}
+            Some(_) => keyed.push(at),
+            None => match active_may_have_key(&file.path, pace) {
+                Ok(true) => keyed.push(at),
+                // It can get some before it is read.
+                Ok(false) => {
+                    found.ends.insert(file.order, 0);
+                }
+                Err(_) => found.damaged(file.order),
+            },
         }
     }
-    if candidates.is_empty() && fast_unreadable.is_empty() {
-        return KeyResolution::Unkeyed;
+    if keyed.is_empty() && found.damaged.is_none() {
+        return KeyResolution::default();
     }
-
-    let mem_cap = (pace.limits.max_memory_bytes / 4).max(1024 * 1024);
-    let mut index = KeyIndex::default();
     if listing_unreadable > 0 {
-        // An unlisted/unreadable file could hold a newer update to any key; be conservative.
-        if let Some(max_ord) = files.iter().map(|f| f.order).max() {
-            index.unreadable_max_order = Some(max_ord);
-        }
-        index.unreadable = listing_unreadable;
-    }
-    for ord in fast_unreadable {
-        index.note_unreadable(ord);
-    }
-    for idx in candidates {
-        if index.budget_exceeded || index.out_of_time {
-            break;
-        }
-        let file = &files[idx];
-        if let Some(meta) = &file.meta {
-            if let Some(blocks) = &meta.blocks {
-                scan_segment_keys(
-                    blocks,
-                    file.order,
-                    as_of_received_ns,
-                    pace,
-                    mem_cap,
-                    &mut index,
-                );
-            } else {
-                scan_unblocked_segment_keys(
-                    &file.path,
-                    meta,
-                    file.order,
-                    as_of_received_ns,
-                    pace,
-                    mem_cap,
-                    &mut index,
-                );
+        // A file that is not listed could have a later record of any key.
+        let any = |&at: &usize| {
+            let read = in_file(&files[at], pace, &mut |_, _, _| false);
+            match read {
+                Ok(_) => false,
+                Err(Stop::Damaged | Stop::Failed(_)) => shows_keys(&files[at], pace),
+                Err(Stop::Full | Stop::OutOfTime) => true,
             }
-        } else {
-            scan_active_keys(
-                &file.path,
-                file.order,
-                as_of_received_ns,
-                pace,
-                mem_cap,
-                &mut index,
-            );
+        };
+        if !keyed.iter().any(any) {
+            return KeyResolution::default();
+        }
+        found.keys.keyed = true;
+        found.keys.unreadable += listing_unreadable;
+        found.damaged = files.iter().map(|file| file.order).max();
+        return found.tell(files);
+    }
+    keyed.sort_by_key(|&at| files[at].order);
+    let covering = Covering::of(dir, files, &keyed, pace);
+    let read = |covering| Found::read(files, &keyed, covering, as_of_received_ns, pace);
+    let mut all = match read(&covering) {
+        Ok(all) => all,
+        Err(_) if pace.expired() => Found {
+            keys: KeyResolution {
+                keyed: true,
+                out_of_time: true,
+                ..KeyResolution::default()
+            },
+            ..Found::default()
+        },
+        Err(_) => read(&Covering::default()).unwrap_or_default(),
+    };
+    if !all.any && !all.keys.out_of_time {
+        return KeyResolution::default();
+    }
+    all.keys.unreadable += found.keys.unreadable;
+    all.damaged = all.damaged.max(found.damaged);
+    for (order, end) in found.ends {
+        // One that was covered since has no more to tell.
+        if !(order.0 == 2 && covering.files.contains_key(&order.1)) {
+            all.ends.entry(order).or_insert(end);
         }
     }
-    if index.winners.is_empty() && !index.out_of_time && !index.budget_exceeded {
-        return KeyResolution::Unkeyed;
-    }
-    KeyResolution::Resolved(index)
+    all.tell(files)
 }
 
-/// Resolve `vela.key` winners directly for a stream directory, returning the pinned
-/// file list alongside the resolution so readers scan the exact same snapshot.
+/// The files of a stream, the number of those that could not be listed, and
+/// what is known of their keys.
 pub(crate) fn list_and_resolve(
     dir: &Path,
     as_of_received_ns: Option<u64>,
@@ -620,18 +764,7 @@ pub(crate) fn list_and_resolve(
 ) -> Result<(Vec<StoreFile>, usize, KeyResolution), FsError> {
     let listing = layout::list_for_query(dir, Some(pace))?;
     let unreadable = listing.unreadable;
-    let files = scan::files(listing);
-    let keys = resolve_for_files(&files, unreadable, as_of_received_ns, pace);
+    let mut files = scan::files(listing);
+    let keys = resolve_for_files(dir, &mut files, unreadable, as_of_received_ns, pace);
     Ok((files, unreadable, keys))
-}
-
-/// Public helper for canonical record readers to resolve `vela.key` winners within a
-/// stream directory fenced at `as_of_received_ns`.
-pub fn resolve_stream_keys(
-    dir: &Path,
-    as_of_received_ns: Option<u64>,
-    pace: &Pacer,
-) -> Result<KeyResolution, FsError> {
-    let (_, _, keys) = list_and_resolve(dir, as_of_received_ns, pace)?;
-    Ok(keys)
 }

@@ -1077,6 +1077,23 @@ impl Reader {
         shred::join_bodies(known)
     }
 
+    /// The line of each row within its block. `None` if they are the same.
+    pub(crate) fn lines_of_rows(
+        &mut self,
+        footer: &Footer,
+        block: usize,
+    ) -> io::Result<Option<Vec<u32>>> {
+        let parts = &footer.blocks[block].1;
+        if parts.lines == parts.rows {
+            return Ok(None);
+        }
+        let columns = self.columns(footer, block, |id| id.0 == Part::Other)?;
+        match shred::find(&columns, (Part::Other, 0)) {
+            Some(Column::Others(others)) => Ok(Some(others.rows().collect())),
+            _ => Err(damaged()),
+        }
+    }
+
     /// Append the lines of a block as they were stored before.
     pub(crate) fn lines(
         &mut self,

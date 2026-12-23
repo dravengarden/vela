@@ -1846,7 +1846,6 @@ pub(crate) fn retain_with_delta_with_access(
     if policy.keep || crate::dir_is_kept(dir).unwrap_or(true) {
         return Ok((0, 0, 0, 0));
     }
-    let has_keys = crate::keys::dir_may_have_keys(dir);
     let listing = layout::list_files(dir)?;
     let mut to_remove_segs: Vec<(PathBuf, u64, bool)> = Vec::new();
     let mut remaining = Vec::new();
@@ -1854,30 +1853,39 @@ pub(crate) fn retain_with_delta_with_access(
 
     if policy.retain_seconds > 0 {
         let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
-        let mut stop_age_for_keys = false;
+        let mut expired_segs = Vec::new();
         for (path, meta) in listing.segments {
             // Trust sidecar `max_ts_ms` only when the full index checksum + payload tag verify;
             // otherwise stream-validate the payload (R13#12, R14#10, R14#17). Retention runs after
             // every seal, so a file that has not changed is not read again just to keep it. The
             // payload is always checked again before it is removed.
             let expired = |max: &u64| *max < cutoff;
-            if !stop_age_for_keys
-                && validated_segment_max_ts_cached(dir, &path, &meta)
-                    .as_ref()
-                    .is_some_and(expired)
+            if validated_segment_max_ts_cached(dir, &path, &meta)
+                .as_ref()
+                .is_some_and(expired)
                 && let Some(valid_max) = validated_segment_max_ts(&path, &meta).filter(expired)
             {
-                let obs_len = segment_generation_bytes(dir, &path);
-                pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
-                to_remove_segs.push((path, obs_len, true));
+                expired_segs.push((valid_max, path, meta));
+            } else {
+                remaining.push((path, meta));
+            }
+        }
+        expired_segs.sort_by(|a, b| a.1.cmp(&b.1));
+        // A record with a key must not go before an older one that it replaces.
+        let kept = remaining.iter().map(|(path, _)| path);
+        let first_kept = kept.chain(&listing.actives).filter_map(|p| generation(p));
+        let first_kept = first_kept.min().unwrap_or(u64::MAX);
+        let out_of_order = |path: &Path| generation(path).is_none_or(|n| n > first_kept);
+        let in_order = !expired_segs.iter().any(|(_, path, _)| out_of_order(path))
+            || !crate::keys::dir_may_have_keys(dir);
+        for (valid_max, path, meta) in expired_segs {
+            if !in_order && out_of_order(&path) {
+                remaining.push((path, meta));
                 continue;
             }
-            if has_keys {
-                // On keyed streams, never age-evict a newer generation while an older
-                // generation remains so a newer correction cannot disappear before its predecessor.
-                stop_age_for_keys = true;
-            }
-            remaining.push((path, meta));
+            let obs_len = segment_generation_bytes(dir, &path);
+            pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
+            to_remove_segs.push((path, obs_len, true));
         }
     } else {
         remaining = listing.segments;
@@ -1904,10 +1912,11 @@ pub(crate) fn retain_with_delta_with_access(
                 Some((valid_max, path, meta))
             })
             .collect();
-        if has_keys {
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let generations: Vec<_> = ranked.iter().filter_map(|a| generation(a.1)).collect();
+        if let Some(first_raw) = generations_go_first(dir, &generations, &listing.actives) {
+            ranked.retain(|a| generation(a.1).is_some_and(|n| n < first_raw));
             ranked.sort_by(|a, b| a.1.cmp(b.1));
-        } else {
-            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
         }
         for (_, path, meta) in ranked {
             if total <= policy.max_bytes {
@@ -2207,7 +2216,56 @@ fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
     validated_segment_max_ts(path, meta).is_some()
 }
 
-/// Return all valid finalized segments in `dir` ranked ascending by `(validated_max_ts, filename)`
+fn generation(path: &Path) -> Option<u64> {
+    match parse_store_name(path.file_name()?.to_str()?)? {
+        StoreName::Segment(n) | StoreName::Active(n) | StoreName::Index(n) => Some(n),
+    }
+}
+
+/// On a stream with keys, a record must not outlive a later one that replaces it,
+/// or it would count again. So its generations go in their order, whatever their
+/// times are, and a segment only if no raw file is older. Returns the first raw
+/// file then, and `None` if `ranked`, the order to remove segments in, is fine.
+fn generations_go_first(dir: &Path, ranked: &[u64], raw: &[PathBuf]) -> Option<u64> {
+    let before = |raw: Option<u64>| ranked.last().is_none_or(|&n| raw.is_none_or(|raw| n < raw));
+    let first = raw.first().and_then(|path| generation(path));
+    if ranked.is_sorted() && before(first) || !crate::keys::dir_may_have_keys(dir) {
+        return None;
+    }
+    // One that is damaged never goes, and no older record counts because of it.
+    let mut raw = raw
+        .iter()
+        .filter(|path| summarize_active_file_checked(path).is_ok());
+    let first = raw.next().and_then(|path| generation(path));
+    Some(first.unwrap_or(u64::MAX))
+}
+
+/// The raw file of `raw`, with their newest times and names, that goes first.
+fn first_raw_to_go<T>(dir: &Path, mut raw: Vec<(u64, String, T)>) -> Option<(u64, String, T)> {
+    raw.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let first = raw.first().and_then(|raw| generation(Path::new(&raw.1)))?;
+    let names = layout::store_names(dir).ok()?;
+    if names.first().is_some_and(|&(n, _)| n < first) && crate::keys::dir_may_have_keys(dir) {
+        // As with segments. A file that cannot go yet holds back the later ones.
+        raw.sort_by(|a, b| a.1.cmp(&b.1));
+        let first = generation(Path::new(&raw[0].1))?;
+        let waits = |&(n, form): &(u64, u8)| {
+            form == 0 && n < first && {
+                let path = dir.join(active_name(n));
+                summarize_active_file_checked(&path).is_ok()
+            }
+        };
+        let segments = list_evictable_segments_dir(dir).ok()?;
+        let mut segments = segments.iter().filter_map(|a| generation(Path::new(&a.2)));
+        if names.iter().any(waits) || segments.any(|n| n < first) {
+            return None;
+        }
+    }
+    raw.into_iter().next()
+}
+
+/// Return all valid finalized segments in `dir` ranked ascending by `(validated_max_ts, filename)`,
+/// or in the order of their generations if that matters (see [`generations_go_first`]),
 /// using identity-verified caching to avoid quadratic re-hashing during bulk eviction (R17#25).
 pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>, FsError> {
     if crate::dir_is_kept(dir).unwrap_or(true) {
@@ -2230,37 +2288,28 @@ pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>
         out.push((max_ts, gen_bytes, name));
     }
     out.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
+    let generations: Vec<_> = out
+        .iter()
+        .filter_map(|a| generation(Path::new(&a.2)))
+        .collect();
+    if let Some(first_raw) = generations_go_first(dir, &generations, &listing.actives) {
+        out.retain(|a| generation(Path::new(&a.2)).is_some_and(|n| n < first_raw));
+        out.sort_by(|a, b| a.2.cmp(&b.2));
+        // Whoever ranks them by time has to get the same order.
+        let mut least = u64::MAX;
+        for (max_ts, _, _) in out.iter_mut().rev() {
+            least = least.min(*max_ts);
+            *max_ts = least;
+        }
+    }
     Ok(out)
 }
 
 fn pick_oldest_validated_segment(
     dir: &Path,
 ) -> Result<Option<(u64, u64, PathBuf, String)>, FsError> {
-    if crate::dir_is_kept(dir).unwrap_or(true) {
-        return Ok(None);
-    }
-    let listing = layout::list_files(dir)?;
-    let mut best: Option<(u64, u64, PathBuf, String)> = None;
-    for (path, meta) in listing.segments {
-        let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
-            continue;
-        };
-        let Some(name) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        let gen_bytes = segment_generation_bytes(dir, &path);
-        let is_older = best
-            .as_ref()
-            .is_none_or(|(b_ts, _, _, b_name)| (max_ts, &name) < (*b_ts, b_name));
-        if is_older {
-            best = Some((max_ts, gen_bytes, path, name));
-        }
-    }
-    Ok(best)
+    let first = list_evictable_segments_dir(dir)?.into_iter().next();
+    Ok(first.map(|(max_ts, bytes, name)| (max_ts, bytes, dir.join(&name), name)))
 }
 
 /// Verify that a regular segment file contains at least one committed record (bounded read) (R14#32).
@@ -2508,24 +2557,18 @@ pub fn oldest_evictable_raw_dir(
     if !include_newest {
         raws.pop();
     }
-    let mut best: Option<(u64, u64, String)> = None;
+    let mut all = Vec::new();
     for path in raws {
         let Ok((_, checked_meta)) = summarize_active_file_checked(path) else {
             continue;
         };
         let len = active_generation_bytes(path);
-        let eff_max = checked_meta.max_ts_ms;
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if best
-            .as_ref()
-            .is_none_or(|(b_ts, _, b_name)| (eff_max, name) < (*b_ts, b_name.as_str()))
-        {
-            best = Some((eff_max, len, name.to_owned()));
-        }
+        all.push((checked_meta.max_ts_ms, name.to_owned(), len));
     }
-    Ok(best)
+    Ok(first_raw_to_go(dir, all).map(|(max_ts, name, len)| (max_ts, len, name)))
 }
 
 pub(crate) fn evict_raw_if_oldest_with_delta(
@@ -2574,22 +2617,16 @@ pub(crate) fn oldest_evictable_sealed_raw_in(
     if crate::dir_is_kept(dir).unwrap_or(true) {
         return None;
     }
-    let mut best: Option<(u64, String)> = None;
+    let mut all = Vec::new();
     for &n in allowed_sealed_gens {
         let name = active_name(n);
         let path = dir.join(&name);
         let Ok((_, checked_meta)) = summarize_active_file_checked(&path) else {
             continue;
         };
-        let eff_max = checked_meta.max_ts_ms;
-        if best
-            .as_ref()
-            .is_none_or(|(b_ts, b_name)| (eff_max, name.as_str()) < (*b_ts, b_name.as_str()))
-        {
-            best = Some((eff_max, name));
-        }
+        all.push((checked_meta.max_ts_ms, name, ()));
     }
-    best
+    first_raw_to_go(dir, all).map(|(max_ts, name, ())| (max_ts, name))
 }
 
 pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
@@ -2896,7 +2933,13 @@ pub fn retain_unopened_age_only_with_access(
             if summary.record_count == 0 {
                 continue;
             }
-            if max_ts < cutoff {
+            // A record with a key must not go before an older one that it replaces.
+            let is_first = || {
+                let names = layout::store_names(dir).unwrap_or_default();
+                let first = names.first().map(|&(n, _)| n);
+                first == generation(&raw_path) || !crate::keys::dir_may_have_keys(dir)
+            };
+            if max_ts < cutoff && is_first() {
                 // Always complete a durable watermark barrier before unlinking dormant raw files (R16#9).
                 let (wm_added, wm_freed) =
                     record_pruned_with_delta_with_access(dir, max_ts, access)?;
@@ -2987,6 +3030,7 @@ pub struct LogFsStore {
     written_records: u64,
     dropped_records: u64,
     store_errors: u64,
+    keeper: crate::keys::build::Keeper,
 }
 
 const SYNC_BUFFER_BYTES: usize = 64 * 1024;
@@ -3010,6 +3054,7 @@ impl LogFsStore {
             core,
             buffer: Vec::new(),
             buffered_bytes: 0,
+            keeper: crate::keys::build::Keeper::default(),
             written_records: 0,
             dropped_records: 0,
             store_errors: initial_errors,
@@ -3212,7 +3257,14 @@ impl LogFsStore {
         let (a1, b1) = retain_with_access(self.core.dir(), self.core.policy(), now_ms, access)?;
         self.compress_finished();
         crate::compute::views::maintain(self.core.dir(), access, now_ms, &|| false)?;
+        let owner = crate::keys::build::Owner {
+            access,
+            budget: None,
+            stop: &|| false,
+        };
+        let keys = self.keeper.maintain(self.core.dir(), &owner);
         let (a2, b2) = retain_with_access(self.core.dir(), self.core.policy(), now_ms, access)?;
+        keys?;
         let (pruned_by_age, pruned_by_bytes) = (a1 + a2, b1 + b2);
         Ok(MaintainReport {
             rotated,

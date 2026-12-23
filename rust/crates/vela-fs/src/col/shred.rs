@@ -1084,6 +1084,12 @@ pub(crate) struct Others {
 }
 
 impl Others {
+    /// The lines that are in columns, by their row.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = u32> {
+        let lines = (0_u32..).zip(&self.is_other);
+        lines.filter(|(_, other)| !**other).map(|(line, _)| line)
+    }
+
     /// Those that are no definition of the segment, with the number of records
     /// before each in the block.
     pub(crate) fn unknown(&self) -> impl Iterator<Item = (usize, &[u8])> {

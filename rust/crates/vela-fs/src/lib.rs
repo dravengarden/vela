@@ -964,15 +964,20 @@ impl<'a> Aggregator<'a> {
 }
 
 /// Aggregates the records of a stream, from counts in the index if possible.
-struct Aggregation<'a, 'k> {
+struct Aggregation<'a> {
     groups: Aggregator<'a>,
     use_counts: bool,
     pruned: usize,
-    keys: &'k keys::KeyResolution,
 }
 
-impl scan::Visit<(Observed, Option<String>)> for Aggregation<'_, '_> {
-    fn select(&mut self, blocks: &blocks::Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize> {
+impl scan::Visit<Observed> for Aggregation<'_> {
+    fn select(
+        &mut self,
+        blocks: &blocks::Blocks,
+        current: &keys::Current,
+        pace: &Pacer,
+        damaged: &mut bool,
+    ) -> Vec<usize> {
         let selected = blocks.select(&self.groups.spec.filter, Some(pace), damaged);
         if !selected.contains(&true) {
             self.pruned += 1;
@@ -982,7 +987,10 @@ impl scan::Visit<(Observed, Option<String>)> for Aggregation<'_, '_> {
         for (number, (block, selected)) in blocks.parts.iter().zip(selected).enumerate() {
             if !selected {
                 self.passed(block.records);
-            } else if self.use_counts && self.keys.is_unkeyed() && self.groups.counts_alone(block) {
+            } else if self.use_counts
+                && current.has_all(blocks, number)
+                && self.groups.counts_alone(block)
+            {
                 for (row, n) in blocks.count_rows(block) {
                     self.passed(n);
                     if let Some(seen) = self.groups.spec.observed(&row) {
@@ -1003,15 +1011,7 @@ impl scan::Visit<(Observed, Option<String>)> for Aggregation<'_, '_> {
     fn passed(&mut self, records: u64) {
         self.groups.scanned_records += records;
     }
-    fn accept(
-        &mut self,
-        file: (u8, u64),
-        line: u64,
-        (seen, key): (Observed, Option<String>),
-    ) -> ControlFlow<()> {
-        if !self.keys.admit(file, line, key.as_deref()) {
-            return ControlFlow::Continue(());
-        }
+    fn accept(&mut self, _: (u8, u64), _: u64, seen: Observed) -> ControlFlow<()> {
         self.groups.scanned_records += 1;
         self.groups.add(seen, 1);
         ControlFlow::Continue(())
@@ -1035,24 +1035,17 @@ pub fn aggregate_dir_paced(
     let prefilter = LinePrefilter::from_query(&spec.filter);
     let run = |use_counts: bool| -> Result<_, FsError> {
         let (files, unreadable, keys) = keys::list_and_resolve(dir, None, pace)?;
-        let unkeyed = keys.is_unkeyed();
         let mut visitor = Aggregation {
             groups: Aggregator::new(spec),
-            use_counts: use_counts && unkeyed,
+            use_counts,
             pruned: 0,
-            keys: &keys,
         };
-        let pick = |row: Row| {
-            let key = vela_core::extract_vela_key(&row.fields).map(str::to_owned);
-            spec.observed(&row).map(|obs| (obs, key))
-        };
-        let proj = unkeyed.then_some(compute::columns::rows::Projection::Aggregate(spec, |obs| {
-            (obs, None)
-        }));
+        let pick = |row: Row| spec.observed(&row);
+        let proj = compute::columns::rows::Projection::Aggregate(spec, |seen| seen);
         let mut gaps = scan::projected(
             &files,
             Some(&prefilter),
-            proj.as_ref(),
+            Some(&proj),
             pace,
             pick,
             &mut visitor,

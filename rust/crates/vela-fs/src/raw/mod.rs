@@ -39,6 +39,8 @@ use vela_core::{
 };
 #[cfg(test)]
 pub(crate) use writer::boundary;
+#[cfg(test)]
+pub(crate) use writer::interrupt;
 pub use writer::{
     Budget, Compaction, Deferral, Limits, MAX_GROUP, Outcome, Watermark, WriteError, Writer,
     take_written,

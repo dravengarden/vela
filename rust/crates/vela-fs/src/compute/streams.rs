@@ -6,6 +6,7 @@ use super::columns::{self, Columnar};
 use super::{Reduce, Scope, bounds, from, has_filters, project_file, reasons, views, windows};
 use crate::blocks::Blocks;
 use crate::discovery::Opened;
+use crate::keys::Current;
 use crate::{FsError, SegmentMeta, layout};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -36,6 +37,7 @@ struct File {
     number: usize,
     path: PathBuf,
     meta: Option<SegmentMeta>,
+    current: Current,
     /// Which blocks can have matching records, if there are blocks.
     keep: Vec<bool>,
 }
@@ -47,6 +49,7 @@ impl File {
         Source {
             path: &self.path,
             meta: self.meta.as_ref(),
+            current: &self.current,
             keep: &self.keep,
             blocks,
         }
@@ -60,14 +63,15 @@ impl File {
         let stored = self.meta.as_ref().map_or(0, |meta| meta.compressed_bytes);
         let Some((blocks, columns)) = self
             .blocks()
-            .and_then(|blocks| Some((blocks, Columnar::new(blocks, p, what.spec)?)))
+            .and_then(|blocks| Some((blocks, Columnar::new(blocks, &self.current, p, what.spec)?)))
         else {
             return vec![(stored.saturating_mul(COMPRESSED_LINES), all)];
         };
         let mut units = Vec::new();
         let (mut start, mut weight) = (0, 0);
         for (number, block) in blocks.parts.iter().enumerate() {
-            if self.keep[number] && what.includes(p, block) {
+            let current = self.current.has_all(blocks, number);
+            if self.keep[number] && what.includes(p, block, current) {
                 weight += columns.weight(number, counts);
             }
             if weight >= UNIT {
@@ -88,15 +92,22 @@ impl File {
 pub(super) struct Source<'a> {
     pub(super) path: &'a Path,
     pub(super) meta: Option<&'a SegmentMeta>,
+    pub(super) current: &'a Current,
     keep: &'a [bool],
     blocks: Range<usize>,
 }
 impl<'a> Source<'a> {
     /// All blocks of a segment that `keep` has.
-    pub(super) fn new(path: &'a Path, meta: &'a SegmentMeta, keep: &'a [bool]) -> Self {
+    pub(super) fn new(
+        path: &'a Path,
+        meta: &'a SegmentMeta,
+        current: &'a Current,
+        keep: &'a [bool],
+    ) -> Self {
         Self {
             path,
             meta: Some(meta),
+            current,
             keep,
             blocks: 0..keep.len(),
         }
@@ -115,18 +126,25 @@ fn uses_counts(p: &PhysicalPlan, engine: &Engine<'_>) -> bool {
             .values()
             .all(|b| b.attr == "service" || b.attr == "level")
 }
-/// Push all records of those blocks whose counts suffice.
+/// Push all records of those blocks whose counts suffice. Some generations may
+/// not have only `current` ones.
 fn push_counts(
     segments: &[(PathBuf, SegmentMeta)],
+    current: &BTreeMap<u64, Current>,
     p: &PhysicalPlan,
     spec: &QuerySpec,
     engine: &mut Engine<'_>,
 ) {
     let (from_ms, to_ms) = bounds(spec);
     let mut slots = p.row();
-    for blocks in segments.iter().filter_map(|(_, m)| m.blocks.as_ref()) {
+    for (path, meta) in segments {
+        let Some(blocks) = &meta.blocks else { continue };
+        let current = views::generation(path).and_then(|n| current.get(&n));
         let mut counts = std::collections::BTreeMap::new();
-        for block in &blocks.parts {
+        for (number, block) in blocks.parts.iter().enumerate() {
+            if current.is_some_and(|current| !current.has_all(blocks, number)) {
+                continue;
+            }
             if let Some(windows) = windows(p, block, from_ms, to_ms).filter(|&w| w != 0) {
                 for &(service, level, n) in &block.counts {
                     let service = &blocks.services()[service as usize];
@@ -179,38 +197,21 @@ impl<'s> Stream<'s> {
     ) -> Result<Self, FsError> {
         dir.read_dir()?;
         let mut listing = layout::list_for_query(dir, Some(pace))?;
-        let store_files =
-            crate::scan::files_from_parts(listing.segments.clone(), listing.actives.clone());
-        let keys = crate::keys::resolve_for_files(&store_files, listing.unreadable, None, pace);
-        if !keys.is_unkeyed() {
-            // Keyed stream: bypass views and metadata-count shortcuts, and reduce only
-            // winning `(file_order, line)` records so superseded versions never count.
-            let mut damaged = BTreeSet::new();
-            let filters = has_filters(spec);
-            for (fidx, file) in store_files.iter().enumerate() {
-                if pace.expired() {
-                    break;
-                }
-                let intact = reduce_keyed_file(file, p, spec, filters, &keys, pace, engine);
-                if !intact && !pace.expired() {
-                    damaged.insert(fidx);
-                }
+        let segments = std::mem::take(&mut listing.segments);
+        let actives = std::mem::take(&mut listing.actives);
+        let mut files = crate::scan::files_from_parts(segments, actives);
+        let keys = crate::keys::resolve_for_files(dir, &mut files, listing.unreadable, None, pace);
+        let mut current = BTreeMap::new();
+        for file in files {
+            if !keys.is_unkeyed()
+                && let Some(n) = views::generation(&file.path)
+            {
+                current.insert(n, file.current);
             }
-            return Ok(Self {
-                segments: Vec::new(),
-                actives: Vec::new(),
-                what: Scope {
-                    spec,
-                    filters,
-                    counted: false,
-                },
-                unlisted: listing.unreadable,
-                damaged,
-                history: History {
-                    view: None,
-                    reasons: keys.reasons(),
-                },
-            });
+            match file.meta {
+                Some(meta) => listing.segments.push((file.path, meta)),
+                None => listing.actives.push(file.path),
+            }
         }
         // A condition on anything but service, level and time needs the records.
         let counted = uses_counts(p, engine)
@@ -218,9 +219,17 @@ impl<'s> Stream<'s> {
             && spec.code.is_none()
             && spec.field_equals.is_empty()
             && spec.filter.is_none();
-        let history = History::of(dir, &mut listing, p, pace, spec, engine, counted)?;
+        let history = if keys.is_unkeyed() {
+            History::of(dir, &mut listing, p, pace, spec, engine, counted)?
+        } else {
+            // A view has all records of its segments.
+            History {
+                view: None,
+                reasons: keys.reasons(),
+            }
+        };
         if counted {
-            push_counts(&listing.segments, p, spec, engine);
+            push_counts(&listing.segments, &current, p, spec, engine);
         }
         let what = Scope {
             spec,
@@ -229,11 +238,16 @@ impl<'s> Stream<'s> {
         };
         let mut damaged = BTreeSet::new();
         let mut segments = Vec::new();
+        let mut take = |path: &Path| {
+            let n = views::generation(path);
+            n.and_then(|n| current.remove(&n)).unwrap_or_default()
+        };
         for (number, (path, meta)) in listing.segments.into_iter().enumerate() {
             if pace.expired() {
                 break;
             }
             let mut keep = Vec::new();
+            let current = take(&path);
             if let Some(blocks) = &meta.blocks {
                 if what.filters {
                     let mut broken = false;
@@ -244,8 +258,10 @@ impl<'s> Stream<'s> {
                 } else {
                     keep = vec![true; blocks.parts.len()];
                 }
-                let mut parts = blocks.parts.iter().zip(&keep);
-                if !parts.any(|(block, keep)| *keep && what.includes(p, block)) {
+                let mut parts = blocks.parts.iter().zip(&keep).enumerate();
+                if !parts.any(|(number, (block, keep))| {
+                    *keep && what.includes(p, block, current.has_all(blocks, number))
+                }) {
                     continue;
                 }
             } else if what.filters && !meta.matches_query(spec) && meta.is_trusted_for(&path) {
@@ -255,11 +271,13 @@ impl<'s> Stream<'s> {
                 number,
                 path,
                 meta: Some(meta),
+                current,
                 keep,
             });
         }
-        let active = |(number, path)| File {
+        let active = |(number, path): (usize, PathBuf)| File {
             number,
+            current: take(&path),
             path,
             meta: None,
             keep: vec![],
@@ -323,150 +341,6 @@ impl History {
     }
 }
 
-/// Reduce a single file of a keyed stream (`vela.key` present), admitting only winning
-/// `(file.order, line_no)` records before projecting into `engine`.
-fn reduce_keyed_file(
-    file: &crate::scan::StoreFile,
-    p: &PhysicalPlan,
-    spec: &QuerySpec,
-    filters: bool,
-    keys: &crate::keys::KeyResolution,
-    pace: &Pacer,
-    engine: &mut Engine<'_>,
-) -> bool {
-    struct KeyedState<'a> {
-        projection: super::project::Projection<'a>,
-        decoder: vela_core::LineDecoder,
-    }
-    impl<'a> KeyedState<'a> {
-        fn new(p: &'a PhysicalPlan) -> Self {
-            Self {
-                projection: super::project::Projection::new(p),
-                decoder: vela_core::LineDecoder::default(),
-            }
-        }
-        #[allow(clippy::too_many_arguments)]
-        fn line(
-            &mut self,
-            line: &str,
-            file_order: (u8, u64),
-            line_no: u64,
-            spec: &QuerySpec,
-            filters: bool,
-            keys: &crate::keys::KeyResolution,
-            engine: &mut Engine<'_>,
-        ) -> bool {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return true;
-            }
-            let Some(parsed) = vela_core::classify(trimmed) else {
-                return false;
-            };
-            let is_def = matches!(
-                parsed,
-                vela_core::Line::Definition(..)
-                    | vela_core::Line::Epoch(..)
-                    | vela_core::Line::UnknownKind
-            );
-            if is_def {
-                let _ = self.decoder.accept(parsed);
-                return self.projection.line(trimmed, &mut |_, _| {});
-            }
-            let key = match &parsed {
-                vela_core::Line::Record(rec) => {
-                    vela_core::extract_vela_key_map(&rec.attributes).map(str::to_owned)
-                }
-                vela_core::Line::Legacy(row) => {
-                    vela_core::extract_vela_key(&row.fields).map(str::to_owned)
-                }
-                _ => None,
-            };
-            let row = self.decoder.accept(parsed);
-            if !keys.admit(file_order, line_no, key.as_deref()) {
-                return true;
-            }
-            if filters
-                && let Some(row) = &row
-                && !spec.matches(row)
-            {
-                return true;
-            }
-            let (from_ms, to_ms) = super::bounds(spec);
-            self.projection.line(trimmed, &mut |t, slots| {
-                if (from_ms..=to_ms).contains(&t) {
-                    engine.push(t, slots);
-                }
-            })
-        }
-    }
-
-    let mut state = KeyedState::new(p);
-    if let Some(meta) = &file.meta {
-        if let Some(blocks) = &meta.blocks {
-            let Ok(mut reader) = blocks.reader() else {
-                return false;
-            };
-            let mut intact = true;
-            for (num, block) in blocks.parts.iter().enumerate() {
-                if !pace.batch(block.stored_bytes()) {
-                    return false;
-                }
-                let Ok(text) = reader.read(num) else {
-                    intact = false;
-                    continue;
-                };
-                if text.reset {
-                    state = KeyedState::new(p);
-                }
-                for def in text.definitions {
-                    intact &= state.line(def, file.order, 0, spec, filters, keys, engine);
-                }
-                for (at, line) in text.lines.lines().enumerate() {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if at % 256 == 255 && !pace.batch(0) {
-                        return false;
-                    }
-                    intact &= state.line(
-                        line,
-                        file.order,
-                        block.first_line + at as u64,
-                        spec,
-                        filters,
-                        keys,
-                        engine,
-                    );
-                }
-            }
-            return intact && state.decoder.unresolved() == 0;
-        }
-        let mut line_no: u64 = 0;
-        let ok = super::scan(&file.path, Some(meta), pace, |line| {
-            if line.trim().is_empty() {
-                return true;
-            }
-            let cur = line_no;
-            line_no += 1;
-            state.line(line, file.order, cur, spec, filters, keys, engine)
-        })
-        .unwrap_or(false);
-        return ok && state.decoder.unresolved() == 0;
-    }
-    let mut line_no: u64 = 0;
-    let ok = super::scan(&file.path, None, pace, |line| {
-        if line.trim().is_empty() {
-            return true;
-        }
-        let cur = line_no;
-        line_no += 1;
-        state.line(line, file.order, cur, spec, filters, keys, engine)
-    })
-    .unwrap_or(false);
-    ok && state.decoder.unresolved() == 0
-}
-
 /// Project an active file. Returns whether it was intact.
 fn project_active(
     file: &File,
@@ -495,6 +369,7 @@ fn project_active(
         keep: keep.map_or_else(Vec::new, |blocks| vec![true; blocks.parts.len()]),
         path,
         meta: Some(meta),
+        current: file.current.clone(),
     };
     project_file(&file.whole(), p, pace, what, push)
 }

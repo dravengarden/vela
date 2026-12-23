@@ -7,6 +7,7 @@ use super::{
     IgnoreCase, NO_SERVICE, Part, QuerySpec, Reader, SPAN, definitions, io, search, searchable,
 };
 use crate::col::file::Selection;
+use crate::keys::Current;
 use crate::{AggregateSpec, GroupKey, Observed};
 use std::sync::Arc;
 use vela_core::Row;
@@ -24,22 +25,28 @@ pub(crate) enum Projected {
 
 impl<T> Projection<'_, T> {
     /// Return a mask for a query, or visit the projected rows of an
-    /// aggregation in order. Fall back to lines for ambiguous mappings.
+    /// aggregation in order. Fall back to lines for ambiguous mappings. Only
+    /// `current` records match.
     pub(crate) fn read(
         &self,
         blocks: &Blocks,
+        current: &Current,
         reader: &mut Reader,
         number: usize,
         mut visit: impl FnMut(Option<T>),
     ) -> io::Result<Projected> {
         let footer = &blocks.columns;
         let (counted, parts) = &footer.blocks[number];
-        if !blocks.is_stable() || counted.records != parts.rows as u64 {
+        if !blocks.is_stable()
+            || counted.records != parts.rows as u64
+            || current.needs_keys() && !current.has_all(blocks, number)
+        {
             return Ok(Projected::Lines);
         }
         let Some(defs) = definitions(footer) else {
             return Ok(Projected::Lines);
         };
+        let hidden = current.hidden_rows(blocks, number, reader)?;
         let mut fields = BTreeSet::new();
         let spec = match *self {
             Self::Aggregate(agg, _) => {
@@ -82,6 +89,7 @@ impl<T> Projection<'_, T> {
             for row in rows {
                 keep[row as usize] = true;
             }
+            hide(&mut keep, &hidden);
             return Ok(Projected::Selected(Selection {
                 keep,
                 columns: block.columns,
@@ -157,13 +165,21 @@ impl<T> Projection<'_, T> {
         let mut keep = Vec::new();
         if let Some(tests) = tests {
             keep = block.test_fields(footer, spec, tests)?;
+            hide(&mut keep, &hidden);
             if let Self::Aggregate(agg, wrap) = self {
                 block.aggregate_cells(footer, agg, &keep, |seen| visit(seen.map(wrap)))?;
             }
         } else {
-            block.project_rows(footer, defs, &fields, |row| match self {
-                Self::Aggregate(agg, wrap) => visit(agg.observed(&row).map(wrap)),
-                Self::Query(_) => keep.push(spec.matches(&row)),
+            let mut hidden = hidden.iter().copied().peekable();
+            block.project_rows(footer, defs, &fields, |at, row| {
+                let is_current = hidden.next_if_eq(&at).is_none();
+                match self {
+                    Self::Aggregate(agg, wrap) => {
+                        let seen = agg.observed(&row).filter(|_| is_current);
+                        visit(seen.map(wrap));
+                    }
+                    Self::Query(_) => keep.push(is_current && spec.matches(&row)),
+                }
             })?;
         }
         Ok(match self {
@@ -173,6 +189,12 @@ impl<T> Projection<'_, T> {
                 columns: block.columns,
             }),
         })
+    }
+}
+
+fn hide(keep: &mut [bool], rows: &[u32]) {
+    for &row in rows {
+        keep[row as usize] = false;
     }
 }
 
@@ -295,7 +317,7 @@ impl Block {
         footer: &Footer,
         defs: &Definitions,
         fields: &BTreeSet<&str>,
-        mut visit: impl FnMut(Row),
+        mut visit: impl FnMut(u32, Row),
     ) -> io::Result<()> {
         let attrs: Vec<_> = fields
             .iter()
@@ -365,7 +387,7 @@ impl Block {
             if let Some(id) = string(&span)? {
                 row.fields.insert("span_id".into(), id.into());
             }
-            visit(row);
+            visit(at as u32, row);
         }
         Ok(())
     }

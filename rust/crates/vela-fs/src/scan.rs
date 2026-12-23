@@ -3,6 +3,7 @@
 
 use crate::blocks::{Block, BlockReader, Blocks};
 use crate::compute::columns::rows::{Projected, Projection};
+use crate::keys::Current;
 use crate::prefilter::{FilePrefilter, LinePrefilter};
 use crate::{MetaTrust, SegmentMeta, compute, layout};
 use std::collections::BTreeSet;
@@ -28,11 +29,14 @@ const PART_BYTES: usize = 256 * 1024;
 const UNIT_MEMORY: usize = 4 * 1024 * 1024;
 
 /// One readable store file.
+#[derive(Debug)]
 pub(crate) struct StoreFile {
     pub(crate) path: PathBuf,
     pub(crate) order: (u8, u64),
     /// Not for an active file.
     pub(crate) meta: Option<SegmentMeta>,
+    /// See [`crate::keys::resolve_for_files`].
+    pub(crate) current: Current,
 }
 
 /// Segments oldest first, then active files.
@@ -59,11 +63,13 @@ pub(crate) fn files_from_parts(
         order: order(&path, meta.max_ts_ms),
         path,
         meta: Some(meta),
+        current: Current::default(),
     });
     let actives = actives.into_iter().map(|path| StoreFile {
         order: order(&path, u64::MAX),
         path,
         meta: None,
+        current: Current::default(),
     });
     segments.chain(actives).collect()
 }
@@ -81,7 +87,13 @@ pub(crate) trait Visit<T> {
     /// The blocks of a segment to read, in that order. Those that are left out
     /// can be accounted for here.
     /// Sets `damaged` when something that would exclude blocks is not intact.
-    fn select(&mut self, blocks: &Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize>;
+    fn select(
+        &mut self,
+        blocks: &Blocks,
+        current: &Current,
+        pace: &Pacer,
+        damaged: &mut bool,
+    ) -> Vec<usize>;
     /// Is a selected block still needed? Once it is not, it must stay so.
     fn wants(&mut self, _: &Block) -> bool {
         true
@@ -92,7 +104,7 @@ pub(crate) trait Visit<T> {
     }
     /// This many records were left out without being picked.
     fn passed(&mut self, _records: u64) {}
-    /// A picked record, the order of its file, and its line there.
+    /// A picked record that is current, the order of its file, and its line there.
     fn accept(&mut self, order: (u8, u64), line: u64, item: T) -> ControlFlow<()>;
 }
 
@@ -129,7 +141,10 @@ struct Part {
 struct Found<'a, T> {
     file: usize,
     block: Option<&'a Block>,
-    picked: Vec<(u64, T)>,
+    /// The line of each, and whether it has a key if that matters.
+    picked: Vec<(u64, bool, T)>,
+    /// Only current records were picked.
+    settled: bool,
     /// Records that were not picked.
     passed: u64,
     /// Lines, unless it is a block.
@@ -145,6 +160,7 @@ impl<T> Found<'_, T> {
             file,
             block: None,
             picked: Vec::new(),
+            settled: false,
             passed: 0,
             lines: 0,
             damaged: false,
@@ -233,6 +249,7 @@ impl<'a> Open<'a> {
         &mut self,
         blocks: &'a Blocks,
         number: usize,
+        current: &Current,
         projection: Option<&Projection<'_, T>>,
         pick: &impl Fn(Row) -> Option<T>,
         found: &mut Found<'a, T>,
@@ -249,9 +266,10 @@ impl<'a> Open<'a> {
         {
             let mut picked = Vec::new();
             let mut passed = 0;
-            let keep = projection.read(blocks, &mut reader.columns, number, |item| {
+            let columns = &mut reader.columns;
+            let keep = projection.read(blocks, current, columns, number, |item| {
                 if let Some(item) = item {
-                    picked.push((0, item));
+                    picked.push((0, false, item));
                 } else {
                     passed += 1;
                 }
@@ -259,6 +277,7 @@ impl<'a> Open<'a> {
             match keep {
                 Projected::Aggregated => {
                     found.picked = picked;
+                    found.settled = true;
                     found.passed = passed;
                     return Ok(());
                 }
@@ -290,7 +309,10 @@ impl<'a> Open<'a> {
             records += u64::from(item.is_some()) + found.passed - passed;
             if let Some(item) = item {
                 let at = text.numbers.as_ref().map_or(at, |all| all[at] as usize);
-                found.picked.push((block.first_line + at as u64, item));
+                let keyed = current.needs_keys() && crate::keys::has_key(line);
+                found
+                    .picked
+                    .push((block.first_line + at as u64, keyed, item));
             }
         }
         if text.numbers.is_some() {
@@ -299,7 +321,13 @@ impl<'a> Open<'a> {
         Ok(())
     }
 
-    fn part<T>(&mut self, part: &Part, pick: &impl Fn(Row) -> Option<T>, found: &mut Found<'a, T>) {
+    fn part<T>(
+        &mut self,
+        part: &Part,
+        current: &Current,
+        pick: &impl Fn(Row) -> Option<T>,
+        found: &mut Found<'a, T>,
+    ) {
         // A thread gets the parts of a file in order.
         for line in &part.before[self.defined.min(part.before.len())..] {
             self.decoding.define(line);
@@ -321,7 +349,8 @@ impl<'a> Open<'a> {
             if none && self.decoding.decoder.is_plain_record(line) {
                 found.passed += 1;
             } else if let Some(item) = self.decoding.line(line, false, pick, found) {
-                found.picked.push((found.lines, item));
+                let keyed = current.needs_keys() && crate::keys::has_key(line);
+                found.picked.push((found.lines, keyed, item));
             }
             found.lines += 1;
         }
@@ -500,16 +529,19 @@ pub(crate) fn projected<T: Send, V: Visit<T>>(
                 _ => open.insert(Open::new(file, prefilter)),
             };
             let mut found = Found::new(file);
+            let current = &files[file].current;
             match unit {
                 Unit::Block(blocks, number) => {
                     found.block = Some(&blocks.parts[number]);
-                    if let Err(err) = open.block(blocks, number, projection, &pick, &mut found) {
+                    if let Err(err) =
+                        open.block(blocks, number, current, projection, &pick, &mut found)
+                    {
                         // Otherwise retention removed it after it was listed.
                         found.damaged |= err.kind() != io::ErrorKind::NotFound;
                     }
                 }
                 Unit::Part(part) => {
-                    open.part(&part, &pick, &mut found);
+                    open.part(&part, current, &pick, &mut found);
                     found.spare = part.text;
                 }
             }
@@ -569,9 +601,11 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             self.spare.push(found.spare);
         }
         self.visitor.passed(found.passed);
-        let order = self.files[found.file].order;
-        for (line, item) in found.picked {
-            self.visitor.accept(order, base + line, item)?;
+        let StoreFile { order, current, .. } = &self.files[found.file];
+        for (line, keyed, item) in found.picked {
+            if found.settled || current.has(base + line, || keyed) {
+                self.visitor.accept(*order, base + line, item)?;
+            }
         }
         ControlFlow::Continue(())
     }
@@ -590,7 +624,8 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             return self.segment(number, meta);
         };
         let mut damaged = false;
-        let selected = self.visitor.select(blocks, self.pace, &mut damaged);
+        let selected =
+            (self.visitor).select(blocks, &files[number].current, self.pace, &mut damaged);
         if damaged {
             self.damaged.insert(number);
         }
@@ -707,7 +742,7 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
         V: Visit<T>,
         P: Fn(Row) -> Option<T>,
     {
-        let order = self.files[number].order;
+        let StoreFile { order, current, .. } = &self.files[number];
         let mut decoding = Decoding::new(self.prefilter.filter(|_| trusted.is_some()));
         if let (Some(filter), Some(meta)) = (&mut decoding.filter, trusted) {
             filter.enter((meta.min_ts_ms, meta.max_ts_ms));
@@ -717,8 +752,10 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             let item = decoding.line(line, true, self.pick, &mut found);
             self.visitor.passed(std::mem::replace(&mut found.passed, 0));
             found.lines += 1;
+            let number = found.lines - 1;
+            let item = item.filter(|_| current.has_line(number, line));
             item.map_or(ControlFlow::Continue(()), |item| {
-                self.visitor.accept(order, found.lines - 1, item)
+                self.visitor.accept(*order, number, item)
             })
         });
         let (intact, flow) = read.unwrap_or_else(|err| {

@@ -5,7 +5,8 @@ use super::times::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
-use vela_compute::{Budget, Pacer};
+use vela_compute::Pacer;
+use vela_fs::compute::Pinned;
 
 /// Stored text that is worth a unit of its own.
 const UNIT_BYTES: u64 = if cfg!(test) { 32 << 10 } else { 8 << 20 };
@@ -13,7 +14,7 @@ const UNIT_BYTES: u64 = if cfg!(test) { 32 << 10 } else { 8 << 20 };
 const PER_THREAD: usize = 4;
 
 /// A part of one stream that is read on its own.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) struct Unit {
     pub(super) dir: PathBuf,
     pub(super) range: Range,
@@ -22,19 +23,23 @@ pub(super) struct Unit {
     /// The stream had no `vela.key` when it was split. Units look at the store
     /// one after the other, and could disagree on the latest record of a key.
     pub(super) unkeyed: bool,
+    /// So those of a stream with keys share what they look at.
+    pub(super) pinned: Option<Arc<Pinned>>,
 }
 
 /// The units of these streams, for `threads` that each take every so many.
-pub(super) fn split(dirs: &[PathBuf], range: Range, threads: usize) -> Vec<Unit> {
+pub(super) fn split(dirs: &[PathBuf], range: Range, threads: usize, pace: &Pacer) -> Vec<Unit> {
     let mut whole = Vec::new();
     let mut parts = Vec::new();
     for dir in dirs {
-        let starts = starts(dir, range, threads * PER_THREAD).unwrap_or_default();
+        let found = starts(dir, range, threads * PER_THREAD, pace);
+        let (starts, pinned) = found.unwrap_or_default();
         let unit = |from, to, required| Unit {
             dir: dir.clone(),
             range: Range { from, to },
             required,
-            unkeyed: !starts.is_empty(),
+            unkeyed: !starts.is_empty() && pinned.is_none(),
+            pinned: pinned.clone(),
         };
         if starts.is_empty() {
             whole.push(unit(range.from, range.to, true));
@@ -57,8 +62,13 @@ pub(super) fn split(dirs: &[PathBuf], range: Range, threads: usize) -> Vec<Unit>
 }
 
 /// The times at which to split a stream into at most `most` units of about the
-/// same size. Nothing if it is not worth it or could change the answer.
-fn starts(dir: &Path, range: Range, most: usize) -> Option<Vec<u64>> {
+/// same size, and what they share. Nothing if it is not worth it.
+fn starts(
+    dir: &Path,
+    range: Range,
+    most: usize,
+    pace: &Pacer,
+) -> Option<(Vec<u64>, Option<Arc<Pinned>>)> {
     const POINTS: u64 = 8;
     if most <= 1 {
         return None;
@@ -81,9 +91,10 @@ fn starts(dir: &Path, range: Range, most: usize) -> Option<Vec<u64>> {
     }
     let sealed: u64 = points.iter().map(|point| point.1).sum();
     let units = (sealed / UNIT_BYTES.max(4 * active)).min(most as u64);
-    if units <= 1 || !is_unkeyed(dir) {
+    if units <= 1 {
         return None;
     }
+    let pinned = Pinned::open(dir, pace).ok()?;
     points.sort_unstable();
     let mut starts = Vec::new();
     let mut before = 0;
@@ -94,22 +105,8 @@ fn starts(dir: &Path, range: Range, most: usize) -> Option<Vec<u64>> {
         }
         before += bytes;
     }
-    Some(starts)
-}
-
-/// Whether no record of the stream has a `vela.key`. Gives up soon, as finding
-/// the latest record of each key means to read all of them.
-fn is_unkeyed(dir: &Path) -> bool {
-    let budget = Budget {
-        profile: "interactive".into(),
-        max_threads: 1,
-        max_cpu_ratio: 1.,
-        max_read_bytes_per_sec: 0,
-        max_memory_bytes: 1 << 16,
-        max_wall_ms: Some(200),
-    };
-    let keys = vela_fs::keys::resolve_stream_keys(dir, None, &Pacer::new(budget, true));
-    keys.is_ok_and(|keys| keys.is_unkeyed())
+    let pinned = (!pinned.is_unkeyed()).then(|| Arc::new(pinned));
+    Some((starts, pinned))
 }
 
 /// Bounds the threads that read at the same time, over all scans of a query.

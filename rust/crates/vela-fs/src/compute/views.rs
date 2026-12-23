@@ -945,7 +945,8 @@ fn build(view: &View, path: &Path, meta: &SegmentMeta) -> Option<(u64, u64, Rows
         counted: false,
     };
     let keep = vec![true; meta.blocks.as_ref().map_or(0, |b| b.parts.len())];
-    let source = Source::new(path, meta, &keep);
+    let all = crate::keys::Current::default();
+    let source = Source::new(path, meta, &all, &keep);
     let mut rows = Rows::default();
     let (mut min_ms, mut max_ms) = (u64::MAX, 0);
     let intact = project_file(

@@ -231,8 +231,34 @@ timestamp. Streams without `vela.key` take an O(1) negative check via `VLC1`
 segment footers and bounded raw active-file scans so zero deduplication
 overhead is added to ordinary streams.
 
+The cost of a query follows what it reads, the keys of the active file and the number
+of superseded records, not the number of keys in the stream. For this, the owner keeps
+in `keys/`, for the sealed segments, which records a later one replaces and where the
+last record of each key is. It extends these files after each seal, with bounded
+memory, and never rewrites all of them for one seal. They are derived data:
+
+- They name the exact segments that they cover. Where they are missing, stale, damaged or
+  of another version, readers read all keys instead, or report `partial` coverage.
+- A key that is found by a part of its hash is compared as a whole.
+- For a time `as_of`, a record that only a later received one replaces is current.
+- An unreadable segment can replace any older record. No older record with a key is
+  shown then, and coverage is `partial`. If its index does not fit, none of its own
+  records is shown either, as the damage can be in the name of a field.
+- A crash between any two writes leaves files that readers can use, and the next
+  owner goes on from there. Readers never write.
+
+A stream with keys that is not kept loses its generations in their order, so that an
+older record never comes back.
+
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::kept_stream_never_evicts_and_refuses_when_full`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::vela_key_latest_wins_across_all_readers_and_segments`
+- Verified-by: `test:rust/crates/vela-query/src/keys.rs::every_reader_finds_the_current_records`
+- Verified-by: `test:rust/crates/vela-fs/src/keys/tests.rs::every_interrupted_write_leaves_what_readers_can_use`
+- Verified-by: `test:rust/crates/vela-fs/src/keys/tests.rs::readers_use_the_files_of_the_owner_only_if_they_fit`
+- Verified-by: `test:rust/crates/vela-fs/src/keys/tests.rs::readers_agree_while_the_owner_writes`
+- Verified-by: `test:rust/crates/vela-fs/src/keys/tests.rs::keys_with_the_same_prefix_are_told_apart`
+- Verified-by: `test:rust/crates/vela-fs/src/keys/tests.rs::any_damage_of_a_file_is_noticed`
+- Verified-by: `test:rust/crates/vela-fs/src/keys/tests.rs::a_damaged_name_does_not_make_an_old_record_current`
 - Verified-by: `test:rust/crates/vela-core/src/diagnostics/budget.rs::vela_key_survives_diagnostic_attribute_budget_eviction`
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::kept_stream_config_validation_and_downgrade_refused`
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::kept_stream_never_falls_back_to_other_and_refuses_when_budget_full`

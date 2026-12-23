@@ -29,6 +29,7 @@ vela query --json --level error --file /var/lib/myapp/logs/seg-00000000000000000
   active-<n>.jsonl                  # current or not-yet-compressed file (plain NDJSON)
   seg-<n>.col                       # finished file in columns, with checksums, immutable
   seg-<n>.idx.json                  # index; its presence marks the segment complete
+  keys/                             # which records with a vela.key a later one replaces
 ```
 
 `<n>` is a 20-digit, zero-padded, increasing file number. Only the owner
@@ -139,6 +140,40 @@ What is kept of the records after they are gone: `view.json` with the definition
 one `<first>-<last>-<min>-<max>.view` per range of generations, and `<n>.none` for
 generations without one. [Views](../specs/domains/views.md) specifies them.
 
+### Superseded records (`keys/`)
+
+For streams with a [`vela.key`](#reading), what the owner knows of the keys in its
+sealed segments. It can always be made again from them, and is never needed for a
+right answer. `keys.json` names the files that count, oldest first, and the number
+of the next one:
+
+```json
+{"version":1,"next":4,"files":["00000000000000000000.run","00000000000000000003.run"]}
+```
+
+A `.run` file covers some generations, all after those of the file before it. Its
+parts follow each other. Numbers are little-endian, or LEB128 where it says varint;
+checksums are CRC32C.
+
+| Part | Contents |
+| --- | --- |
+| Keys | The first 40 bits of the SHA-256 of each key, sorted, in pages of 1024: the difference from the first one of the page, in as many bits as the page needs |
+| Places | For each key, the last record that has it: the number of lines of the covered generations before it, in as few bytes as all of them need |
+| Superseded | Each record that a record in these generations replaces, by generation and line. Varints: the generation as a difference; the line, as a difference within a generation; the generation of the later record and the time it was received as zigzag differences |
+| Head | Varints and bytes: the covered generations (number as a difference, 16 bytes that identify the segment, lines, `1` if it is damaged); the least and the largest receive time and the last one after which the clock went back; the number of keys; for each page its first key as a difference, the bits, and checksums of keys and places; the number and the checksum of the superseded records |
+| Trailer | 24 bytes: position, length and checksum of the head, checksum of the 16 bytes before, `VLK1` |
+
+The 16 bytes are the start of the SHA-256 of `footer_sha256` in the index. A file
+counts only while each segment that it covers is the one that it was made from. A
+key that is found by its 40 bits is compared with the key in the segment.
+
+After each seal the owner covers the new segments with one file, and merges files
+of similar size, so that a key is written again a few times and not at each seal.
+A file is written, synced and renamed before `keys.json` names it, and removed after
+that no longer does. `vela serve` also covers what is there already, in the
+background; `vela maintain` does it for a stream that nobody writes. A segment with more
+than 1,048,576 records, and all after it, is not covered.
+
 ### `pruned.json`
 
 Records the newest effective time (ms) that retention has removed. A query
@@ -162,7 +197,8 @@ or metric interval whose window starts at or before it is reported as
    line), `fsync`, rename; write `seg-<n>.idx.json.tmp`, `fsync`, rename
    (this completes the segment); delete `active-<n>.jsonl`; `fsync` the
    directory.
-5. **Retain.** Delete the oldest segments (index first, then data) whose
+5. **Find superseded records.** Cover the segment in `keys/` if it has a `vela.key`.
+6. **Retain.** Delete the oldest segments (index first, then data) whose
    newest effective time is older than `retain_seconds`, or while the stream
    exceeds `max_bytes`. If compression fell behind, finished raw files are
    deleted too, oldest first; the newest active file is always kept.
@@ -196,6 +232,14 @@ same key across all readers (`query`, `agg`, `records`, `plan`, `replay`, and
 `sql`), even when a correction carries an earlier event timestamp. Streams that
 never write `vela.key` take a zero-overhead fast path via segment footer and
 active-file byte checks.
+
+Readers take from [`keys/`](#superseded-records-keys) which lines of sealed segments
+to leave out, and look up the keys of the active file and of segments that are not
+covered yet. So a query costs what it reads and the number of superseded records, not
+the number of keys. Where `keys/` is missing, damaged, of another version or of other
+segments, and for a time (`as_of`) before the clock of the writer went back, they read
+all keys instead. If that takes more than a quarter of the memory limit, the result is
+`partial` and has no records with a key.
 
 ## Metrics directories
 

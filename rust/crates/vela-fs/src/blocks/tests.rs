@@ -657,7 +657,13 @@ fn a_block_index_is_used_only_with_a_trusted_segment_index() {
 #[derive(Default)]
 struct Late(std::collections::HashSet<*const Block>);
 impl crate::scan::Visit<()> for Late {
-    fn select(&mut self, blocks: &Blocks, _: &vela_compute::Pacer, _: &mut bool) -> Vec<usize> {
+    fn select(
+        &mut self,
+        blocks: &Blocks,
+        _: &crate::keys::Current,
+        _: &vela_compute::Pacer,
+        _: &mut bool,
+    ) -> Vec<usize> {
         (0..blocks.parts.len()).rev().collect()
     }
     fn wants(&mut self, block: &Block) -> bool {

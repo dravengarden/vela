@@ -98,7 +98,7 @@ impl StreamScan {
         } else {
             threads.max(1)
         };
-        let units = split(&dirs, pushed.range(), threads);
+        let units = split(&dirs, pushed.range(), threads, &state.pace);
         let partitions = threads.min(units.len()).max(1);
         let properties = PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -503,13 +503,16 @@ impl Reader {
             reader: self,
             result,
         };
-        let read = vela_fs::compute::visit_committed_rows(
-            &unit.dir,
-            from_ms,
-            &spec,
-            &state.pace,
-            &mut visit,
-        );
+        let read = match &unit.pinned {
+            Some(pinned) => pinned.visit(from_ms, &spec, &state.pace, &mut visit),
+            None => vela_fs::compute::visit_committed_rows(
+                &unit.dir,
+                from_ms,
+                &spec,
+                &state.pace,
+                &mut visit,
+            ),
+        };
         self.pushed = query;
         read
     }

@@ -12,6 +12,7 @@ use super::{
     layout, pruned_watermark_checked,
     scan::{MAX_OFFLINE_LINE_BYTES, read_bounded_line},
 };
+use crate::keys::Current;
 pub use catalog::{Catalog, CatalogBuilder};
 pub use columns::select::{Member, Rows};
 pub use columns::{Cells, Decoded};
@@ -66,22 +67,13 @@ fn decode_file(
     wanted: impl Fn(usize, &Block) -> bool,
     visit: impl FnMut(Row, Option<String>, u64),
 ) -> bool {
-    decode_file_keyed(
-        path,
-        meta,
-        (2, 0),
-        &crate::keys::KeyResolution::Unkeyed,
-        pace,
-        wanted,
-        visit,
-    )
+    decode_file_keyed(path, meta, &Current::default(), pace, wanted, visit)
 }
 
 fn decode_file_keyed(
     path: &Path,
     meta: Option<&super::SegmentMeta>,
-    file_order: (u8, u64),
-    keys: &crate::keys::KeyResolution,
+    current: &Current,
     pace: &Pacer,
     wanted: impl Fn(usize, &Block) -> bool,
     mut visit: impl FnMut(Row, Option<String>, u64),
@@ -94,23 +86,13 @@ fn decode_file_keyed(
         let Some(line) = vela_core::classify(s) else {
             return false;
         };
-        let (event, received, key) = match &line {
-            vela_core::Line::Record(r) => (
-                r.event_name.clone(),
-                r.received_unix_nano / 1_000_000,
-                vela_core::extract_vela_key_map(&r.attributes).map(str::to_owned),
-            ),
-            vela_core::Line::Legacy(r) => (
-                r.code.clone(),
-                0,
-                vela_core::extract_vela_key(&r.fields).map(str::to_owned),
-            ),
-            _ => (None, 0, None),
+        let (event, received) = match &line {
+            vela_core::Line::Record(r) => (r.event_name.clone(), r.received_unix_nano / 1_000_000),
+            vela_core::Line::Legacy(r) => (r.code.clone(), 0),
+            _ => (None, 0),
         };
         if let Some(row) = decoder.accept(line) {
-            if let Some(lno) = line_no
-                && !keys.admit(file_order, lno, key.as_deref())
-            {
+            if line_no.is_some_and(|line| !current.has_line(line, s)) {
                 return true;
             }
             let t = if received == 0 { row.ts_ms } else { received };
@@ -119,35 +101,24 @@ fn decode_file_keyed(
         true
     };
     let ok = if let Some(blocks) = meta.and_then(|meta| meta.blocks.as_ref()) {
-        scan_blocks_with_lines(blocks, pace, wanted, &mut read_at)
+        scan_blocks(blocks, pace, wanted, &mut read_at)
     } else {
-        let mut line_no = 0_u64;
-        scan(path, meta, pace, |s| {
-            let trimmed_empty = s.trim().is_empty();
-            let cur = if trimmed_empty {
-                None
-            } else {
-                let n = line_no;
-                line_no += 1;
-                Some(n)
-            };
-            read_at(cur, s)
-        })
-        .unwrap_or(false)
+        scan(path, meta, pace, numbered(&mut read_at)).unwrap_or(false)
     };
     ok && decoder.unresolved() == 0
 }
-/// Read those blocks that `wanted` accepts. Returns whether all are intact.
-fn scan_blocks(
-    blocks: &Blocks,
-    pace: &Pacer,
-    wanted: impl Fn(usize, &Block) -> bool,
-    mut visit: impl FnMut(&str) -> bool,
-) -> bool {
-    scan_blocks_with_lines(blocks, pace, wanted, |_, s| visit(s))
+/// Shows `read` the lines of a file with their numbers.
+fn numbered(mut read: impl FnMut(Option<u64>, &str) -> bool) -> impl FnMut(&str) -> bool {
+    let mut next = 0;
+    move |line| {
+        let number = next;
+        next += u64::from(!line.trim().is_empty());
+        read(Some(number), line)
+    }
 }
-
-fn scan_blocks_with_lines(
+/// Read those blocks that `wanted` accepts, with the number of each line unless
+/// it is a definition from before. Returns whether all are intact.
+fn scan_blocks(
     blocks: &Blocks,
     pace: &Pacer,
     wanted: impl Fn(usize, &Block) -> bool,
@@ -378,10 +349,10 @@ pub fn filtered_history(
     visit: impl FnMut(&Row, Option<&str>, u64),
 ) -> Result<Vec<String>, FsError> {
     dir.read_dir()?;
-    let mut listing = layout::list_for_query(dir, Some(pace))?;
+    let listing = layout::list_for_query(dir, Some(pace))?;
     Ok(matching_history(
         dir,
-        &mut listing,
+        listing,
         lower,
         pace,
         spec,
@@ -391,7 +362,7 @@ pub fn filtered_history(
 }
 fn matching_history(
     dir: &Path,
-    listing: &mut layout::Listing,
+    listing: layout::Listing,
     lower: u64,
     pace: &Pacer,
     spec: &QuerySpec,
@@ -399,20 +370,24 @@ fn matching_history(
     mut visit: impl FnMut(&Row, Option<&str>, u64),
 ) -> Vec<String> {
     let mut unreadable = listing.unreadable;
-    let store_files =
-        crate::scan::files_from_parts(listing.segments.clone(), listing.actives.clone());
-    let keys = crate::keys::resolve_for_files(&store_files, unreadable, None, pace);
-    let file_orders: std::collections::HashMap<std::path::PathBuf, (u8, u64)> =
-        store_files.into_iter().map(|f| (f.path, f.order)).collect();
-    let order_for = |p: &Path| file_orders.get(p).copied().unwrap_or((2, 0));
-
-    let mut selected = std::collections::HashMap::new();
-    listing.segments.retain(|(path, m)| {
+    let mut files = crate::scan::files(listing);
+    let keys = crate::keys::resolve_for_files(dir, &mut files, unreadable, None, pace);
+    // Which blocks of a segment to read. `None` is all of it.
+    let mut segments = Vec::new();
+    let mut actives = Vec::new();
+    for file in files {
         if pace.expired() {
-            return false;
+            break;
         }
-        let Some(blocks) = &m.blocks else {
-            return m.matches_query(spec) || !m.is_trusted_for(path);
+        let Some(meta) = &file.meta else {
+            actives.push(file);
+            continue;
+        };
+        let Some(blocks) = &meta.blocks else {
+            if meta.matches_query(spec) || !meta.is_trusted_for(&file.path) {
+                segments.push((file, None));
+            }
+            continue;
         };
         let mut damaged = false;
         let mut keep = blocks.select(spec, Some(pace), &mut damaged);
@@ -420,47 +395,40 @@ fn matching_history(
         for (keep, block) in keep.iter_mut().zip(&blocks.parts) {
             *keep = *keep && wanted(block);
         }
-        let any = keep.contains(&true);
-        if any {
-            selected.insert(path.clone(), keep);
+        if keep.contains(&true) {
+            segments.push((file, Some(keep)));
         }
-        any
-    });
-    let selected = &selected;
-    let keys_ref = &keys;
-    let wanted = |path: &Path, number: usize| selected.get(path).is_none_or(|keep| keep[number]);
+    }
+    let read = |(file, keep): &(crate::scan::StoreFile, Option<Vec<bool>>),
+                visit: &mut dyn FnMut(Row, Option<String>, u64)| {
+        let wanted = |number: usize, _: &Block| keep.as_ref().is_none_or(|keep| keep[number]);
+        let meta = file.meta.as_ref();
+        decode_file_keyed(&file.path, meta, &file.current, pace, wanted, visit)
+    };
+    let read = &read;
     let workers = pace
         .limits
         .max_threads
         .min((pace.limits.max_memory_bytes / (16 << 20)).max(1));
-    for chunk in listing.segments.chunks(workers) {
+    for chunk in segments.chunks(workers) {
         if pace.expired() {
             break;
         }
         std::thread::scope(|scope| {
             let mut tasks = vec![];
-            for (path, m) in &chunk[1..] {
+            for file in &chunk[1..] {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let ord = order_for(path);
                 let task = scope.spawn(move || {
                     let mut batch = Vec::new();
                     let mut size = 0;
-                    let ok = decode_file_keyed(
-                        path,
-                        Some(m),
-                        ord,
-                        keys_ref,
-                        pace,
-                        |n, _| wanted(path, n),
-                        |r, e, t| {
-                            size += 512 + crate::query::serialized_row_bytes(&r) * 4;
-                            batch.push((r, e, t));
-                            if size >= 131_072 {
-                                let _ = tx.send(std::mem::take(&mut batch));
-                                size = 0;
-                            }
-                        },
-                    );
+                    let ok = read(file, &mut |r, e, t| {
+                        size += 512 + crate::query::serialized_row_bytes(&r) * 4;
+                        batch.push((r, e, t));
+                        if size >= 131_072 {
+                            let _ = tx.send(std::mem::take(&mut batch));
+                            size = 0;
+                        }
+                    });
                     if !batch.is_empty() {
                         let _ = tx.send(batch);
                     }
@@ -468,17 +436,7 @@ fn matching_history(
                 });
                 tasks.push((rx, task));
             }
-            let (path, m) = &chunk[0];
-            let ord = order_for(path);
-            let ok = decode_file_keyed(
-                path,
-                Some(m),
-                ord,
-                keys_ref,
-                pace,
-                |n, _| wanted(path, n),
-                |r, e, t| visit(&r, e.as_deref(), t),
-            );
+            let ok = read(&chunk[0], &mut |r, e, t| visit(&r, e.as_deref(), t));
             unreadable += usize::from(!ok && !pace.expired());
             for (rx, task) in tasks {
                 for batch in rx {
@@ -492,20 +450,11 @@ fn matching_history(
             }
         });
     }
-    for path in &listing.actives {
+    for file in actives {
         if pace.expired() {
             break;
         }
-        let ord = order_for(path);
-        let ok = decode_file_keyed(
-            path,
-            None,
-            ord,
-            keys_ref,
-            pace,
-            |_, _| true,
-            |r, e, t| visit(&r, e.as_deref(), t),
-        );
+        let ok = read(&(file, None), &mut |r, e, t| visit(&r, e.as_deref(), t));
         unreadable += usize::from(!ok && !pace.expired());
     }
     let mut out = reasons(dir, unreadable, lower, None);
@@ -654,11 +603,12 @@ struct Scope<'a> {
     counted: bool,
 }
 impl Scope<'_> {
-    fn includes(self, p: &PhysicalPlan, block: &Block) -> bool {
+    /// Whether a block has to be read. `current` tells whether all its records are.
+    fn includes(self, p: &PhysicalPlan, block: &Block, current: bool) -> bool {
         let (from_ms, to_ms) = bounds(self.spec);
         block.within(from_ms, to_ms) != Some(false)
             && p.intersects(block.min_ts_ms, block.max_ts_ms)
-            && !(self.counted && windows(p, block, from_ms, to_ms).is_some())
+            && !(self.counted && current && windows(p, block, from_ms, to_ms).is_some())
     }
 }
 
@@ -756,7 +706,12 @@ fn project_file(
     what: Scope<'_>,
     push: &mut impl columns::Push,
 ) -> bool {
-    let streams::Source { path, meta, .. } = *from;
+    let streams::Source {
+        path,
+        meta,
+        current,
+        ..
+    } = *from;
     let spec = what.spec;
     if let Some(m) = meta
         && !what.filters
@@ -778,17 +733,22 @@ fn project_file(
     }
     let mut lines = ByLine::new(p, what);
     let Some(blocks) = meta.and_then(|m| m.blocks.as_ref()) else {
-        let read = |line: &str| lines.line(line, p, spec, push);
-        return scan(path, meta, pace, read).unwrap_or(false) && lines.finish();
+        let read = |number: Option<u64>, line: &str| {
+            number.is_some_and(|number| !current.has_line(number, line))
+                || lines.line(line, p, spec, push)
+        };
+        return scan(path, meta, pace, numbered(read)).unwrap_or(false) && lines.finish();
     };
     let mut wanted: Vec<bool> = blocks
         .parts
         .iter()
         .enumerate()
-        .map(|(number, block)| from.wants(number) && what.includes(p, block))
+        .map(|(number, block)| {
+            from.wants(number) && what.includes(p, block, current.has_all(blocks, number))
+        })
         .collect();
     let mut intact = true;
-    if let Some(mut columns) = columns::Columnar::new(blocks, p, spec) {
+    if let Some(mut columns) = columns::Columnar::new(blocks, current, p, spec) {
         // All blocks in their order, as it can matter. Once lines have to be
         // decoded, the rest is too.
         for (number, wanted) in wanted.iter_mut().enumerate() {
@@ -804,7 +764,10 @@ fn project_file(
             *wanted = false;
         }
     }
-    let read = |line: &str| lines.line(line, p, spec, push);
+    let read = |number: Option<u64>, line: &str| {
+        number.is_some_and(|number| !current.has_line(number, line))
+            || lines.line(line, p, spec, push)
+    };
     let all = !wanted.contains(&true) || scan_blocks(blocks, pace, |n, _| wanted[n], read);
     intact && all && lines.finish()
 }
@@ -993,104 +956,163 @@ fn visit_stream(
     pace: &Pacer,
     visit: &mut impl Visitor,
 ) -> Result<Vec<String>, FsError> {
-    use layout::StoreName;
-    let listing = match spec {
-        Some(_) => layout::list_for_query(dir, Some(pace))?,
-        None => layout::list_paced(dir, Some(pace))?,
-    };
-    let mut bad = listing.unreadable;
-    let mut files = crate::scan::files(listing);
-    let generation = |p: &Path| match layout::parse_store_name(p.file_name()?.to_str()?)? {
-        StoreName::Segment(n) | StoreName::Active(n) => Some(n),
-        StoreName::Index(_) => None,
-    };
-    files.sort_by_key(|f| (generation(&f.path), f.order));
-    let keys = if dedup_keys {
-        crate::keys::resolve_for_files(&files, bad, as_of_received_ns, pace)
-    } else {
-        crate::keys::KeyResolution::Unkeyed
-    };
-    let mut stopped = false;
-    for file in files {
-        if stopped || pace.expired() {
-            break;
-        }
-        let mut path = file.path;
-        let mut meta = file.meta;
-        let file_order = file.order;
-        let gen_num = generation(&path).unwrap_or(0);
-        if let Some(spec) = spec {
-            if meta.is_none()
-                && !path.exists()
-                && let Some((sealed, index)) = layout::sealed_since(&path, Some(pace))
-            {
-                (path, meta) = (sealed, Some(index));
+    let pinned = Pinned::list(dir, spec.is_some(), as_of_received_ns, dedup_keys, pace)?;
+    pinned.read(from, strict, spec, pace, visit)
+}
+
+/// The files of a stream and which of their records are current, for several
+/// scans that have to agree on it.
+#[derive(Debug)]
+pub struct Pinned {
+    dir: std::path::PathBuf,
+    /// Oldest first.
+    files: Vec<crate::scan::StoreFile>,
+    unreadable: usize,
+    keys: crate::keys::KeyResolution,
+}
+
+impl Pinned {
+    pub fn open(dir: &Path, pace: &Pacer) -> Result<Self, FsError> {
+        Self::list(dir, true, None, true, pace)
+    }
+    /// See [`crate::keys::KeyResolution::is_unkeyed`].
+    #[must_use]
+    pub fn is_unkeyed(&self) -> bool {
+        self.keys.is_unkeyed()
+    }
+    /// As [`visit_committed_rows`].
+    pub fn visit(
+        &self,
+        from: u64,
+        spec: &QuerySpec,
+        pace: &Pacer,
+        visit: &mut impl Visitor,
+    ) -> Result<Vec<String>, FsError> {
+        self.read(from, false, Some(spec), pace, visit)
+    }
+
+    fn list(
+        dir: &Path,
+        with_blocks: bool,
+        as_of_received_ns: Option<u64>,
+        dedup_keys: bool,
+        pace: &Pacer,
+    ) -> Result<Self, FsError> {
+        let listing = if with_blocks {
+            layout::list_for_query(dir, Some(pace))?
+        } else {
+            layout::list_paced(dir, Some(pace))?
+        };
+        let unreadable = listing.unreadable;
+        let mut files = crate::scan::files(listing);
+        files.sort_by_key(|file| (generation(&file.path), file.order));
+        let keys = if dedup_keys {
+            crate::keys::resolve_for_files(dir, &mut files, unreadable, as_of_received_ns, pace)
+        } else {
+            crate::keys::KeyResolution::default()
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            files,
+            unreadable,
+            keys,
+        })
+    }
+
+    fn read(
+        &self,
+        from: u64,
+        strict: bool,
+        spec: Option<&QuerySpec>,
+        pace: &Pacer,
+        visit: &mut impl Visitor,
+    ) -> Result<Vec<String>, FsError> {
+        let (dir, keys) = (&*self.dir, &self.keys);
+        let mut bad = self.unreadable;
+        let mut stopped = false;
+        for file in &self.files {
+            if stopped || pace.expired() {
+                break;
             }
-            if let Some(blocks) = meta.as_ref().and_then(|meta| meta.blocks.clone()) {
-                let mut damaged = false;
-                let keep = blocks.select(spec, Some(pace), &mut damaged);
-                bad += usize::from(damaged);
-                if !keep.contains(&true) {
-                    continue;
+            let mut path = file.path.clone();
+            let mut meta = file.meta.clone();
+            let current = &file.current;
+            let gen_num = generation(&path).unwrap_or(0);
+            if let Some(spec) = spec {
+                if meta.is_none()
+                    && !path.exists()
+                    && let Some((sealed, index)) = layout::sealed_since(&path, Some(pace))
+                {
+                    (path, meta) = (sealed, Some(index));
                 }
-                if let Some(records) = blocks.records_in_columns() {
-                    let wanted = Wanted {
-                        keep,
-                        records,
-                        test: crate::LinePrefilter::from_query(spec).rows,
-                    };
-                    let ok = visit_columns(
-                        &blocks,
-                        &wanted,
-                        gen_num,
-                        file_order,
-                        &keys,
-                        pace,
-                        &mut stopped,
-                        visit,
-                    );
-                    if !stopped {
-                        bad += usize::from(!ok && !pace.expired());
+                if let Some(blocks) = meta.as_ref().and_then(|meta| meta.blocks.clone()) {
+                    let mut damaged = false;
+                    let keep = blocks.select(spec, Some(pace), &mut damaged);
+                    bad += usize::from(damaged);
+                    if !keep.contains(&true) {
+                        continue;
                     }
+                    if let Some(records) = blocks.records_in_columns() {
+                        let wanted = Wanted {
+                            keep,
+                            records,
+                            test: crate::LinePrefilter::from_query(spec).rows,
+                        };
+                        let ok = visit_columns(
+                            &blocks,
+                            &wanted,
+                            gen_num,
+                            current,
+                            pace,
+                            &mut stopped,
+                            visit,
+                        );
+                        if !stopped {
+                            bad += usize::from(!ok && !pace.expired());
+                        }
+                        continue;
+                    }
+                    // All of it is read by its own index.
+                    meta = layout::read_index(dir, gen_num, Some(pace));
+                    if meta.is_none() {
+                        bad += 1;
+                        continue;
+                    }
+                } else if let Some(m) = &meta
+                    && m.is_trusted_for(&path)
+                    && !m.matches_query(spec)
+                {
                     continue;
                 }
-                // All of it is read by its own index.
-                meta = layout::read_index(dir, gen_num, Some(pace));
-                if meta.is_none() {
-                    bad += 1;
-                    continue;
-                }
-            } else if let Some(m) = &meta
-                && m.is_trusted_for(&path)
-                && !m.matches_query(spec)
-            {
-                continue;
+            }
+            let ok = visit_file_keyed(
+                &path,
+                meta.as_ref(),
+                gen_num,
+                current,
+                strict,
+                pace,
+                &mut stopped,
+                visit,
+            );
+            if stopped || pace.expired() {
+                break;
+            }
+            bad += usize::from(!ok?);
+        }
+        let mut reasons = reasons(dir, bad, from, None);
+        for reason in keys.reasons() {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
             }
         }
-        let ok = visit_file_keyed(
-            &path,
-            meta.as_ref(),
-            gen_num,
-            file_order,
-            &keys,
-            strict,
-            pace,
-            &mut stopped,
-            visit,
-        );
-        if stopped || pace.expired() {
-            break;
-        }
-        bad += usize::from(!ok?);
+        pace.report(&mut reasons);
+        Ok(reasons)
     }
-    let mut reasons = reasons(dir, bad, from, None);
-    for reason in keys.reasons() {
-        if !reasons.contains(&reason) {
-            reasons.push(reason);
-        }
-    }
-    pace.report(&mut reasons);
-    Ok(reasons)
+}
+
+fn generation(path: &Path) -> Option<u64> {
+    views::generation(path)
 }
 
 /// What to read of a columnar segment.
@@ -1108,8 +1130,7 @@ fn visit_columns(
     blocks: &Blocks,
     wanted: &Wanted,
     generation: u64,
-    file_order: (u8, u64),
-    keys: &crate::keys::KeyResolution,
+    current: &Current,
     pace: &Pacer,
     stopped: &mut bool,
     visit: &mut impl Visitor,
@@ -1135,13 +1156,9 @@ fn visit_columns(
             return false;
         }
         let mut selection = None;
-        // Without keys, no record can hide behind a later one.
-        if visit.takes_rows()
-            && wanted.keep[number]
-            && (keys.is_unkeyed()
-                || !(blocks.columns).block_may_contain_path(number, vela_core::VELA_KEY_ATTR))
-        {
-            let Ok(rows) = Rows::of(blocks, number, &mut reader.columns, &wanted.test, pace) else {
+        if visit.takes_rows() && wanted.keep[number] {
+            let (columns, test) = (&mut reader.columns, &wanted.test);
+            let Ok(rows) = Rows::of(blocks, number, current, columns, test, pace) else {
                 return false;
             };
             if let Some(mut rows) = rows {
@@ -1222,11 +1239,8 @@ fn visit_columns(
                     return false;
                 }
                 let line_no = block_first_line + at as u64;
-                if !keys.admit(
-                    file_order,
-                    line_no,
-                    vela_core::extract_vela_key_map(&record.attributes),
-                ) {
+                let keyed = || vela_core::extract_vela_key_map(&record.attributes).is_some();
+                if !current.has(line_no, keyed) {
                     continue;
                 }
                 if visit.record(&pos, &record, def).is_break() {
@@ -1253,8 +1267,7 @@ fn visit_file_keyed(
     path: &Path,
     meta: Option<&super::SegmentMeta>,
     generation: u64,
-    file_order: (u8, u64),
-    keys: &crate::keys::KeyResolution,
+    current: &Current,
     strict: bool,
     pace: &Pacer,
     stopped: &mut bool,
@@ -1310,11 +1323,8 @@ fn visit_file_keyed(
         if rec.res.is_some() && def.is_none() {
             return std::ops::ControlFlow::Continue(false);
         }
-        if !keys.admit(
-            file_order,
-            this_line,
-            vela_core::extract_vela_key_map(&rec.attributes),
-        ) {
+        let keyed = || vela_core::extract_vela_key_map(&rec.attributes).is_some();
+        if !current.has(this_line, keyed) {
             return std::ops::ControlFlow::Continue(true);
         }
         if visit.record(&pos, &rec, def).is_break() {

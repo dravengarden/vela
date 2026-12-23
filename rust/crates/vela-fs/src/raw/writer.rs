@@ -716,6 +716,13 @@ thread_local! {
     pub(super) static FAIL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     pub(super) static CRASH: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
+/// Ends what this thread does at the boundary with this number, or fails at one
+/// with this name.
+#[cfg(test)]
+pub(crate) fn interrupt(stop: usize, fail: &'static str) {
+    STOP.set(stop);
+    FAIL.set(fail);
+}
 #[cfg_attr(not(test), allow(clippy::unnecessary_wraps, unused_variables))]
 pub(crate) fn boundary(point: &str) -> io::Result<()> {
     #[cfg(test)]

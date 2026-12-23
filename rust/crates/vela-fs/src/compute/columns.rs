@@ -10,6 +10,7 @@ use crate::col::damaged;
 use crate::col::file::{Footer, Reader};
 use crate::col::shred::{self, Column, ColumnId, Got, Part, Places, SPAN, Value, Values};
 use crate::col::text::Texts;
+use crate::keys::Current;
 use crate::prefilter::IgnoreCase;
 use crate::raw::fold::{Map, State};
 use std::borrow::Cow;
@@ -101,6 +102,7 @@ fn alternatives(plan: &PhysicalPlan) -> Option<Vec<&str>> {
 /// What a plan and a query need of one segment.
 pub(super) struct Columnar<'a> {
     blocks: &'a Blocks,
+    current: &'a Current,
     footer: &'a Footer,
     plan: &'a PhysicalPlan,
     spec: &'a QuerySpec,
@@ -369,6 +371,7 @@ struct Block {
     first_ms: u64,
 }
 
+pub(crate) mod keys;
 pub(crate) mod rows;
 pub(crate) mod select;
 
@@ -721,11 +724,13 @@ impl<'a> Columnar<'a> {
     /// `None` if lines of this segment have to be decoded.
     pub(super) fn new(
         blocks: &'a Blocks,
+        current: &'a Current,
         plan: &'a PhysicalPlan,
         spec: &'a QuerySpec,
     ) -> Option<Self> {
         let footer = &*blocks.columns;
         if spec.filter.is_some()
+            || current.needs_keys()
             || !blocks.is_stable()
             || spec.code.is_some() && footer.attribute("legacy.code").is_some()
         {
@@ -795,6 +800,7 @@ impl<'a> Columnar<'a> {
             },
             definitions,
             blocks,
+            current,
             reader: None,
         })
     }
@@ -867,7 +873,7 @@ impl<'a> Columnar<'a> {
         (stored + chosen.len() * (COLUMN + parts.rows / 2)) as u64
     }
 
-    /// Give `push` the matching records of a block. `None` if its lines have to
+    /// Give `push` the matching current records of a block. `None` if its lines have to
     /// be decoded, before any record was given.
     pub(super) fn block(
         &mut self,
@@ -902,7 +908,9 @@ impl<'a> Columnar<'a> {
             Some(reader) => reader,
             None => self.blocks.open_columns()?,
         };
+        let hidden = self.current.hidden_rows(self.blocks, number, &mut reader)?;
         let columns = if let Some(wanted) = &self.alternatives
+            && hidden.is_empty()
             && let [Origin::Attribute(Some(name))] = self.origins.as_slice()
             && chosen.len() == 1
             && chosen.contains(&(Part::Attribute, *name))
@@ -970,6 +978,9 @@ impl<'a> Columnar<'a> {
             return Ok(None);
         }
         let mut rows = self.matching(&block, bounds)?;
+        if !hidden.is_empty() {
+            rows.retain(|row| hidden.binary_search(row).is_err());
+        }
         reader.add_bodies(footer, number, &rows, paid, &mut block.columns)?;
         self.reader = Some(reader);
         if let Some(needle) = &self.contains {

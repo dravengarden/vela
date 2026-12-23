@@ -6,6 +6,7 @@ use crate::blocks::Blocks;
 use crate::col::damaged;
 use crate::col::file::{Footer, Reader, RowTest, Selection};
 use crate::col::shred::{Column, ColumnId};
+use crate::keys::Current;
 use std::io;
 use vela_compute::Pacer;
 
@@ -69,18 +70,22 @@ pub struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    /// The rows that pass `test`. `None` if some records are not in columns, or
-    /// have no certain definition.
+    /// The `current` rows that pass `test`. `None` if some records are not in
+    /// columns, or have no certain definition.
     pub(crate) fn of(
         blocks: &'a Blocks,
         number: usize,
+        current: &Current,
         reader: &'a mut Reader,
         test: &RowTest,
         pace: &'a Pacer,
     ) -> io::Result<Option<Self>> {
         let footer = &*blocks.columns;
         let (counted, parts) = &footer.blocks[number];
-        if !blocks.is_stable() || counted.records != parts.rows as u64 {
+        if !blocks.is_stable()
+            || counted.records != parts.rows as u64
+            || current.needs_keys() && !current.has_all(blocks, number)
+        {
             return Ok(None);
         }
         let Some(definitions) = definitions(footer) else {
@@ -91,6 +96,10 @@ impl<'a> Rows<'a> {
         if test.applies(footer, number) {
             let keep = test.rows(reader, footer, number, &mut columns)?;
             rows.retain(|&row| keep[row as usize]);
+        }
+        let hidden = current.hidden_rows(blocks, number, reader)?;
+        if !hidden.is_empty() {
+            rows.retain(|row| hidden.binary_search(row).is_err());
         }
         Ok(Some(Self {
             footer,

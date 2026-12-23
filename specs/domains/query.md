@@ -160,8 +160,10 @@ empty and `complete`.
 
 Read the columns of sealed blocks where they tell the answer, and whole records
 elsewhere: active files, segments with lines or ids that change their definition,
-blocks with a `vela.key`, and statements that show all attributes. Both ways give the
-same rows with the same secrets left out. As in a plan, damage to a column that a
+blocks with a `vela.key` if damage or a limit leaves open which of their records are the
+latest, and statements that show all attributes. Both ways give the same rows with the
+same secrets left out. The parts of a scan of a stream with keys share one listing of its
+files, so that they agree on the latest records. As in a plan, damage to a column that a
 statement does not read does not make its answer partial.
 
 - Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::only_one_reading_statement_runs`
@@ -178,6 +180,7 @@ statement does not read does not make its answer partial.
 - Verified-by: `test:rust/crates/vela-sql/src/tests.rs::duplicate_column_rejected_in_objects_encoding_and_allowed_in_rows`
 - Verified-by: `test:rust/crates/vela-sql/src/tests.rs::spans_table_query_limit_truncation_and_inaccessible_dir_unavailable`
 - Verified-by: `test:rust/crates/vela-sql/src/streams/tests.rs::pushed_filters_give_the_same_rows`
+- Verified-by: `test:rust/crates/vela-sql/src/streams/tests.rs::the_parts_of_a_split_scan_agree_on_the_latest_records`
 - Verified-by: `test:rust/crates/vela-sql/src/streams/tests/paths.rs::plain_streams_are_the_same_by_columns`
 - Verified-by: `test:rust/crates/vela-sql/src/streams/tests/paths.rs::keyed_streams_are_the_same_by_columns`
 - Verified-by: `test:rust/crates/vela-sql/src/streams/tests/paths.rs::redefined_ids_are_the_same_by_columns`

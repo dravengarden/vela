@@ -1,6 +1,6 @@
 [package]
 name = "vela-observability-sql"
-description = "Read-only embedded SQLite virtual-table engine over local Vela streams and raw metrics"
+description = "Read-only embedded DataFusion SQL engine over local Vela streams and raw metrics"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -16,10 +16,14 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 regex = { workspace = true }
-rusqlite = { workspace = true }
+datafusion = { workspace = true }
+datafusion-functions-json = { workspace = true }
+futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true }
 vela-observability-compute = { workspace = true }
 vela-observability-core = { workspace = true }
 vela-observability-fs = { workspace = true }

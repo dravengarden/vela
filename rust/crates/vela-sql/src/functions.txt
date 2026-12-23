@@ -1,0 +1,31 @@
+
+-- Statistics: aggregates that return a JSON object; read it with ->>'estimate' (text)
+--   or json_get_float(x, 'estimate'), a nested field with ->'a'->>'mean'.
+-- One cluster (session or task) is one observation. `level` is optional (0.95) and a constant.
+-- A value is a number or a condition (`status = 'ok'`); is_b is a condition or 0/1.
+-- FILTER and GROUP BY work; over a window only from its start. DISTINCT and ORDER BY in the call are refused.
+--   mean_ci(value, cluster [, level])               mean of the cluster means, t interval
+--   ratio_ci(num, den, cluster [, level])           SUM(num)/SUM(den), interval robust to clusters
+--                                                   (den = 1 gives the mean of all rows)
+--   diff_ci(value, is_b, cluster [, level])         mean of B minus mean of A, Welch interval
+--   paired_diff_ci(value, is_b, pair [, level])     B minus A within each pair (e.g. task)
+--   cuminc_ci(step, ended, at, cluster [, level])   share of runs that ended in one way by step `at`;
+--                                                   ended: 1 this way, 2 another way, 0 still running
+-- Fields: estimate, lo, hi, se, df, level, clusters, n, unknown (NULL values),
+--   skipped (NULL cluster or arm), max_cluster_share. lo and hi are null with a `note`
+--   when the data cannot give an interval.
+--   path_diff(is_b, step, label)                    JSON array of [step_a, step_b, label]; a step
+--                                                   that only one of two paths has is null in the other
+--
+-- Counters and histograms: aggregates over the view `samples`, JSON objects too.
+--   SELECT date_bin(INTERVAL '5 minutes', to_timestamp_millis(ts_ms)) AS t,
+--          counter_rate(sample, before) ->> 'rate' AS per_second
+--   FROM samples WHERE name = 'http.requests' GROUP BY t ORDER BY t
+-- For a label: JOIN metric_series USING (series_id).
+-- They correct resets, take cumulative and delta series, and add up all series of a group.
+--   counter_rate(sample, before)            increase and rate (per second), each the sum over the series
+--   histogram_quantile(q, sample, before)   value, count, sum; q is a constant such as 0.95
+-- Fields besides: series, resets, and `notes` (absent if there is nothing to say): series left out,
+--   or not counted in full, such as those without a sample before the group. Null is no answer.
+-- Growth belongs to the bucket of the later sample. Nothing is extrapolated to the edges of a bucket:
+--   rate divides by the time from the sample before the group to its last one.

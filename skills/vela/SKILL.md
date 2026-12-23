@@ -120,24 +120,62 @@ and substring pruning. Expect full scans for short needles.
 vela agg --dir /var/lib/vela/logs/api --from 1h --group-by service --metric-field latency_ms --json
 ```
 
-### Ad-hoc cross-signal analysis with native read-only SQL (`vela sql`)
+### Ad-hoc cross-signal analysis with read-only SQL (`vela sql`)
 
-For joins across logs, spans, annotations (`gen_ai.evaluation.result`), and
-metrics, window functions, JSON extraction, or arbitrary multi-step aggregations,
-use embedded read-only SQLite virtual tables directly over local Vela stores:
+For joins across logs, spans, annotations (`gen_ai.evaluation.result`) and
+metrics, window functions, JSON or aggregations in several steps, use SQL
+directly over the local store. Read the schema first:
 
 ```bash
 vela sql --schema
-vela sql "SELECT service, COUNT(*) AS n FROM logs WHERE level IN ('error','critical') GROUP BY 1" \
+vela sql "SELECT service, count(*) AS n FROM logs WHERE level IN ('error', 'critical') GROUP BY 1" \
   --data-dir /var/lib/vela --from 1h --objects
-vela sql "SELECT name, AVG(score_value) FROM annotations GROUP BY name" \
+vela sql "SELECT name, avg(score_value) AS avg_score FROM annotations GROUP BY name" \
   --data-dir /var/lib/vela --objects
 ```
 
+The dialect is Apache DataFusion 56 SQL: write what you know of it, such as `date_bin`,
+`approx_percentile_cont`, `QUALIFY`, `GROUP BY ALL`, `EXPLAIN ANALYZE`, `SHOW TABLES` and
+`DESCRIBE logs`.
+
+- `ts_ms` is a number: `to_timestamp_millis(ts_ms) > now() - INTERVAL '1 hour'`.
+
+- JSON columns are text. `attributes ->> 'task.id'` reads the key `task.id`; dots
+  belong to the key. Use `->` only for a further step: `a -> 'x' ->> 'y'`.
+- `->>` gives text. Cast before you compute: `(attributes ->> 'attempt')::BIGINT`.
+- Put `->>` in parentheses next to `||`. Without them the query is refused.
+- `unnest(json_get_array(attributes, 'tags'))` gives a row for each element;
+  `json_as_text(element)` removes the quotes of text.
+- `body ~ 'regex'`, `~*` without case. `7 / 2` is `3`; write `7 / 2.0`.
+- Text is in single quotes, names in double quotes. Name computed columns with `AS`.
+- For counters and histograms use the view `samples`:
+  `counter_rate(sample, before) ->> 'rate'` and
+  `histogram_quantile(0.95, sample, before) ->> 'value'`, with `GROUP BY`. They handle
+  resets; do not subtract values yourself. Read `notes` in the result.
+- A clause that the engine would ignore, such as `TABLESAMPLE`, is refused. The message
+  names what to write instead.
+
+To compare runs of an agent or a job, start from the views `trials` (root spans
+with `task.id` or `variant`), `steps` (what happened in a trace, numbered) and
+`annotations` (judgements). `mean_ci`, `ratio_ci`, `diff_ci`, `paired_diff_ci`
+and `cuminc_ci` give intervals that count a session or a task once;
+`path_diff` puts two runs side by side. Read raw steps before you trust a score,
+and report `clusters`, `unknown` and `max_cluster_share` with each estimate:
+
+```bash
+vela sql "SELECT step, type, name, status, left(body, 300) AS body FROM steps WHERE trace_id = '<tid>' AND step <= 50 ORDER BY step" \
+  --data-dir /var/lib/vela
+vela sql "SELECT paired_diff_ci(a.score_value, t.variant = 'new', t.task_id) AS effect FROM trials AS t JOIN annotations AS a USING (trace_id) WHERE a.name = 'pass'" \
+  --data-dir /var/lib/vela --from 7d
+```
+
 Always constrain time ranges (`--from`/`--to` or `WHERE ts_ms >= ...`) and
-check `coverage`, `truncated`, and `reasons` before drawing conclusions.
+check `coverage`, `truncated`, and `reasons` before drawing conclusions. A query
+stops after 30 seconds (`--max-wall-ms`) and 1,000 rows (`--limit`) with what it has
+until then, and fails above 256 MiB of memory (`--max-memory-bytes`).
 Via MCP, discover the schema with `vela_describe({topic: "sql"})` and execute
-read-only SQL with `vela_query({op: "sql", sql: "...", ...})`.
+read-only SQL with `vela_query({op: "sql", sql: "...", ...})`, which returns 50 rows unless
+you set `limit`.
 
 ### Read local OTLP or emitted metrics
 

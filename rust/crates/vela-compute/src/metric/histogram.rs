@@ -341,6 +341,15 @@ impl Histogram {
             b.count /= d;
         }
     }
+    /// Whether the rank of a quantile is in a last bucket without an upper bound,
+    /// so that [`Self::estimate`] gives the lower bound of that bucket.
+    pub(super) fn unbounded(&self, q: f64) -> bool {
+        self.bins.values().next_back().is_some_and(|last| {
+            last.high == f64::INFINITY
+                && last.count > 0.
+                && (q >= 1. || self.count - last.count < q * self.count)
+        })
+    }
     pub(super) fn estimate(&self, op: &str, args: &[f64]) -> Result<f64> {
         if op == "histogram_count" {
             return Ok(self.count);

@@ -1305,7 +1305,7 @@ fn selected_rest(
     }))
 }
 
-/// Used only by the line writer, which never observes unselected records.
+/// Only for readers that never observe unselected records.
 pub(super) fn selected(
     id: ColumnId,
     streams: &[Vec<u8>],

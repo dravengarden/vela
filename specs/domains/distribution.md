@@ -110,9 +110,12 @@ publish workflows and acceptance suites are removed. See
 ### req-5k8v3n: Dependency release gates
 
 The release tooling gate checks dependency advisories, licenses, source
-registries and forbids duplicate crate versions. Do not waive known
-security advisories; update affected lockfile dependencies and verify the
-core crate still builds for wasm32-unknown-unknown.
+registries and forbids duplicate crate versions. `deny.toml` lists the
+exceptions, each with its reason: second versions that DataFusion forces, by
+exact version, licenses by crate, and advisories that only report an
+unmaintained crate. Do not waive known vulnerabilities; update affected
+lockfile dependencies and verify the core crate still builds for
+wasm32-unknown-unknown. DataFusion stays out of the wasm crates.
 
 - Verified-by: `check:release-tooling-check`
 - Verified-by: `check:check-rust`

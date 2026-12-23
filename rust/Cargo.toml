@@ -36,7 +36,10 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 thiserror = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
-rusqlite = { version = "0.44", default-features = false, features = ["bundled", "vtab", "hooks", "functions", "limits"] }
+datafusion = { version = "56", default-features = false, features = ["sql", "nested_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "math_expressions", "datetime_expressions", "recursive_protection"] }
+datafusion-functions-json = "0.56"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+async-trait = "0.1"
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
@@ -53,7 +56,7 @@ toml = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 vela-observability-core = { path = "crates/vela-core", version = "=0.3.0" }
 vela-observability-fs = { path = "crates/vela-fs", version = "=0.3.0" }
 vela-observability-otlp = { path = "crates/vela-otlp", version = "=0.3.0" }
@@ -67,6 +70,27 @@ vela-observability-mem = { path = "crates/vela-mem", version = "=0.3.0" }
 [profile.release]
 codegen-units = 1
 lto = "fat"
+
+# Parts of DataFusion that plan a query or read files Vela does not use. Small
+# code here saves 11 MB and costs no query time; the operators, functions and
+# Arrow kernels that process rows keep the default level.
+[profile.release.package]
+arrow-csv.opt-level = "s"
+arrow-ipc.opt-level = "s"
+datafusion.opt-level = "s"
+datafusion-catalog.opt-level = "s"
+datafusion-catalog-listing.opt-level = "s"
+datafusion-datasource.opt-level = "s"
+datafusion-datasource-arrow.opt-level = "s"
+datafusion-datasource-csv.opt-level = "s"
+datafusion-datasource-json.opt-level = "s"
+datafusion-expr.opt-level = "s"
+datafusion-optimizer.opt-level = "s"
+datafusion-physical-optimizer.opt-level = "s"
+datafusion-pruning.opt-level = "s"
+datafusion-session.opt-level = "s"
+datafusion-sql.opt-level = "s"
+sqlparser.opt-level = "s"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

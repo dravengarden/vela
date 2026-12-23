@@ -52,6 +52,27 @@ enum ValidateKind {
     Sources,
 }
 
+const SQL_HELP: &str = "\
+Examples:
+  vela sql \"SELECT service, level, count(*) AS n FROM logs GROUP BY ALL ORDER BY n DESC\" --from 1h
+
+  Time is epoch milliseconds; to_timestamp_millis makes it a timestamp:
+  vela sql \"SELECT date_bin(INTERVAL '5 minutes', to_timestamp_millis(ts_ms)) AS t, count(*) AS n
+            FROM logs WHERE level = 'error' GROUP BY t ORDER BY t\" --from 6h
+
+  JSON is text, dots belong to the key, and ->> gives text:
+  vela sql \"SELECT attributes ->> 'http.route' AS route,
+                   approx_percentile_cont(duration_ms, 0.95) AS p95
+            FROM spans WHERE (attributes ->> 'http.status_code')::BIGINT >= 500 GROUP BY route\"
+
+  Rates of counters:
+  vela sql \"SELECT service, counter_rate(sample, before) ->> 'rate' AS per_second
+            FROM samples WHERE name = 'http.requests' GROUP BY service\" --from 1h
+
+--from and --to, and filters on ts_ms, trace_id, service, level and event_name, save reading.
+Exit codes: 0 complete, 1 error or unavailable, 2 usage, 3 partial or truncated.
+DataFusion SQL reference: https://datafusion.apache.org/user-guide/sql/";
+
 #[derive(Subcommand)]
 enum WebhookCommand {
     /// Send a signed synthetic `kind: "test"` event to a configured `[[remote.webhook]]` sink.
@@ -113,20 +134,28 @@ enum Commands {
         #[command(subcommand)]
         action: compute::Action,
     },
-    /// Run a read-only SQL query over local Vela logs, spans, annotations, and raw metrics.
+    /// Run a read-only SQL query over local logs, spans, agent runs and raw metrics.
+    ///
+    /// The dialect is Apache `DataFusion` SQL: its functions, `date_bin`, `QUALIFY`,
+    /// `GROUP BY ALL`, `EXPLAIN ANALYZE`, `SHOW TABLES` and `DESCRIBE logs` work. JSON columns
+    /// are text and read with `->>`. `--schema` prints all tables, views and added functions.
+    #[command(after_long_help = SQL_HELP)]
     Sql {
-        /// SQL SELECT statement (omit with --file or --schema).
+        /// One SELECT statement of at most 64 KiB (omit with --file or --schema).
         query: Option<String>,
         /// Read SQL query from file path (or `-` for stdin).
         #[arg(long, conflicts_with = "query")]
         file: Option<PathBuf>,
-        /// Print virtual table schemas (`logs`, `spans`, `annotations`, `metric_series`, `metrics`) and exit.
+        /// Print the tables (`logs`, `spans`, `metric_series`, `metrics`), the views (`samples`,
+        /// `annotations`, `trials`, `steps`), the functions for metrics and statistics, and the
+        /// syntax for time and JSON, and exit.
         #[arg(long)]
         schema: bool,
         /// Vela data directory containing `logs/`, `traces/`, and `raw-metrics-v1/`.
         #[arg(long, env = "VELA_DATA_DIR", conflicts_with = "dirs")]
         data_dir: Option<PathBuf>,
-        /// Query one or more standalone stream directories directly (repeatable).
+        /// Read these log stream directories instead of a data directory (repeatable). Queries on
+        /// `spans` and the metric tables are `unavailable` then.
         #[arg(long = "dir")]
         dirs: Vec<PathBuf>,
         /// Optional start time bound (RFC3339, epoch ms, or relative duration like `24h`).

@@ -136,24 +136,99 @@ the CLI exits 3 for partial aggregates.
 
 ### req-sq4m8r: Read-only native SQL over local storage
 
-Provide `vela sql` (backed by `vela-observability-sql`) embedding a sandboxed,
-strictly read-only SQLite 3 virtual-table engine directly over Vela's lock-free
-local stores (`logs`, `spans`, `annotations` temp view over
-`event_name = 'gen_ai.evaluation.result'`, `metric_series` carrying full OTLP
-`resource` and `scope` JSON, and `metrics`) without materializing an on-disk
-SQLite database. Enforce single-statement validation, a read-only authorizer
-blocking mutations/DDL/`ATTACH`/`PRAGMA`/`load_extension`, linear-time bounded
-`REGEXP`, conservative `xBestIndex` pushdown (`omit = false`) preserving
-sub-millisecond timestamp precision, pre-SQLite secret scrubbing, `vela.key`
-latest-wins deduplication, compute-limit pacing and wall-time/memory/row/byte
-caps, duplicate-column rejection under `encoding = "objects"`, and honest
-`coverage`/`truncated`/`reasons` reporting (never silently reporting an
-inaccessible or missing data directory as empty `complete`).
+Provide `vela sql` (backed by `vela-observability-sql`) in the SQL dialect of Apache
+DataFusion, and name it in the help, the schema text and the MCP description. An
+error that agents often cause says what to write instead. The tables `logs`, `spans`,
+`metric_series` (with the full OTLP `resource` and `scope` as JSON) and `metrics`
+read the local stores as they are asked, without locks and without a copy on disk.
+JSON columns are text.
 
-- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::sandbox_blocks_mutations_multi_statements_and_load_extension`
-- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::logs_annotations_vela_key_and_presqlite_redaction`
+Run one statement that only reads. Refuse DDL, DML, settings, `COPY` and tables
+over files. Refuse a statement above 65,536 bytes, 500 operators or 2,500 words
+before planning it. Refuse a clause that the engine would read but not carry out,
+and name the replacement where there is one. A new version of the engine must not
+change the supported dialect. Bound memory with a pool and never spill to disk. Bound
+wall time, also inside joins, and rows and bytes of the output.
+
+Filters on time, trace id, service, event name and level may only save reading:
+the engine checks each row again, and samples keep their time below a millisecond.
+Scrub secrets before SQL sees a record, and keep only the latest record of a
+`vela.key`. Refuse duplicate column names under `encoding = "objects"`. Report
+`coverage`, `truncated` and `reasons`: when time runs out, return the rows so far as
+partial, and never report a data directory that is missing or cannot be read as
+empty and `complete`.
+
+Read the columns of sealed blocks where they tell the answer, and whole records
+elsewhere: active files, segments with lines or ids that change their definition,
+blocks with a `vela.key`, and statements that show all attributes. Both ways give the
+same rows with the same secrets left out. As in a plan, damage to a column that a
+statement does not read does not make its answer partial.
+
+- Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::only_one_reading_statement_runs`
+- Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::what_would_be_ignored_is_refused`
+- Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::the_dialect_stays_the_same`
+- Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::the_schema_text_names_the_engine`
+- Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::a_mistake_is_answered_with_what_to_write`
+- Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::a_statement_too_large_to_plan_is_refused`
+- Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::time_and_memory_are_bounded`
+- Verified-by: `test:rust/crates/vela-sql/src/engine/tests.rs::output_is_bounded_and_says_so`
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::statements_of_other_databases_are_refused`
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::annotations_keep_the_latest_key_and_secrets_never_reach_sql`
 - Verified-by: `test:rust/crates/vela-sql/src/tests.rs::metric_series_preserves_resource_and_metrics_keeps_subms_samples`
 - Verified-by: `test:rust/crates/vela-sql/src/tests.rs::duplicate_column_rejected_in_objects_encoding_and_allowed_in_rows`
 - Verified-by: `test:rust/crates/vela-sql/src/tests.rs::spans_table_query_limit_truncation_and_inaccessible_dir_unavailable`
+- Verified-by: `test:rust/crates/vela-sql/src/streams/tests.rs::pushed_filters_give_the_same_rows`
+- Verified-by: `test:rust/crates/vela-sql/src/streams/tests/paths.rs::plain_streams_are_the_same_by_columns`
+- Verified-by: `test:rust/crates/vela-sql/src/streams/tests/paths.rs::keyed_streams_are_the_same_by_columns`
+- Verified-by: `test:rust/crates/vela-sql/src/streams/tests/paths.rs::redefined_ids_are_the_same_by_columns`
+- Verified-by: `test:rust/crates/vela-sql/src/streams/tests/paths.rs::damaged_blocks_are_the_same_by_columns`
+- Verified-by: `test:rust/crates/vela-sql/src/metrics/tests.rs::pushed_filters_give_the_same_rows_as_none`
 - Verified-by: `test:rust/crates/vela-cli/tests/limits.rs::every_command_takes_limits_and_says_when_time_is_up`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::sql_cli_exec_and_mcp_roundtrip`
+
+### req-ev3t7s: Runs, their steps and judgements in SQL
+
+Provide the views `trials` (root spans with `task.id` or `variant`), `steps`
+(the spans, span events and logs of a trace, numbered in order of time to the
+nanosecond, without judgements) and `annotations` (`gen_ai.evaluation.result`
+with grader, grader version and evidence). A filter on literal trace ids must
+reach the storage scan, and a page of `steps` must keep the numbers of the whole
+path within the time range of the request. `path_diff` aligns two paths by their labels, and refuses more than 2,048
+differing steps instead of aligning them badly.
+
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::trials_steps_and_annotations_answer_which_variant_did_better`
+- Verified-by: `test:rust/crates/vela-sql/src/tests.rs::steps_of_one_trace_read_only_that_trace`
+- Verified-by: `test:rust/crates/vela-sql/src/views/tests.rs::steps_are_spans_events_and_logs_in_order`
+- Verified-by: `test:rust/crates/vela-sql/src/stats/tests.rs::path_diff_aligns_two_paths`
+
+### req-st5c9k: Intervals that count a cluster once
+
+Provide the SQL aggregates `mean_ci`, `ratio_ci`, `diff_ci`, `paired_diff_ci`
+and `cuminc_ci`. Rows of one cluster are one observation. Estimates, standard
+errors, degrees of freedom and bounds agree with R on fixed data. Each result
+reports the number of rows and clusters, unknown and skipped rows, and the share
+of the largest cluster. Report weak evidence and never withhold the estimate or
+state a verdict. Without variation or with fewer than two clusters the bounds
+are null with a note, never an interval of zero width. The order and the
+partitions of the rows do not change the answer.
+
+- Verified-by: `test:rust/crates/vela-sql/src/stats/tests.rs::quantiles_agree_with_r`
+- Verified-by: `test:rust/crates/vela-sql/src/stats/tests.rs::intervals_agree_with_r`
+- Verified-by: `test:rust/crates/vela-sql/src/stats/tests.rs::cumulative_incidence_agrees_with_r`
+- Verified-by: `test:rust/crates/vela-sql/src/stats/tests.rs::weak_evidence_is_reported_and_never_an_interval_without_width`
+- Verified-by: `test:rust/crates/vela-sql/src/stats/tests.rs::partitions_groups_and_filters_do_not_change_the_text`
+- Verified-by: `test:rust/crates/vela-sql/src/stats/tests.rs::wrong_arguments_are_refused_with_the_fix`
+
+### req-ct6r2h: Rates and quantiles in SQL
+
+Provide the aggregates `counter_rate` and `histogram_quantile` over the view
+`samples`, which gives each sample the one before it in its series. They use the
+arithmetic of the metric engine and agree with it. Correct resets for each series
+before adding up series. Refuse gauges, mixed kinds, temporalities or metrics, and
+groups that miss samples inside a series. Say in the result what weakens it: no
+earlier sample, a long silence, a series that ended, buckets that do not match.
+
+- Verified-by: `test:rust/crates/vela-sql/src/metrics/functions/tests.rs::cumulative_answers_equal_the_metric_engine`
+- Verified-by: `test:rust/crates/vela-sql/src/metrics/functions/tests.rs::partitions_order_and_repeated_rows_do_not_change_the_text`
+- Verified-by: `test:rust/crates/vela-sql/src/metrics/functions/tests.rs::what_has_no_right_answer_is_refused`
+- Verified-by: `test:rust/crates/vela-sql/src/metrics/functions/tests.rs::what_weakens_an_answer_is_in_it`

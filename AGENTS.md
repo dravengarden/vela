@@ -75,8 +75,9 @@ carry over limits from software designed for humans. In this order:
   `reasons`, and `sources_tried`. Exit codes: `0` complete, `3` partial or
   unverified, `1` unavailable/error, `2` usage.
 - **No duplicate crate versions:** `cargo deny` enforces
-  `multiple-versions = "deny"`. Avoid adding proc-macro crates that pull
-  older `syn` versions.
+  `multiple-versions = "deny"`. The only exceptions are the second versions
+  that DataFusion forces: exact-version `skip` entries with a reason in
+  `deny.toml`. For any other crate, align versions instead of adding a skip.
 - **No private information:** Public repository — never commit private
   hostnames, internal domains, personal paths, or credentials. Verify with
   `just release-tooling-check`.

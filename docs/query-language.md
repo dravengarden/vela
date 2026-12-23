@@ -356,33 +356,202 @@ A move from 10 at second 9 to 16 at second 12 over (10,15] gives increase
 and reasons, especially before interpreting `absent` or `unless`. Query
 results include labels that diagnostics hide. Treat them as local evidence.
 
-## Native read-only SQL (`vela sql`)
+## Read-only SQL (`vela sql`)
 
 ```bash
 vela sql --schema
-vela sql "SELECT service, level, COUNT(*) AS n FROM logs GROUP BY 1, 2" --data-dir /var/lib/vela --from 1h --objects
-vela sql "SELECT name, AVG(score_value) AS avg_score FROM annotations GROUP BY name" --data-dir /var/lib/vela --objects
-vela sql "SELECT s.name, AVG(m.value) FROM metric_series s JOIN metrics m ON m.series_id = s.series_id WHERE m.ts_ms >= 1700000000000 GROUP BY 1" --data-dir /var/lib/vela --json
+vela sql "SELECT service, level, count(*) AS n FROM logs GROUP BY 1, 2" --data-dir /var/lib/vela --from 1h --objects
+vela sql "SELECT name, avg(score_value) AS avg_score FROM annotations GROUP BY name" --data-dir /var/lib/vela --objects
+vela sql "SELECT s.resource ->> 'host.name' AS host, avg(m.value) AS avg_value FROM metrics AS m JOIN metric_series AS s USING (series_id) WHERE m.name = 'system.cpu.utilization' GROUP BY 1" --data-dir /var/lib/vela --from 1h --json
 ```
 
-`vela sql` embeds a sandboxed, strictly read-only SQLite 3 engine (JSON1,
-window functions, CTEs, linear-time `REGEXP`) directly over Vela's lock-free
-local stores without materializing a database file:
+`vela sql` runs one `SELECT` in the SQL of Apache DataFusion. It reads the files of the
+store directly, takes no lock and writes nothing to disk. `--schema` prints all
+columns with comments.
 
-- `logs`: log records (`ts_ms`, `received_ns`, `service`, `level`, `event_name`,
-  `trace_id`, `span_id`, `body`, `attributes`, `resource`, `scope`, `vela_key`).
-- `spans`: span records (`ts_ms`, `end_ms`, `duration_ms`, `received_ns`,
-  `service`, `name`, `kind`, `status`, `trace_id`, `span_id`, `parent_span_id`,
-  `attributes`, `resource`, `scope`, `vela_key`).
-- `annotations`: temp view over `logs` where `event_name = 'gen_ai.evaluation.result'`,
-  projecting `name`, `score_value`, `score_label`, `explanation`, `trace_id`,
-  `span_id`, `vela_key`, `attributes`, and `resource`.
-- `metric_series` and `metrics`: pinned snapshot of the raw metrics store with
-  full OTLP `resource` and `scope` JSON preserved per series.
+| Table or view | Rows |
+| --- | --- |
+| `logs` | Log records |
+| `spans` | Spans |
+| `metric_series` | Series of raw metrics, with `labels`, `resource` and `scope` |
+| `metrics` | Samples of raw metrics; join `metric_series` with `USING (series_id)` |
+| `samples` | Samples with the one before each: the input of `counter_rate` and `histogram_quantile`. See [Rates and quantiles](#rates-and-quantiles) |
+| `annotations` | Judgements: logs with the event name `gen_ai.evaluation.result` |
+| `trials`, `steps` | Runs, and what happened in them. See [Compare runs](#compare-runs) |
 
-`vela sql` enforces single-statement read-only authorization, pre-SQLite
-secret scrubbing, `vela.key` latest-wins deduplication, bounded memory/wall-time/row/byte
-limits, and honest `coverage`/`truncated`/`reasons` reporting (exit `0` complete,
-`3` partial/unverified/truncated, `1` error or unavailable, `2` usage error).
-It is also exposed via `QueryV1` (`op: "sql"`, capability `sql_v1`) in `vela exec`
-and `vela mcp --stdio` (`vela_query`).
+A `series_id` is valid within one query only. Of several records with the same
+`vela.key`, only the latest is there. Secrets are redacted before SQL sees a
+record. `--dir` reads single log streams; the answer to a
+query on `spans` or the metric tables then has the coverage `unavailable`.
+
+### SQL dialect
+
+The dialect is [Apache DataFusion 56 SQL](https://datafusion.apache.org/user-guide/sql/)
+with its functions and those of
+[`datafusion-functions-json`](https://github.com/datafusion-contrib/datafusion-functions-json).
+`SHOW TABLES`, `DESCRIBE logs`, `SHOW FUNCTIONS LIKE 'date%'` and `EXPLAIN [ANALYZE]` work
+too. These points differ from PostgreSQL or are easy to get wrong:
+
+| To do this | Write | Note |
+| --- | --- | --- |
+| Read a key | `attributes ->> 'task.id'` | Dots belong to the key. A missing key gives `NULL` |
+| Read a nested key | `attributes -> 'otel.span' ->> 'kind'` | `->` is for a further step, and keeps the type in the output |
+| Compute with a value | `(attributes ->> 'attempt')::BIGINT` | `->>` gives text. `json_get_int(attributes, 'attempt')` also works, and `TRY_CAST` gives `NULL` where a cast fails |
+| Join text | `'x' \|\| (attributes ->> 'task.id')` | Without the parentheses the query is refused |
+| A row for each element | `unnest(json_get_array(attributes, 'tags'))` | Elements are JSON, so text has quotes: `json_as_text(element)` removes them |
+| Regular expression | `body ~ 'time(d )?out'` | `~*` ignores case. No look-around and no `REGEXP` |
+| Divide | `7 / 2.0` | `7 / 2` is `3` |
+| Count a condition | `count(*) FILTER (WHERE status = 'error')` | `sum` and `avg` need `(status = 'error')::INT` |
+| Percentile | `percentile_cont(duration_ms, 0.95)` | `approx_percentile_cont` needs less memory |
+| Time | `to_timestamp_millis(ts_ms) > now() - INTERVAL '1 hour'` | `ts_ms` is a number and does not compare with a timestamp |
+| Time buckets | `date_bin(INTERVAL '5 minutes', to_timestamp_millis(ts_ms))` | Or `date_trunc('hour', ...)` |
+
+- Text is in single quotes. Double quotes are for names: `variant = "new"` looks for
+  a column `new`.
+- Give computed columns a name with `AS`. Two columns with the same name are refused
+  with `--objects`.
+- `attributes ->> 'attempt' > '10'` compares text and is true for `'9'`. Without the
+  quotes, `> 10` compares numbers, and the query fails if a value is not a number.
+
+- Also there: window functions, `WITH RECURSIVE`, `QUALIFY`, `DISTINCT ON`,
+  `GROUP BY ROLLUP (...)`, `SELECT * EXCLUDE (...)` and `ASOF JOIN` with
+  `MATCH_CONDITION`.
+- Clauses that the engine would read but not carry out are refused, and most messages
+  name what to write instead. Examples are `TABLESAMPLE`, `WITH ROLLUP`, `PREWHERE`,
+  `FETCH FIRST` and `FOR UPDATE`.
+- To take a sample of whole runs, write
+  `WHERE trace_id IN (SELECT trace_id FROM trials ORDER BY random() LIMIT 100)`.
+- `--schema` has all columns with comments.
+
+### Rates and quantiles
+
+```bash
+vela sql "SELECT date_bin(INTERVAL '5 minutes', to_timestamp_millis(ts_ms)) AS t, counter_rate(sample, before) ->> 'rate' AS per_second FROM samples WHERE name = 'http.requests' GROUP BY t ORDER BY t"
+vela sql "SELECT service, histogram_quantile(0.95, sample, before) ->> 'value' AS p95 FROM samples WHERE name = 'http.duration' GROUP BY service"
+```
+
+Both functions correct resets for each series and then add up the series of a group.
+They take cumulative and delta series and return a JSON object:
+
+| Function | Fields |
+| --- | --- |
+| `counter_rate(sample, before)` | `increase`, `rate` (per second) |
+| `histogram_quantile(q, sample, before)` | `value`, `count`, `sum` |
+| Both | `series`, `resets`, and `notes` if something weakens the answer |
+
+- A gauge, mixed kinds or temporalities, and several metrics in one group are refused.
+- Growth belongs to the bucket of the later sample. Nothing is extrapolated: `rate`
+  divides by the time from the sample before the group to its last sample.
+- A bucket of `date_bin` holds its start; a window of `vela metrics query` holds its
+  end. The two can differ for a sample exactly on the edge.
+- Without a sample before the group, the growth up to its first sample is unknown, and
+  a note says so.
+
+For a label, add `JOIN metric_series USING (series_id)`.
+
+### SQL limits
+
+| Limit | Value |
+| --- | --- |
+| Statement | One, only reading, at most 65,536 bytes, 500 operators and 2,500 words. Values of an `IN` list do not count |
+| Time | 30 seconds, or `--max-wall-ms` |
+| Memory | 256 MiB, or `--max-memory-bytes` (at least 16 MiB is used). Nothing moves to disk |
+| Rows | 1,000, or `--limit` up to 100,000 |
+| Output | 1 MiB, or `--max-bytes` up to 4 MiB |
+
+A query that needs more memory fails. When time, rows or bytes run out, the rows so
+far come back with `truncated: true` and exit `3`; after the time limit `coverage`
+is also `partial` and `reasons` has `compute_budget_exceeded`. Do not use a sum or a
+count from such an answer. Exit codes are `0` complete, `3` partial, unverified or
+truncated, `1` error or unavailable, `2` usage error.
+
+If a query is too large, set `--from` and `--to`, or filter on `ts_ms`, `trace_id`,
+`service`, `event_name` or `level`. These filters save reading. In the metric tables
+`ts_ms`, `name`, `service`, `kind` and `series_id` do.
+
+SQL is also the operation `sql` of `QueryV1` (capability `sql_v1`) in `vela exec` and
+in `vela_query` of `vela mcp --stdio`. There the budget of the request sets the
+limits: by default 3 seconds, 50 rows and 16 KiB.
+
+### Compare runs
+
+A **trial** is one run of an agent, a job or a test: a trace whose root span has
+`task.id` or `variant`. `trials` has a row for each, `steps` has its spans, span
+events and logs in order, and `annotations` has the judgements about it.
+
+| Attribute of the root span | Column | Meaning |
+| --- | --- | --- |
+| `task.id`, `task.version` | `task_id`, `task_version` | What was to be done. Leave out for real sessions |
+| `variant` | `variant` | Digest of what is compared: model, prompt, tools, harness |
+| `attempt` | `attempt` | Number of the try |
+| `assignment` | `assignment` | How the variant was chosen, e.g. `random` |
+| `session.id` or `gen_ai.conversation.id` | `session_id` | What repeated trials have in common |
+| `error.type` | `error_type` | Tells a failure of the infrastructure from one of the variant |
+
+A judgement is an OTLP log with the event name `gen_ai.evaluation.result`, the
+`trace_id` of the trial and, for one step, its `span_id`. Besides the
+`gen_ai.evaluation.*` attributes it has `vela.grader`, `vela.grader.version` and
+`vela.evidence`. Give it a `vela.key` made of the trial, the step, the name, the
+grader and its version: a correction then replaces it, and a new version of the
+grader stands next to it. Store traces with `mode = "full"`, as the other modes
+drop attributes and events, and set `keep = true` on the streams that must stay.
+
+Read one trial in pages, search in the trials that a query chose, and put two
+side by side:
+
+```sql
+SELECT step, type, name, status, left(body, 500) AS body
+FROM steps WHERE trace_id = '4bf9...' AND step BETWEEN 1 AND 50 ORDER BY step;
+
+SELECT trace_id, step, name FROM steps
+WHERE trace_id IN (SELECT trace_id FROM trials WHERE variant = 'new' AND status = 'error')
+  AND (body ~ 'permission denied' OR attributes ~ 'permission denied');
+
+SELECT pair ->> 0 AS step_a, pair ->> 1 AS step_b, pair ->> 2 AS name
+FROM (SELECT unnest(json_get_array(path_diff(trace_id = '4bf9...', step, name))) AS pair
+      FROM steps WHERE trace_id IN ('4bf9...', '9c1d...') AND type = 'span');
+```
+
+Only logs have a `body`; the text of spans and span events is in `attributes`.
+
+With literal trace ids, `steps` reads only those traces. With a subquery it
+numbers all traces in the time range first, so set `--from` and `--to`. The range
+also cuts a trace that begins before it, and `step` then counts from the first
+record in the range. Use the same range for all pages of a trace, or none.
+
+The aggregates below return a JSON object as text. Read a field with
+`json_get_float(result, 'estimate')`. A cluster, such as a session or a
+task, counts as one observation, however many rows it has.
+
+| Function | Estimate | Interval |
+| --- | --- | --- |
+| `mean_ci(value, cluster)` | mean of the cluster means | t |
+| `ratio_ci(num, den, cluster)` | `SUM(num) / SUM(den)` | t, linearised over clusters |
+| `diff_ci(value, is_b, cluster)` | mean of B minus mean of A | Welch |
+| `paired_diff_ci(value, is_b, pair)` | mean over pairs of B minus A | paired t |
+| `cuminc_ci(step, ended, at, cluster)` | share of runs that ended in one way up to step `at` | log-log, jackknife over clusters |
+
+- An optional last argument sets the level (`0.95`). It must be a constant.
+- A value is a number or a condition, such as `status = 'ok'`. Cast text first.
+- `FILTER` and `GROUP BY` work. `DISTINCT` and `ORDER BY` inside the call are
+  refused, and so is a window that does not begin at its first row.
+- `cuminc_ci` takes the last step of each run and `ended`: `1` for the way in
+  question, `2` for any other way, `0` for a run that still goes on.
+- Every result has `clusters`, `n`, `unknown` (rows whose value is `NULL`),
+  `skipped` (rows without a cluster or an arm) and `max_cluster_share`, for each
+  arm where there are two. `clusters_in_both` above zero means that the arms of
+  `diff_ci` are not independent: compare within the cluster with
+  `paired_diff_ci`.
+- `lo` and `hi` are `null`, with a `note`, when there is no variation or fewer
+  than two clusters. Five passes of five do not make an interval of zero width.
+- Nothing is withheld and nothing is a verdict. Whether arms were assigned at
+  random is in `trials.assignment`.
+
+```sql
+SELECT paired_diff_ci(a.score_value, t.variant = 'new', t.task_id) AS effect
+FROM trials AS t JOIN annotations AS a USING (trace_id)
+WHERE a.name = 'pass' AND a.grader = 'tests' AND t.variant IN ('old', 'new');
+```
+
+`rust/crates/vela-sql/testdata/statistics.R` writes the reference that the tests
+compare with, from `t.test`, `survey::svyratio` and `survival::survfit`.

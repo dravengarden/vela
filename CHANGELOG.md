@@ -9,6 +9,16 @@ shares one lockstep version.
 
 ### Added
 
+- `vela sql` runs read-only SQL over logs, spans and raw metrics, in the dialect of
+  Apache DataFusion. `vela sql --schema` prints the tables. It is also the
+  operation `sql` in `vela exec` and `vela mcp`. Statement size, time, memory, rows and
+  bytes are bounded.
+- The SQL views `trials`, `steps` and `annotations` show runs of an agent or a job, what
+  happened in them and the judgements about them. `mean_ci`, `ratio_ci`, `diff_ci`,
+  `paired_diff_ci` and `cuminc_ci` give intervals that count a session or a task once,
+  and `path_diff` puts two runs side by side.
+- `counter_rate` and `histogram_quantile` over the SQL view `samples` correct resets and
+  agree with `vela metrics query`.
 - `[[views]]` keeps logs and spans by chosen fields, with counts, sums, extremes
   and distributions of chosen numbers, after their records are gone. Plans use
   them without naming them and give the same answers, and `vela schema` shows

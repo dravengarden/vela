@@ -390,11 +390,12 @@ impl PinnedSnapshot {
     }
 
     /// Stream samples from the pinned manifest + WAL2 matching `spec` strictly under `pace`.
+    /// `visit` gets the series ID, the committed sequence and the sample.
     pub fn scan_samples(
         &self,
         spec: &SqlMetricFilter<'_>,
         pace: &Pacer,
-        mut visit: impl FnMut(i64, &Sample) -> ControlFlow<()>,
+        mut visit: impl FnMut(i64, u64, &Sample) -> ControlFlow<()>,
     ) -> SqlMetricScanReport {
         let mut coverage = self.base_coverage;
         let mut reasons = self.base_reasons.clone();
@@ -574,7 +575,7 @@ impl PinnedSnapshot {
                     if spec.series_id.is_some_and(|want| want != sid) {
                         continue;
                     }
-                    if visit(sid, &row.sample).is_break() {
+                    if visit(sid, row.sequence, &row.sample).is_break() {
                         stopped = true;
                         break 'batches;
                     }
@@ -611,7 +612,7 @@ impl PinnedSnapshot {
                 if spec.series_id.is_some_and(|want| want != sid) {
                     continue;
                 }
-                if visit(sid, &row.sample).is_break() {
+                if visit(sid, row.sequence, &row.sample).is_break() {
                     break;
                 }
             }

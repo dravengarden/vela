@@ -209,7 +209,8 @@ impl ExpHistogram {
         }
     }
 
-    fn downscale(&mut self, by: u32) {
+    /// The same values in wider buckets, at a scale lower by `by`. Nothing is estimated.
+    pub fn downscale(&mut self, by: u32) {
         if by == 0 {
             return;
         }

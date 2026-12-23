@@ -13,6 +13,8 @@ use super::{
     scan::{MAX_OFFLINE_LINE_BYTES, read_bounded_line},
 };
 pub use catalog::{Catalog, CatalogBuilder};
+pub use columns::select::{Member, Rows};
+pub use columns::{Cells, Decoded};
 use std::io::Read;
 use std::{
     io::{self, BufReader},
@@ -888,6 +890,56 @@ pub fn visit_committed_fenced(
     )
 }
 
+/// What takes the records of a stream, in their order.
+pub trait Visitor {
+    fn record(
+        &mut self,
+        at: &Position,
+        record: &vela_core::LogRecord,
+        definition: Option<&vela_core::Definition>,
+    ) -> std::ops::ControlFlow<()>;
+
+    /// Takes the records of a block from its columns, if that is enough. The
+    /// positions of records after it are not right then.
+    fn rows(&mut self, _: &mut Rows<'_>) -> io::Result<Took> {
+        Ok(Took::Nothing)
+    }
+    /// Whether [`Self::rows`] ever takes something.
+    fn takes_rows(&self) -> bool {
+        false
+    }
+}
+
+/// What a [`Visitor`] took of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Took {
+    /// All that it wants.
+    All,
+    /// It wants the records of the rows that are left.
+    Nothing,
+    /// It needs no more of the stream.
+    Enough,
+}
+
+struct ByRecord<F>(F);
+impl<F> Visitor for ByRecord<F>
+where
+    F: FnMut(
+        &Position,
+        &vela_core::LogRecord,
+        Option<&vela_core::Definition>,
+    ) -> std::ops::ControlFlow<()>,
+{
+    fn record(
+        &mut self,
+        at: &Position,
+        record: &vela_core::LogRecord,
+        definition: Option<&vela_core::Definition>,
+    ) -> std::ops::ControlFlow<()> {
+        (self.0)(at, record, definition)
+    }
+}
+
 /// Like [`visit_committed_fenced`], allowing the callback to stop the scan early via
 /// [`std::ops::ControlFlow::Break`] (e.g. SQL `LIMIT` or cursor close).
 #[allow(clippy::too_many_arguments)]
@@ -899,11 +951,47 @@ pub fn visit_committed_stream(
     as_of_received_ns: Option<u64>,
     dedup_keys: bool,
     pace: &Pacer,
-    mut visit: impl FnMut(
+    visit: impl FnMut(
         &Position,
         &vela_core::LogRecord,
         Option<&vela_core::Definition>,
     ) -> std::ops::ControlFlow<()>,
+) -> Result<Vec<String>, FsError> {
+    let mut visit = ByRecord(visit);
+    visit_stream(
+        dir,
+        from,
+        strict,
+        spec,
+        as_of_received_ns,
+        dedup_keys,
+        pace,
+        &mut visit,
+    )
+}
+
+/// The latest committed records of a stream that can match `spec`, for a
+/// visitor that may take them by columns.
+pub fn visit_committed_rows(
+    dir: &Path,
+    from: u64,
+    spec: &QuerySpec,
+    pace: &Pacer,
+    visit: &mut impl Visitor,
+) -> Result<Vec<String>, FsError> {
+    visit_stream(dir, from, false, Some(spec), None, true, pace, visit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_stream(
+    dir: &Path,
+    from: u64,
+    strict: bool,
+    spec: Option<&QuerySpec>,
+    as_of_received_ns: Option<u64>,
+    dedup_keys: bool,
+    pace: &Pacer,
+    visit: &mut impl Visitor,
 ) -> Result<Vec<String>, FsError> {
     use layout::StoreName;
     let listing = match spec {
@@ -959,7 +1047,7 @@ pub fn visit_committed_stream(
                         &keys,
                         pace,
                         &mut stopped,
-                        &mut visit,
+                        visit,
                     );
                     if !stopped {
                         bad += usize::from(!ok && !pace.expired());
@@ -988,7 +1076,7 @@ pub fn visit_committed_stream(
             strict,
             pace,
             &mut stopped,
-            &mut visit,
+            visit,
         );
         if stopped || pace.expired() {
             break;
@@ -1024,11 +1112,7 @@ fn visit_columns(
     keys: &crate::keys::KeyResolution,
     pace: &Pacer,
     stopped: &mut bool,
-    visit: &mut impl FnMut(
-        &Position,
-        &vela_core::LogRecord,
-        Option<&vela_core::Definition>,
-    ) -> std::ops::ControlFlow<()>,
+    visit: &mut impl Visitor,
 ) -> bool {
     use vela_core::Line;
     let Ok(mut reader) = blocks.reader() else {
@@ -1050,6 +1134,28 @@ fn visit_columns(
         if !pace.batch(0) {
             return false;
         }
+        let mut selection = None;
+        // Without keys, no record can hide behind a later one.
+        if visit.takes_rows()
+            && wanted.keep[number]
+            && (keys.is_unkeyed()
+                || !(blocks.columns).block_may_contain_path(number, vela_core::VELA_KEY_ATTR))
+        {
+            let Ok(rows) = Rows::of(blocks, number, &mut reader.columns, &wanted.test, pace) else {
+                return false;
+            };
+            if let Some(mut rows) = rows {
+                match visit.rows(&mut rows) {
+                    Ok(Took::All) => continue,
+                    Ok(Took::Nothing) => selection = rows.rest(),
+                    Ok(Took::Enough) => {
+                        *stopped = true;
+                        return true;
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
         // An epoch starts the count again, so each has to be seen.
         let mut epochs = Vec::new();
         let Ok(marks) = reader.marks(number) else {
@@ -1064,7 +1170,7 @@ fn visit_columns(
         // Records before the current epoch in this block.
         let mut skipped = 0;
         if wanted.keep[number] {
-            let Ok(text) = reader.read_matching(number, Some(&wanted.test)) else {
+            let Ok(text) = reader.read_filtered(number, Some(&wanted.test), selection) else {
                 return false;
             };
             if text.reset {
@@ -1123,7 +1229,7 @@ fn visit_columns(
                 ) {
                     continue;
                 }
-                if visit(&pos, &record, def).is_break() {
+                if visit.record(&pos, &record, def).is_break() {
                     *stopped = true;
                     return true;
                 }
@@ -1152,11 +1258,7 @@ fn visit_file_keyed(
     strict: bool,
     pace: &Pacer,
     stopped: &mut bool,
-    mut visit: impl FnMut(
-        &Position,
-        &vela_core::LogRecord,
-        Option<&vela_core::Definition>,
-    ) -> std::ops::ControlFlow<()>,
+    visit: &mut impl Visitor,
 ) -> Result<bool, FsError> {
     use vela_core::Line;
     let mut pos = Position {
@@ -1215,7 +1317,7 @@ fn visit_file_keyed(
         ) {
             return std::ops::ControlFlow::Continue(true);
         }
-        if visit(&pos, &rec, def).is_break() {
+        if visit.record(&pos, &rec, def).is_break() {
             return std::ops::ControlFlow::Break(());
         }
         std::ops::ControlFlow::Continue(true)

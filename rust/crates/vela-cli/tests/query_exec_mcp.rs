@@ -732,13 +732,13 @@ fn serve_query_socket_roundtrip_and_policy_enforcement() {
 fn sql_cli_exec_and_mcp_roundtrip() {
     let d = Data::new("sql-e2e");
 
-    // 1. `vela sql --schema` prints virtual table definitions and exits 0.
+    // 1. `vela sql --schema` prints the table definitions and exits 0.
     let schema = d.run(&["sql", "--schema"], "", 0);
-    assert!(schema.contains("CREATE VIRTUAL TABLE logs"));
-    assert!(schema.contains("CREATE VIRTUAL TABLE spans"));
-    assert!(schema.contains("CREATE TEMP VIEW annotations"));
-    assert!(schema.contains("CREATE VIRTUAL TABLE metric_series"));
-    assert!(schema.contains("CREATE VIRTUAL TABLE metrics"));
+    assert!(schema.contains("CREATE TABLE logs"));
+    assert!(schema.contains("CREATE TABLE spans"));
+    assert!(schema.contains("CREATE VIEW annotations"));
+    assert!(schema.contains("CREATE TABLE metric_series"));
+    assert!(schema.contains("CREATE TABLE metrics"));
 
     // 2. `vela sql` queries local store with exit 0 (complete), 3 (truncated), 1 (unavailable/error).
     let complete: Value = serde_json::from_str(&d.run(
@@ -756,7 +756,7 @@ fn sql_cli_exec_and_mcp_roundtrip() {
     assert_eq!(complete["coverage"], "complete");
     assert_eq!(complete["truncated"], false);
     assert_eq!(complete["rows"], json!([{ "service": "api", "n": 2 }]));
-    // Secret attributes must be scrubbed before SQLite sees them.
+    // Secret attributes must be scrubbed before SQL sees them.
     let scrub: Value = serde_json::from_str(&d.run(
         &[
             "sql",

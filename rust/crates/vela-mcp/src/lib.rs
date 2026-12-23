@@ -747,7 +747,7 @@ pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
     Some(match topic {
         "plan" => r#"type PlanArgs={op:"plan",plan:object}"#,
         "sql" => {
-            r#"type SqlArgs={op:"sql";sql:string;target?:string|string[];since?:string;from?:string;to?:string;limit?:number;max_bytes?:number;encoding?:"objects"|"rows"};// Tables: logs(ts_ms,received_ns,service,level,event_name,trace_id,span_id,body,attributes,resource,scope,vela_key), spans(ts_ms,end_ms,duration_ms,received_ns,service,name,kind,status,trace_id,span_id,parent_span_id,attributes,resource,scope,vela_key), annotations(ts_ms,service,name,score_value,score_label,explanation,trace_id,span_id,vela_key), metric_series(series_id,service,name,kind,temporality,monotonic,unit,labels,resource,scope), metrics(ts_ms,start_ms,received_ns,series_id,service,name,kind,value,value_int,hist_count,hist_sum,hist_json,flags). SQLite JSON1+REGEXP."#
+            r#"type SqlArgs={op:"sql";sql:string;target?:string|string[];since?:string;from?:string;to?:string;limit?:number;max_bytes?:number;encoding?:"objects"|"rows"};// Tables: logs(ts_ms,received_ns,service,level,event_name,trace_id,span_id,body,attributes,resource,scope,vela_key,ts_ns), spans(ts_ms,end_ms,duration_ms,service,name,kind,status,trace_id,span_id,parent_span_id,attributes,resource,scope,vela_key,ts_ns), annotations(ts_ms,service,name,score_value,score_label,explanation,grader,grader_version,evidence,trace_id,span_id,vela_key), trials(trace_id,ts_ms,duration_ms,status,error_type,task_id,task_version,variant,attempt,assignment,session_id,attributes), steps(trace_id,step,ts_ms,type,name,status,duration_ms,span_id,parent_span_id,body,attributes), metric_series(series_id,service,name,kind,temporality,monotonic,unit,labels,resource,scope), metrics(ts_ms,series_id,service,name,kind,value,value_int,hist_count,hist_sum,hist_json,flags), samples(ts_ms,series_id,service,name,kind,sample,before). Apache DataFusion SQL. JSON is text: (attributes->>'a.b')::DOUBLE, unnest(json_get_array(x,'k')). (x->>'a')||'b' needs its (). Regex ~. 7/2=3. Return JSON: mean_ci(v,cluster) ratio_ci(num,den,cluster) diff_ci(v,is_b,cluster) paired_diff_ci(v,is_b,pair) cuminc_ci(step,ended,at,cluster) path_diff(is_b,step,label), FROM samples: counter_rate(sample,before)->>'rate' histogram_quantile(q,sample,before)->>'value'."#
         }
         "status" => {
             "type StatusArgs={target?:string|string[];service?:string;since?:string;encoding?:\"objects\"|\"rows\";max_bytes?:number};"
@@ -964,6 +964,7 @@ mod tests {
             "job",
             "plan",
             "records",
+            "sql",
         ] {
             let stub_call = srv
                 .handle_message(&json!({

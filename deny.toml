@@ -10,7 +10,12 @@ targets = [
 all-features = true
 
 [advisories]
-ignore = []
+# Unmaintained crates without a known vulnerability. Never add a vulnerability.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; Arrow and DataFusion use it for timestamps" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; Arrow and DataFusion use it for time zones" },
+  { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; a macro that runs only while datafusion-functions-json compiles" },
+]
 
 [licenses]
 allow = [
@@ -23,12 +28,33 @@ allow = [
   "Unicode-3.0",
 ]
 confidence-threshold = 0.8
+exceptions = [
+  # Build script of psm, which DataFusion needs against stack overflow.
+  { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
+  # Hash function of hashbrown and DataFusion.
+  { crate = "foldhash", allow = ["Zlib"] },
+  # Only in the wasm32 graph of Arrow, which no wasm crate of Vela uses.
+  { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+]
 
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+# Second versions that DataFusion 56 forces, by exact version. Remove an entry
+# when cargo deny reports it as unmatched.
+skip = [
+  { crate = "foldhash@0.1.5", reason = "hashbrown 0.15 of petgraph" },
+  { crate = "getrandom@0.2.17", reason = "ring 0.17 and Vela; ahash, tempfile and uuid use 0.4" },
+  { crate = "getrandom@0.3.4", reason = "rand_core 0.9 of datafusion-execution's rand" },
+  { crate = "hashbrown@0.14.5", reason = "dashmap 6 of datafusion-execution" },
+  { crate = "hashbrown@0.15.5", reason = "petgraph 0.8 of datafusion-physical-expr" },
+  { crate = "lock_api@0.4.14", reason = "dashmap 6 of datafusion-execution; parking_lot 0.13 uses 0.5" },
+  { crate = "num-bigint@0.4.8", reason = "bigdecimal of datafusion-sql and jiter; Arrow uses 0.5" },
+  { crate = "parking_lot_core@0.9.12", reason = "dashmap 6 of datafusion-execution; parking_lot 0.13 uses 0.10" },
+  { crate = "syn@2.0.119", reason = "macros of zerocopy and recursive, only at compile time" },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -150,7 +150,7 @@ impl Definition {
 const NO_SERVICE: &str = "unknown";
 
 /// A column by rows: the place of each value, and the values.
-struct Cells<'c> {
+pub struct Cells<'c> {
     places: Cow<'c, Places>,
     data: Data<'c>,
 }
@@ -168,7 +168,7 @@ fn parse(bytes: &[u8]) -> io::Result<serde_json::Value> {
 }
 
 /// A value as decoding its line gives it.
-enum Decoded<'a> {
+pub enum Decoded<'a> {
     Text(Cow<'a, str>),
     Int(i64),
     Other(serde_json::Value),
@@ -193,6 +193,14 @@ impl<'a> Decoded<'a> {
             Self::Other(value) => S::from_json(value),
         }
     }
+    #[must_use]
+    pub fn json(self) -> serde_json::Value {
+        match self {
+            Self::Text(text) => text.into_owned().into(),
+            Self::Int(number) => number.into(),
+            Self::Other(value) => value,
+        }
+    }
     /// The message of a record with this body.
     fn message(self) -> Cow<'a, str> {
         match self {
@@ -214,13 +222,14 @@ impl<'c> Data<'c> {
 }
 
 impl Cells<'_> {
-    fn get(&self, row: usize) -> io::Result<Option<Decoded<'_>>> {
+    pub fn get(&self, row: usize) -> io::Result<Option<Decoded<'_>>> {
         self.places.get(row).map(|at| self.data.get(at)).transpose()
     }
 
     /// Equal numbers for equal values of these rows, and 0 for none. Rows can
     /// have another number in spite of an equal value.
-    fn codes(&self, rows: &[u32]) -> Vec<u32> {
+    #[must_use]
+    pub fn codes(&self, rows: &[u32]) -> Vec<u32> {
         let places = rows.iter().map(|&row| self.places.get(row as usize));
         match self.data {
             Data::Texts(texts) => match (&*self.places, &texts.codes) {
@@ -303,7 +312,7 @@ impl Cells<'_> {
 
     /// Drop those rows whose value fails `test`, which runs once for each
     /// distinct text.
-    fn retain(
+    pub fn retain(
         &self,
         rows: &mut Vec<u32>,
         missing: bool,
@@ -361,6 +370,7 @@ struct Block {
 }
 
 pub(crate) mod rows;
+pub(crate) mod select;
 
 fn definitions(footer: &Footer) -> Option<&Definitions> {
     if footer.defined.len() > vela_core::MAX_FILE_DEFS {

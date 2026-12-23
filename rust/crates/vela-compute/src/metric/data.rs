@@ -280,7 +280,7 @@ impl SeriesData {
         }
     }
     /// Order samples of several declarations of one series.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         match self {
             Self::Samples(s) => {
                 s.sort_by_key(|s| s.event_ns);

@@ -835,6 +835,12 @@ impl Footer {
         let at = names.position(|other| !other.span && &*other.text == name)?;
         Some(at as u32)
     }
+    /// The number of the name of a member of the span object.
+    pub(crate) fn of_span(&self, name: &str) -> Option<u32> {
+        let mut names = self.names.iter();
+        let at = names.position(|other| other.span && &*other.text == name)?;
+        Some(at as u32)
+    }
     pub(crate) fn path(&self, path: &str) -> Option<u32> {
         self.paths.get(path).copied()
     }
@@ -985,8 +991,9 @@ impl Reader {
     }
 
     /// As [`Self::columns`], for a block of which `known` were read, and with
-    /// the two columns of bodies on their own.
-    fn add_columns(
+    /// the two columns of bodies on their own. With `selected`, only the values
+    /// of these rows are right.
+    pub(crate) fn add_columns(
         &mut self,
         footer: &Footer,
         block: usize,
@@ -1154,7 +1161,7 @@ impl RowTest {
 
     /// Whether each record of a block passes. The columns that tell are added
     /// to `known`.
-    fn rows(
+    pub(crate) fn rows(
         &self,
         reader: &mut Reader,
         footer: &Footer,

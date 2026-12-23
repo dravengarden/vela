@@ -14,8 +14,8 @@ depending on `vela-compute`) and execute it via `vela-query`. `QueryV1` uses a
 typed discriminated operation union covering `status`, `logs`, `records`,
 `aggregate`, `metrics`, `trace`, `errors.top`, `errors.show`,
 `errors.compare`, `slow.top`, `slow.show`, `perf.compare`, `episodes`, `job`
-(scheduled-job freshness), `plan`, and `sql` (read-only embedded SQLite virtual
-tables, negotiated via `sql_v1`), with explicit target selection, UTC
+(scheduled-job freshness), `plan`, and `sql` (read-only DataFusion SQL over the
+local tables, negotiated via `sql_v1`), with explicit target selection, UTC
 half-open time range `[from_ms, to_ms)` (explicitly adapting inclusive local
 `QuerySpec` bounds so adjacent windows never double-count), explicit `budget`
 (`deadline_ms`, `max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit

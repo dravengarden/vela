@@ -19,9 +19,11 @@ use std::{
 };
 use vela_core::{Coverage, raw::Sample};
 mod fused;
+mod group;
 mod labels;
 mod observed;
 mod ops;
+pub use group::Changes;
 pub use labels::Labels;
 use labels::{Derive, Interner, Positions, without};
 pub(super) use observed::restarted;

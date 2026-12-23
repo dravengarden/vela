@@ -54,6 +54,7 @@ shares one lockstep version.
 
 ### Changed
 
+- Redaction keeps counts of tokens in text, such as `input_tokens: 1234`.
 - `plan`, `schema`, `metrics query` and `replay` without `--config` default to the
   profile `interactive`, as the other commands do.
 - A metric query over a long range is answered in parts instead of refused when all

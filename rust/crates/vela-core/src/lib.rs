@@ -622,7 +622,9 @@ pub fn redact_str(input: &str) -> String {
         {
             let val_tok = &tokens[i + 2];
             let trimmed_v = val_tok.trim_matches(['"', '\'', ',', ';', '}', ']', ')']);
-            if !trimmed_v.is_empty() && !matches!(trimmed_v, "{" | "[" | "null" | "true" | "false")
+            if !trimmed_v.is_empty()
+                && !matches!(trimmed_v, "{" | "[" | "null" | "true" | "false")
+                && (!is_token_count_name(key) || !is_count(val_tok))
             {
                 let lead_quote = if val_tok.starts_with('"') { "\"" } else { "" };
                 let suffix: String = val_tok
@@ -679,11 +681,63 @@ fn redact_token(tok: &str) -> String {
             .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'))
             .len()
             >= 6
+        && !only_token_counts(tok)
     {
         let sep = if tok.contains('=') { '=' } else { ':' };
         return format!("{key}{sep}[REDACTED]");
     }
     tok.to_owned()
+}
+
+/// Whether a word is nothing but counts of tokens, such as `input_tokens=123` or
+/// `{"input_tokens":123,"output_tokens":4}`. One other pair in it, and it is not.
+fn only_token_counts(word: &str) -> bool {
+    word.trim_end_matches([',', ';', '}', ']', ')'])
+        .split(',')
+        .all(|pair| {
+            pair.split_once(['=', ':'])
+                .is_some_and(|(name, count)| is_token_count_name(name) && is_count(count))
+        })
+}
+
+/// `input_tokens` and the like, but not the plural of a credential.
+fn is_token_count_name(raw: &str) -> bool {
+    const CREDENTIALS: [&str; 16] = [
+        "access",
+        "refresh",
+        "auth",
+        "bearer",
+        "session",
+        "csrf",
+        "api",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "sig",
+        "cookie",
+        "recovery",
+        "backup",
+        "reset",
+    ];
+    let name = raw
+        .trim_start_matches(['{', '[', '(', '"', '\'', '\\', '`'])
+        .trim_end_matches(['"', '\'', '\\', '`'])
+        .to_ascii_lowercase();
+    let Some(of) = name.strip_suffix("_tokens") else {
+        return false;
+    };
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    !of.is_empty()
+        && of.bytes().all(plain)
+        && !of.split(['_', '.', '-']).any(|part| part == "id")
+        && !CREDENTIALS.iter().any(|word| of.contains(word))
+}
+
+/// A bare number of a size that a count can have.
+fn is_count(text: &str) -> bool {
+    let digits = text.trim_end_matches([',', ';', '}', ']', ')']);
+    (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_sensitive_param_name(raw: &str) -> bool {
@@ -1310,6 +1364,42 @@ mod tests {
         assert!(service_matches("billing-worker", "billing-worker.service"));
         assert!(service_matches("gateway.service", "gateway.service"));
         assert!(!service_matches("gateway.service", "billing-worker"));
+    }
+
+    #[test]
+    fn counts_of_tokens_stay_and_credentials_do_not() {
+        for text in [
+            "input_tokens=123456 ok",
+            "input_tokens: 123456, output_tokens: 7",
+            r#"{"cache_read_input_tokens": 1234567, "x": 1}"#,
+            r#"{"input_tokens":123456,"output_tokens":4}"#,
+            r#"{\"max_tokens\": 200000}"#,
+            "gen_ai.usage.input_tokens=1000000",
+        ] {
+            assert_eq!(redact_str(text), text);
+            assert_eq!(crate::diagnostics::scrub_text(text), text);
+        }
+        for (text, secret) in [
+            ("access_tokens=12345678", "12345678"),
+            ("refresh_tokens: 12345678", "12345678"),
+            ("session_id_tokens=12345678", "12345678"),
+            ("id_tokens: 12345678", "12345678"),
+            ("api_tokens: 12345678", "12345678"),
+            ("recovery_tokens: 12345678", "12345678"),
+            ("token: 12345678", "12345678"),
+            ("tokens: 12345678", "12345678"),
+            ("input_token=12345678", "12345678"),
+            ("input_tokens=12345678ab", "12345678ab"),
+            ("input_tokens: \"12345678\"", "12345678"),
+            ("input_tokens: 1234567890123", "1234567890123"),
+            (r#"{"input_tokens":123,"password":"hunter2"}"#, "hunter2"),
+            (r#"{"input_tokens":123,"b":"hunter2"}"#, "hunter2"),
+            ("password=1,input_tokens=12345678", "password=1"),
+            ("input_tokens=1&token=12345678", "12345678"),
+        ] {
+            let clean = crate::diagnostics::scrub_text(text);
+            assert!(!clean.contains(secret), "{text} -> {clean}");
+        }
     }
 
     #[test]

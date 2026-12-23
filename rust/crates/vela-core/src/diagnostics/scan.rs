@@ -537,6 +537,10 @@ mod tests {
         "fe80",
         "timeout after",
         "/v1/orders/{id}",
+        "input_tokens",
+        "\"output_tokens\":",
+        "access_tokens",
+        "123456",
     ];
 
     fn check(text: &str) {

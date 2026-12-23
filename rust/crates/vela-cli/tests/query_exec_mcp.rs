@@ -915,7 +915,7 @@ fn contexts_sent_to_the_collector_are_read_with_sql() {
 
     let start = (now_epoch_ms() - 10_000) * 1_000_000;
     let message = |text: &str| json!({"role":"user","parts":[{"type":"text","content":text}]});
-    let (a, b, c) = (message("a"), message("b"), message("c"));
+    let (a, b, c) = (message("input_tokens: 123456"), message("b"), message("c"));
     for (at, input) in [(0, json!([a, b])), (1, json!([a, c, c]))] {
         let begin = start + at * 1_000_000_000;
         let body = json!({"resourceSpans":[{
@@ -963,7 +963,7 @@ fn contexts_sent_to_the_collector_are_read_with_sql() {
     assert_eq!(
         transcript["rows"],
         json!([
-            [0, "user", "a", false],
+            [0, "user", "input_tokens: 123456", false],
             [1, "user", "c", false],
             [2, "user", "c", false]
         ]),

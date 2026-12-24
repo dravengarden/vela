@@ -42,7 +42,7 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 async-trait = "0.1"
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-hmac = "0.12"
+hmac = "0.13"
 http = "1"
 libc = "0.2"
 memchr = "2"

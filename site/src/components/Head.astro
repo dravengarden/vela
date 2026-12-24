@@ -1,0 +1,23 @@
+---
+import Default from '@astrojs/starlight/components/Head.astro';
+import { markdownUrl, moved, sourceOfId } from '../lib/docs.mjs';
+
+const { id } = Astro.locals.starlightRoute.entry;
+const source = sourceOfId(id);
+const anchors = moved().find((old) => old.page && old.slug === id)?.anchors;
+---
+
+<Default />
+<link rel="preload" href={`${import.meta.env.BASE_URL}assets/fonts/geologica.woff2`} as="font" type="font/woff2" crossorigin />
+{source && <link rel="alternate" type="text/markdown" href={markdownUrl(source)} />}
+{/* Sections that are on another page now. */}
+{anchors && (
+	<script is:inline define:vars={{ anchors }}>
+		const follow = () => {
+			const to = anchors[decodeURIComponent(location.hash.slice(1))];
+			if (to) location.replace(to);
+		};
+		addEventListener('hashchange', follow);
+		follow();
+	</script>
+)}

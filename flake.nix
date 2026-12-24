@@ -209,9 +209,6 @@
               ps.setuptools
               ps.wheel
               ps.twine
-              # Documentation site (scripts/build-site).
-              ps.markdown-it-py
-              ps.pygments
             ]))
           ];
         };

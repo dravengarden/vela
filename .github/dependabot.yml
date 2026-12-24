@@ -13,6 +13,17 @@ updates:
       patch-and-minor:
         update-types: ["patch", "minor"]
 
+  # The website only. Nothing of it is in the released command.
+  - package-ecosystem: npm
+    directory: /site
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      site:
+        update-types: ["patch", "minor"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

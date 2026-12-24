@@ -1,0 +1,30 @@
+---
+// A page that was split or moved. Its headings lead to where they are now.
+import { moved, SITE } from '../../lib/docs.mjs';
+
+export function getStaticPaths() {
+	return moved()
+		.filter((old) => !old.page)
+		.map((old) => ({ params: { old: old.slug.replace(/^docs\//, '') }, props: old }));
+}
+const { to, anchors } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="dark light" />
+		<title>This page has moved | Vela</title>
+		<link rel="canonical" href={SITE + to} />
+		<meta name="robots" content="noindex" />
+		<script is:inline define:vars={{ to, anchors }}>
+			location.replace(anchors[decodeURIComponent(location.hash.slice(1))] ?? to);
+		</script>
+		<noscript><meta http-equiv="refresh" content={`0; url=${to}`} /></noscript>
+	</head>
+	<body>
+		<p>This page is now at <a href={to}>{SITE + to}</a>.</p>
+	</body>
+</html>

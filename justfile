@@ -1,5 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+export ASTRO_TELEMETRY_DISABLED := "1"
+
 default: check
 
 check: check-rust check-edge check-spec
@@ -43,22 +45,24 @@ lint-shell:
 lint-workflows:
     actionlint
 
-# Build the website and check its links.
-site-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
-    scripts/build-site "$out"
+# Build the website into site/dist. The build fails if a document is not in the
+# menu, a link or heading is missing, or a diagram is stale.
+site-check: site-install
+    npm --prefix site run build
 
-# Build the website into a directory for a local preview.
-site-build out:
-    scripts/build-site {{out}}
+# Preview the website, and follow edits of the documents.
+site-dev: site-install
+    npm --prefix site run dev
+
+[private]
+site-install:
+    npm --prefix site ci --ignore-scripts --no-audit --no-fund --loglevel=error
 
 scan-private:
     python3 tests/package/scan-private-strings.py --tree .
 
 test-release-contracts:
-    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/create-release-archive.py scripts/build-site tests/package/scan-private-strings.py tests/package/write-smoke.py
+    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/create-release-archive.py tests/package/scan-private-strings.py tests/package/write-smoke.py
     scripts/release-version >/dev/null
     tests/release/workflows.sh
     tests/release/render-notes.sh

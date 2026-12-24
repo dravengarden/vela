@@ -1,0 +1,20 @@
+---
+import Default from '@astrojs/starlight/components/MarkdownContent.astro';
+
+// Search puts how Vela works now before what it was, and before the changelog.
+const { id } = Astro.locals.starlightRoute.entry;
+const isDesign = id.startsWith('docs/design/');
+const isRecord = isDesign || id === 'docs/changelog';
+---
+
+<div data-pagefind-weight={isRecord ? '0.2' : undefined} class={id === 'docs' ? 'hub' : undefined}>
+	{isDesign && (
+		<aside class="starlight-aside starlight-aside--caution" aria-label="Design record">
+			<p class="starlight-aside__title" aria-hidden="true">Design record</p>
+			<div class="starlight-aside__content">
+				<p>This page records an earlier decision or measurement. The other pages describe how Vela works now.</p>
+			</div>
+		</aside>
+	)}
+	<Default><slot /></Default>
+</div>

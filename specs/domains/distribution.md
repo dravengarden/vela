@@ -98,9 +98,11 @@ hygiene rejects build and personal paths and debug sections. See
 
 CI runs `just check` and `just release-tooling-check`. Workflows pin actions by
 full commit SHA, disable checkout credential persistence, and deploy `site/`
-for documentation. `scripts/build-site` renders the Markdown documents into the
-static site and fails on a link to a missing file or heading. The site loads no
-third-party resources. Release workflows run on published tags to verify and
+for documentation. `just site-check` builds the static site from the Markdown
+documents, with packages pinned in `site/package-lock.json`. It fails on a document
+that is not in the menu, a link to a missing file or heading, a stale diagram, and an
+earlier address without a redirect. The site also publishes `llms.txt`, `llms-full.txt`
+and the Markdown of each page, and loads no third-party resources. Release workflows run on published tags to verify and
 attach GitHub Release binary archives and sidecars; npm, PyPI, and crates.io
 publish workflows and acceptance suites are removed. See
 `tests/release/workflows.sh`.

@@ -1,0 +1,154 @@
+/* The night sky of the landing page, and the same instrument by day. Amber marks
+   missing or unproven evidence only, as it does there. */
+@font-face { font-family: Geologica; src: url("/vela/assets/fonts/geologica.woff2") format("woff2"); font-weight: 200 700; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("/vela/assets/fonts/jetbrains-mono.woff2") format("woff2"); font-weight: 400 600; font-display: swap; }
+
+:root {
+	--sl-font: Geologica;
+	--sl-font-mono: "JetBrains Mono";
+	--sl-content-width: 46rem;
+	--sl-sidebar-width: 17.5rem;
+	--sl-nav-height: 4rem;
+	--sl-line-height: 1.7;
+	--sl-text-h1: clamp(2.1rem, 4vw, 2.8rem);
+	--sl-text-h2: 1.7rem;
+	--sl-text-h3: 1.3rem;
+	--sl-text-h4: 1.08rem;
+
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #e9edf8;
+	--sl-color-gray-2: #b9c4df;
+	--sl-color-gray-3: #8f9cc0;
+	--sl-color-gray-4: #4a5d96;
+	--sl-color-gray-5: #222d4b;
+	--sl-color-gray-6: #0e1529;
+	--sl-color-black: #070b16;
+	--sl-color-accent-low: #16224a;
+	--sl-color-accent: #5f7fe0;
+	--sl-color-accent-high: #a9c4ff;
+	--sl-color-bg-nav: #070b16;
+	--sl-color-bg-sidebar: #070b16;
+	--sl-color-bg-inline-code: #17203c;
+	--sl-color-hairline: #1a2440;
+	--sl-color-hairline-light: #222d4b;
+	--sl-color-text-accent: #a9c4ff;
+
+	--sl-color-blue-low: #111a33;
+	--sl-color-blue: #5f7fe0;
+	--sl-color-blue-high: #c5d6ff;
+	--sl-color-purple-low: #111a33;
+	--sl-color-purple: #9be3c8;
+	--sl-color-purple-high: #b9efda;
+	--sl-color-orange-low: #241f2e;
+	--sl-color-orange: #ffc98d;
+	--sl-color-orange-high: #ffd9b0;
+	--sl-color-red-low: #2b1a28;
+	--sl-color-red: #ff9db0;
+	--sl-color-red-high: #ffc4cf;
+	--card: #0e1529;
+	--card-over: #18223f;
+	--drawn: #8fa6dd;
+}
+:root[data-theme="light"] {
+	--sl-color-white: #0a1230;
+	--sl-color-gray-1: #17203c;
+	--sl-color-gray-2: #35405f;
+	--sl-color-gray-3: #55608a;
+	--sl-color-gray-4: #7f8db5;
+	--sl-color-gray-5: #c3cce4;
+	--sl-color-gray-6: #e8edf8;
+	--sl-color-gray-7: #f3f6fc;
+	--sl-color-black: #fcfdff;
+	--sl-color-accent-low: #dbe5ff;
+	--sl-color-accent: #2f55c0;
+	--sl-color-accent-high: #1c388a;
+	--sl-color-bg-nav: #fcfdff;
+	--sl-color-bg-sidebar: #fcfdff;
+	--sl-color-bg-inline-code: #e8edf8;
+	--sl-color-hairline: #dfe5f2;
+	--sl-color-hairline-light: #dfe5f2;
+	--sl-color-text-accent: #2549b0;
+
+	--sl-color-blue-low: #eaf0ff;
+	--sl-color-blue: #5f7fe0;
+	--sl-color-blue-high: #1c388a;
+	--sl-color-purple-low: #e6f5ef;
+	--sl-color-purple: #2a9d78;
+	--sl-color-purple-high: #0a5a42;
+	--sl-color-orange-low: #fdf1e2;
+	--sl-color-orange: #d98a35;
+	--sl-color-orange-high: #7a4309;
+	--sl-color-red-low: #fdebee;
+	--sl-color-red: #d0506b;
+	--sl-color-red-high: #84162f;
+	--card: #f1f4fc;
+	--card-over: #e3eafa;
+	--drawn: #5a72c4;
+}
+
+body { font-weight: 300; }
+strong, b { font-weight: 500; }
+::selection { background: #34488a; color: #fff; }
+h1, h2, h3 { letter-spacing: -0.025em; text-wrap: balance; }
+h1#_top, .sl-markdown-content :is(h1, h2) { font-weight: 300; }
+.sl-markdown-content :is(h3, h4, h5) { font-weight: 450; }
+code, pre, kbd { font-variant-ligatures: none; }
+code.short { white-space: nowrap; }
+.expressive-code pre[data-language="text"] + .copy { display: none; }
+
+/* Header and menu */
+header.header { border-bottom-color: var(--sl-color-hairline); }
+.site-title img { height: 2.2rem; }
+@media (min-width: 50em) {
+	.sidebar-pane { border-inline-end-color: transparent; }
+	.right-sidebar { border-inline-start-color: transparent; }
+}
+.sidebar-content .large { font-size: 0.95rem; font-weight: 500; }
+.sidebar-content a { font-weight: 300; }
+.sidebar-content a[aria-current="page"], .sidebar-content a[aria-current="page"]:is(:hover, :focus) {
+	background: var(--sl-color-gray-5);
+	color: var(--sl-color-white);
+	font-weight: 400;
+}
+[data-theme="light"] .sidebar-content a[aria-current="page"] { background: var(--sl-color-accent-low); }
+.content-panel + .content-panel { border-top: 0; padding-top: 0; }
+
+/* Text */
+.sl-markdown-content :not(a, strong, em, del, span, input, code, br) + :is(h2):not(:where(.not-content *)) { margin-top: 3.2rem; }
+.sl-markdown-content a:not(:where(.not-content *)) { text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 0.22em; }
+.sl-markdown-content a:hover:not(:where(.not-content *)) { text-decoration-color: currentColor; }
+.sl-markdown-content :not(pre) > code { border-radius: 0.35rem; font-size: 0.85em; }
+.starlight-aside { border-inline-start: 0; border-radius: 0.75rem; padding: 0.9rem 1.2rem; }
+.starlight-aside__title { font-size: 0.95rem; font-weight: 500; }
+.starlight-aside__content { font-size: 0.97rem; }
+
+.table-scroll { overflow-x: auto; scrollbar-width: thin; }
+.sl-markdown-content .table-scroll > table { display: table; width: 100%; font-size: 0.92rem; line-height: 1.55; }
+.sl-markdown-content .table-scroll :is(th, td) { min-width: 6.5em; padding: 0.65rem 1.1rem 0.65rem 0; vertical-align: top; }
+.sl-markdown-content .table-scroll td:first-child > code { white-space: nowrap; }
+.sl-markdown-content .table-scroll td:nth-child(n + 3):last-child { min-width: 17em; }
+.sl-markdown-content .table-scroll th { color: var(--sl-color-gray-3); font-weight: 400; }
+
+.diagram { overflow-x: auto; padding: 1.4rem; border-radius: 0.9rem; background: var(--card); }
+.diagram svg { display: block; width: 100%; min-width: 660px; height: auto; }
+.diagram rect { fill: var(--card-over); stroke: var(--drawn); stroke-opacity: 0.6; }
+.diagram .store { stroke-opacity: 1; stroke-width: 1.5; }
+.diagram path { fill: none; stroke: var(--drawn); stroke-width: 1.3; }
+.diagram .optional { stroke: var(--sl-color-orange); stroke-dasharray: 3 6; }
+.diagram text { fill: var(--sl-color-gray-3); font: 300 13px Geologica, sans-serif; }
+.diagram .name { fill: var(--sl-color-white); font-weight: 400; font-size: 14px; }
+
+/* Below the page */
+.page-links { display: flex; flex-wrap: wrap; gap: 0.4rem 1.6rem; margin: 0; }
+.page-links a { color: var(--sl-color-gray-3); text-decoration: none; }
+.page-links a:hover { color: var(--sl-color-white); text-decoration: underline; }
+.pagination-links a { border-color: transparent; background: var(--card); box-shadow: none; }
+.pagination-links a:hover { background: var(--card-over); border-color: transparent; }
+
+/* The entrance: each list is a set of cards. */
+@media (min-width: 72rem) { :root:has(.hub) { --sl-content-width: 52rem; } }
+.hub .sl-markdown-content > ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 16.5rem), 1fr)); gap: 0.75rem; padding: 0; list-style: none; }
+.hub .sl-markdown-content > ul > li { position: relative; margin: 0; padding: 0.95rem 1.15rem 1.05rem; border-radius: 0.75rem; background: var(--card); color: var(--sl-color-gray-3); font-size: 0.93rem; line-height: 1.5; }
+.hub .sl-markdown-content > ul > li:hover { background: var(--card-over); }
+.hub .sl-markdown-content > ul > li > a:first-child { display: block; margin-bottom: 0.2rem; color: var(--sl-color-white); font-size: 1.02rem; font-weight: 400; text-decoration: none; }
+.hub .sl-markdown-content > ul > li > a:first-child::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }

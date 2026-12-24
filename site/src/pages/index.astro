@@ -1,3 +1,7 @@
+---
+import Code from '../components/Code.astro';
+---
+
 <!doctype html>
 <html lang="en">
   <head>
@@ -17,7 +21,7 @@
     <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
     <link rel="preload" href="assets/fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="styles.css">
-    <noscript><style>.coverage, .questions { display: none } .ask, .answers { display: block } .answers > div[hidden] { display: block; margin-top: 48px } [data-copy] { display: none }</style></noscript>
+    <noscript><style is:inline>.coverage, .questions { display: none } .ask, .answers { display: block } .answers > div[hidden] { display: block; margin-top: 48px } [data-copy] { display: none }</style></noscript>
     <title>Vela: observability that tells you what it can’t see</title>
   </head>
   <body class="home">
@@ -29,6 +33,7 @@
         <a class="brand" href="./"><img src="assets/vela-logo.svg" alt="Vela" width="167" height="40"></a>
         <nav aria-label="Primary">
           <a class="wide" href="#ask">Commands</a>
+          <a class="wide" href="#agents">For agents</a>
           <a class="wide" href="#how">How it works</a>
           <a href="docs/">Docs</a>
           <a href="https://github.com/dravengarden/vela">GitHub</a>
@@ -65,8 +70,8 @@
           </div>
           <div class="answers">
             <div role="tabpanel" id="p-status" aria-labelledby="t-status" tabindex="0">
-              <pre class="cmd"><code data-lang="sh">vela status --service checkout --from 1h --json</code></pre>
-              <pre><code data-lang="json">"coverage": "complete",
+              <Code lang="sh" class="cmd" is:raw>vela status --service checkout --from 1h --json</Code>
+              <Code lang="json" is:raw>"coverage": "complete",
 "services": [{
   "service": "checkout",
   "release": "1.4.0",
@@ -74,21 +79,21 @@
   "measurement_health": "healthy",
   "red": { "requests": 328, "failures": 102, "p95_ms": 5003.0 },
   "reasons": ["warning_episode_open"]
-}]</code></pre>
+}]</Code>
               <p>Service health and measurement health are separate. If telemetry stops arriving, the state is unknown, not healthy.</p>
             </div>
             <div role="tabpanel" id="p-compare" aria-labelledby="t-compare" tabindex="0" hidden>
-              <pre class="cmd"><code data-lang="sh">vela compare --service checkout --release 1.4.0 --against 1.3.0 --from 1h --json</code></pre>
-              <pre><code data-lang="json">"p95_ms": [5588.2, 235.9],
+              <Code lang="sh" class="cmd" is:raw>vela compare --service checkout --release 1.4.0 --against 1.3.0 --from 1h --json</Code>
+              <Code lang="json" is:raw>"p95_ms": [5588.2, 235.9],
 "errors": [68, 0],
 "samples": [600, 600],
 <mark>"comparable": false,
-"incomparable_reasons": ["incomplete_population"]</mark></code></pre>
+"incomparable_reasons": ["incomplete_population"]</mark></Code>
               <p>The numbers look conclusive. Vela still exits 3, because part of the population was never recorded.</p>
             </div>
             <div role="tabpanel" id="p-errors" aria-labelledby="t-errors" tabindex="0" hidden>
-              <pre class="cmd"><code data-lang="sh">vela errors compare --service checkout --release 1.4.0 --against 1.3.0 --from 1h --json</code></pre>
-              <pre><code data-lang="json">"coverage": "complete",
+              <Code lang="sh" class="cmd" is:raw>vela errors compare --service checkout --release 1.4.0 --against 1.3.0 --from 1h --json</Code>
+              <Code lang="json" is:raw>"coverage": "complete",
 "groups": [{
   "group": "v1:d3950e7b10aeebb5",
   "exception_type": "TimeoutError",
@@ -96,19 +101,19 @@
   "release_count": 34,
   "against_count": 0,
   "trace_ids": ["3685708fd594a6861aa73f181e657dc5", …]
-}]</code></pre>
+}]</Code>
               <p>Errors are grouped without a central service. Each group links to the traces that show it.</p>
             </div>
             <div role="tabpanel" id="p-trace" aria-labelledby="t-trace" tabindex="0" hidden>
-              <pre class="cmd"><code data-lang="sh">vela trace 8648f768686b7b1c59790ceb3c1de0aa --json</code></pre>
-              <pre><code data-lang="json">"coverage": "complete",
+              <Code lang="sh" class="cmd" is:raw>vela trace 8648f768686b7b1c59790ceb3c1de0aa --json</Code>
+              <Code lang="json" is:raw>"coverage": "complete",
 <mark>"trace_completeness": "unverified",</mark>
 "remote_peers": ["payments", "payments.example"],
 "entries": [
   { "kind": "span", "msg": "POST /checkout", "duration_ms": 5003.0 },
   { "kind": "span", "msg": "charge card", "duration_ms": 4999.0 },
   { "kind": "log", "msg": "checkout failed: payments timed out" }
-]</code></pre>
+]</Code>
               <p>Spans and logs share one timeline. The peers tell you which host to ask next.</p>
             </div>
           </div>
@@ -129,19 +134,51 @@
           <li>
             <h3>Store</h3>
             <p>New logs and traces are NDJSON, which <code>rg</code> and <code>jq</code> can read. Finished files become compressed columns, and <code>vela query --file</code> reads one on its own. Limits on age and size bound the disk use.</p>
-            <pre class="tree"><code data-lang="text">/var/lib/vela
+            <Code lang="text" class="tree" is:raw>/var/lib/vela
 ├─ logs/checkout/
 │  ├─ active-…42.jsonl
 │  └─ seg-…41.col
 ├─ traces/checkout/
-└─ raw-metrics-v1/</code></pre>
+└─ raw-metrics-v1/</Code>
           </li>
           <li>
             <h3>Ask</h3>
             <p>Readers take no locks and need no running server. They can also read local NDJSON/OTLP files or the systemd journal.</p>
-            <p>Plans use one thread, and a quarter of its time, unless you raise the limit.</p>
+            <p>A command uses at most four threads and 256 MiB unless you raise the limit. The server can be limited as well.</p>
           </li>
         </ol>
+      </section>
+
+      <section class="section split flip wrap" id="agents">
+        <div>
+          <h2>Find out whether your agent got better</h2>
+          <p>Record each run as a trace and each judgement as a log, with any OpenTelemetry SDK. Then compare two versions in SQL, with an interval that counts each task once, and put a run that failed next to one that passed.</p>
+          <p>Vela stores and compares. Your own code runs the agent and grades it.</p>
+          <p><a href="docs/tutorials/compare-agent-variants/">Compare two versions of an agent</a></p>
+        </div>
+        <div class="panel"><Code lang="sql" is:raw>SELECT paired_diff_ci(a.score_value,
+         t.variant = 'prompt-2', t.task_id) AS effect
+FROM trials AS t
+JOIN annotations AS a USING (trace_id)
+WHERE a.name = 'pass'</Code><Code lang="json" is:raw>"estimate": 0.367, "lo": 0.159, "hi": 0.574,
+"pairs": 30, "unpaired": 0</Code></div>
+      </section>
+
+      <section class="section split wrap">
+        <div>
+          <h2>Keep the numbers when the records are gone</h2>
+          <p>Logs of a year take too much space. A view keeps counts, sums and percentiles by the fields that you choose, for as long as you like.</p>
+          <p>Existing queries go on to work, and an answer that reaches removed records says which view has their numbers.</p>
+          <p><a href="docs/concepts/views/">How views work</a></p>
+        </div>
+        <div class="panel"><Code lang="toml" is:raw>[[views]]
+name = "http"
+fields = ["attributes.route", "attributes.status"]
+measures = { "attributes.duration_ms" = "auto" }
+step = "1h"
+max_age = "365d"</Code><Code lang="text" is:raw># coverage=partial rows=1 truncated=false
+# older records are gone, but view_http has their
+  numbers since 2026-12-21 10:00:00 UTC</Code></div>
       </section>
 
       <section class="section split wrap">
@@ -149,18 +186,17 @@
           <h2>Give an agent evidence, not a shell</h2>
           <p>An agent gets five read-only MCP tools with size limits. Results mark telemetry as untrusted data and carry the same coverage fields, so a missing log is not read as “no errors”.</p>
           <p>For other machines, <code>vela exec</code> runs as an SSH forced command. Its policy limits the operations, time window and result size, and refuses arbitrary paths.</p>
+          <p><a href="docs/guides/connect-an-agent/">Connect an agent</a></p>
         </div>
-        <div class="panel"><pre><code data-lang="json">{
+        <div class="panel"><Code lang="json" is:raw>{
   "mcpServers": {
     "vela": {
       "command": "vela",
       "args": ["mcp", "--stdio", "--data-dir", "/var/lib/vela"]
     }
   }
-}</code>
-
-<code data-lang="text">vela_describe   vela_status   vela_query
-vela_evidence   vela_job</code></pre></div>
+}</Code><Code lang="text" is:raw>vela_describe   vela_status   vela_query
+vela_evidence   vela_job</Code></div>
       </section>
 
       <section class="section split flip wrap">
@@ -169,7 +205,7 @@ vela_evidence   vela_job</code></pre></div>
           <p>Rules use a bounded expression language, a strict PromQL subset or SLO burn rates. <code>vela replay</code> runs a rule against retained history and shows when it would have fired, without sending anything.</p>
           <p>Live alerts go to a signed webhook of at most 4 KiB, with a reference back to the local evidence.</p>
         </div>
-        <div class="panel"><pre><code data-lang="toml">[[compute.rules]]
+        <div class="panel"><Code lang="toml" is:raw>[[compute.rules]]
 version = 1
 id = "checkout-errors"
 input = "log"
@@ -180,10 +216,8 @@ when = "recent_total &gt;= 5 &amp;&amp; recent_bad * 10 &gt; recent_total"
 
 [compute.rules.reduce]
 bad = { op = "count_if", expr = "level == 'error'" }
-total = { op = "count" }
-
-</code><code data-lang="sh">$ vela replay --config vela.toml \
-    --rule checkout-errors --since 24h --json</code></pre></div>
+total = { op = "count" }</Code><Code lang="sh" is:raw>$ vela replay --config vela.toml \
+    --rule checkout-errors --since 24h --json</Code></div>
       </section>
 
       <section class="section wrap" id="limits">
@@ -205,7 +239,7 @@ total = { op = "count" }
               <li>There is no dashboard. Vela is a command line, an SSH/Unix exec protocol, and a read-only stdio MCP server.</li>
               <li>A crash can lose the last moments of acknowledged logs. Vela does not sync every record to disk.</li>
               <li>Delivery is not exactly once. Retries can store a record twice.</li>
-              <li>Stored evidence is not redacted. Protect the data directory like the application itself.</li>
+              <li>Text that looks like a credential is removed before it is stored, but only common forms are known. Protect the data directory like the application itself.</li>
               <li>Vela is before 1.0, and formats can change between releases.</li>
             </ul>
           </div>
@@ -217,10 +251,10 @@ total = { op = "count" }
         <div class="split wrap">
           <div>
             <h2>Install Vela</h2>
-            <p>Download a verified GitHub Release binary archive (Linux x86_64/aarch64 or macOS Apple silicon) or install via the Nix flake. Collecting from journald needs Linux.</p>
+            <p>With Nix, or <a href="docs/install/#cargo">from source with Cargo</a>, on Linux and on Macs with Apple silicon. Collecting from journald needs Linux.</p>
             <div class="actions"><a class="button" href="docs/getting-started/">Get started</a><a href="docs/integration/">Connect an application</a></div>
           </div>
-          <div class="panel code"><button type="button" data-copy>Copy</button><pre><code data-lang="sh">nix profile install github:dravengarden/vela
+          <div class="panel code"><button type="button" data-copy>Copy</button><Code lang="sh" is:raw>nix profile install github:dravengarden/vela
 
 cat &gt; vela.toml &lt;&lt;'EOF'
 machine = "dev"
@@ -231,7 +265,7 @@ mode = "errors_slow"
 EOF
 
 vela config check --file vela.toml
-vela serve --config vela.toml</code></pre></div>
+vela serve --config vela.toml</Code></div>
         </div>
       </section>
     </main>
@@ -245,7 +279,7 @@ vela serve --config vela.toml</code></pre></div>
         <a href="https://github.com/dravengarden/vela/blob/main/skills/vela/SKILL.md">Agent skill</a>
       </nav>
     </footer>
-    <script src="sky.js" defer></script>
-    <script src="app.js" defer></script>
+    <script is:inline src="sky.js" defer></script>
+    <script is:inline src="app.js" defer></script>
   </body>
 </html>

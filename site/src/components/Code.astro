@@ -1,0 +1,21 @@
+---
+// A block of the landing page, coloured when the site is built. <mark> stays.
+import { codeToHtml } from 'shiki';
+import { night } from '../lib/themes.mjs';
+
+const { lang, class: name } = Astro.props;
+const raw = await Astro.slots.render('default');
+const text = raw.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
+// The marks are taken out, and put back as decorations.
+const decorations = [];
+let code = '';
+for (const part of text.split(/(<\/?mark>)/)) {
+	if (part === '<mark>') decorations.push({ start: code.length, end: 0, tagName: 'mark' });
+	else if (part === '</mark>') decorations.at(-1).end = code.length;
+	else code += part;
+}
+const html = await codeToHtml(code, { lang, theme: night, decorations });
+const inner = html.replace(/^<pre[^>]*>/, '').replace(/<\/pre>$/, '');
+---
+
+<pre class={name} tabindex="0" set:html={inner} />

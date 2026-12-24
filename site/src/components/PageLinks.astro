@@ -1,0 +1,12 @@
+---
+import { REPO, markdownUrl, sourceOfId } from '../lib/docs.mjs';
+
+const source = sourceOfId(Astro.locals.starlightRoute.entry.id);
+---
+
+{source && (
+	<p class="page-links">
+		<a href={`${REPO}/edit/main/${source}`}>Edit this page</a>
+		<a href={markdownUrl(source)}>View as Markdown</a>
+	</p>
+)}

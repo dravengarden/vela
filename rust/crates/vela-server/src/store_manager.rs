@@ -8873,9 +8873,28 @@ max_bytes = "256KiB"
         let mgr2 = StreamManager::open(&cfg, None).unwrap();
         let mut accepted = 0_u64;
         let mut hit_budget = false;
-        let big = "k".repeat(32 * 1024);
-        for i in 0..80 {
-            let out = mgr2.ingest_logs(vec![(Arc::clone(&kept_def), mk(format!("{i:03}-{big}")))]);
+        // Short random words: sealing in the background must not compress them
+        // faster than the loop writes, and they must not look like a secret.
+        let mut seed = 1_u64;
+        let mut big = || -> String {
+            (0..32 * 1024)
+                .map(|at| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    if at % 5 == 4 {
+                        ' '
+                    } else {
+                        char::from(b'a' + (seed % 26) as u8)
+                    }
+                })
+                .collect()
+        };
+        for i in 0..200 {
+            let out = mgr2.ingest_logs(vec![(
+                Arc::clone(&kept_def),
+                mk(format!("{i:03}-{}", big())),
+            )]);
             if out.accepted == 1 {
                 accepted += 1;
             } else {

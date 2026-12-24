@@ -1,6 +1,6 @@
 # Vela
 
-<p><a href="https://dravengarden.github.io/vela/"><img src="site/assets/vela-sky.jpg" width="100%" alt="Vela. Observability that tells you what it can't see. The constellation Vela in the night sky."></a></p>
+<p><a href="https://dravengarden.github.io/vela/"><img src="site/public/assets/vela-sky.jpg" width="100%" alt="Vela. Observability that tells you what it can't see. The constellation Vela in the night sky."></a></p>
 
 Vela keeps OpenTelemetry logs, metrics and traces on the machine that produced
 them. One binary collects them and answers questions about them. Every answer
@@ -37,7 +37,7 @@ exit code alone:
 | Another system answered and cannot prove that it sent everything | `unverified` | 3 |
 | No source could be read | `unavailable` | 1 |
 
-A result cut short by a limit also exits 3. The output above is shortened.
+If a limit cut the result, `truncated` is true. The output above is shortened.
 
 ## What you can ask
 
@@ -52,6 +52,9 @@ collector is stopped.
 | Which operations are slow? | `vela slow top` |
 | What happened to this request? | `vela trace <trace_id>` |
 | Which records match this filter? | `vela query`, `vela agg`, `vela metrics` |
+| Anything that needs a join or several steps | `vela sql` |
+| How was it a year ago, when the records are gone? | `vela sql` on a [view](docs/concepts/views.md) |
+| Is the new version of my agent better? | [`trials`, `annotations` and `paired_diff_ci`](docs/tutorials/compare-agent-variants.md) in `vela sql` |
 | When would this alert have fired? | `vela replay` |
 
 `vela query` can also read local `log_fs` stores, NDJSON/OTLP files, or
@@ -60,22 +63,24 @@ collector is stopped.
 
 ## Install
 
-Vela is distributed via GitHub Release binary archives (`x86_64-unknown-linux-musl`,
-`aarch64-unknown-linux-musl`, `aarch64-apple-darwin`) and the Nix flake:
+With Nix:
 
 ```bash
 nix profile install github:dravengarden/vela
 ```
 
-On Linux the Nix package uses the same static musl executable as the release
-archive. For development, build from source with Rust 1.97 or newer and a C compiler:
+Or from source with Rust 1.97 or newer and a C compiler:
 
 ```bash
 cargo install --locked --git https://github.com/dravengarden/vela vela-observability
 ```
 
 Vela runs on Linux (x86_64, aarch64) and macOS (Apple silicon). Collecting from
-journald needs Linux. See [docs/install.md](docs/install.md).
+journald needs Linux.
+
+This installs `main`, which this repository describes. The last release, 0.3.0, was still
+called Clio and does not have `vela sql`, views and the tables for evals. See
+[Install](docs/install.md).
 
 ## Quick start
 
@@ -96,8 +101,8 @@ vela status --data-dir /tmp/vela-example --service api --from 30m --json
 vela query --data-dir /tmp/vela-example --service api --from 30m --level error --json
 ```
 
-The example configuration leaves traces off. Set `mode = "errors_slow"` or
-`"full"` under `[signals.traces]` to use `vela trace` and `vela slow`.
+The example configuration stores failed and slow traces only. Set `mode = "full"` under
+`[signals.traces]` to store all of them.
 
 There is no Vela SDK. To move to another backend, change the endpoint. The
 [integration guide](docs/integration.md) has examples for Rust, Go, TypeScript
@@ -128,22 +133,26 @@ provides a read-only `vela exec` policy.
 - A crash can lose about the last second of acknowledged logs. Vela does not
   sync every record to disk, so that it does not slow the application down.
 - Delivery is not exactly once. A retry can store a record twice.
-- Stored evidence is not redacted. Protect the data directory like the
-  application itself.
+- Text that looks like a credential is removed before a record is stored, but only common
+  forms are known. Protect the data directory like the application itself.
 - Vela is before 1.0, and formats can change between releases.
 
 ## Documentation
 
-| Document | Use it to |
+| Page | Use it to |
 | --- | --- |
 | [Get started](docs/getting-started.md) | Store a first record and read an answer |
-| [Integration](docs/integration.md) | Connect an application and verify webhooks |
-| [Runbook](docs/runbook.md) | Operate Vela as a service |
-| [Query language](docs/query-language.md) | Write filters and read results |
-| [Architecture](docs/architecture.md) and [storage](docs/storage.md) | Understand the components and file formats |
-| [Living specs](specs/README.md) | Check what Vela guarantees |
-| [OpenAPI](spec/openapi.yaml) | Use the HTTP API and webhook contract |
-| [Agent skill](skills/vela/SKILL.md) | Teach a coding agent to use Vela |
+| [Connect an application](docs/integration.md) | Send logs, traces and metrics from Python, Node.js, Go or Rust |
+| [Compare two versions of an agent](docs/tutorials/compare-agent-variants.md) | Record trials, judge them, and get a confidence interval |
+| [Keep numbers longer than records](docs/guides/views.md) | Look back a year without a year of logs |
+| [Connect an agent](docs/guides/connect-an-agent.md) | Give a coding agent access that only reads |
+| [Configuration](docs/reference/configuration.md) and [commands](docs/reference/commands.md) | Look up a field or an option |
+| [Query language](docs/query-language.md) and [SQL](docs/reference/sql.md) | Write a query |
+| [Fix problems](docs/guides/troubleshooting.md) | Find out why a query is not complete, or a disk is full |
+| [Architecture](docs/architecture.md) and [guarantees](docs/product-contract.md) | Understand what Vela does and promises |
+
+All pages are in the [index](docs/INDEX.md). The binding rules are in the
+[specifications](specs/README.md), and the HTTP interface is in [OpenAPI](spec/openapi.yaml).
 
 ## Development
 

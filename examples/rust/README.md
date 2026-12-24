@@ -64,4 +64,5 @@ traces, log `exception.type` and `exception.message` with the trace ID.
 
 Run `vela errors top --from 1h --json`, then `vela errors show <group> --json`.
 Use `vela errors compare --release 1.4.0 --against 1.3.0 --json` for
-release counts. See [trace settings and diagnostics](../../docs/integration.md).
+release counts. See [Find and compare errors](../../docs/guides/errors.md) and
+[trace settings](../../docs/integration.md#configure-trace-evidence).

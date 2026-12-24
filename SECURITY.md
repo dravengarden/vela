@@ -53,7 +53,8 @@ Out of scope:
 
 - **Local ingress listener defaults and authentication boundary.**
   `vela serve` listens on loopback TCP `127.0.0.1:4318` by default (or a Unix
-  domain socket with mode `0660` when `unix_socket` is configured). The OTLP
+  domain socket when `unix_socket` is configured, with mode `0600`, or `0660` for
+  `unix_socket_group`). The OTLP
   ingestion endpoints (`/v1/logs`, `/v1/metrics`, `/v1/traces`) and local
   management endpoints (`/healthz`, `/stats`) are **unauthenticated**: host
   loopback isolation or Unix socket permissions are the trust boundary.
@@ -69,9 +70,10 @@ Out of scope:
 - **One writer per stream.** Only the process holding `owner.lock` creates,
   renames, or deletes files. Readers take no locks and never modify a store.
   The `otlp-*` metric emitter namespace is reserved for `vela serve`.
-- **Stored logs are not redacted.** Records are written locally as emitted by
-  the application. Keep secrets out of log bodies and attributes, or redact
-  them at the source before exporting OTLP.
+- **Redaction of stored records is a safety net.** Before a record is written, Vela
+  removes attributes with names such as `authorization`, and text that looks like a
+  credential. It knows common forms only, and does not know personal data. Keep secrets
+  out of log bodies and attributes, or remove them at the source.
 - **Outbound alerts are opt-in and sanitized.** Remote webhook sinks are
   disabled by default. When enabled, outbound `[[remote.webhook]]`
   payloads enforce attribute allowlists, strip sensitive keys and nested OTLP

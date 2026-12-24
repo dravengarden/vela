@@ -162,7 +162,9 @@ proprietary Vela SDKs or ingest child processes (`vela ingest` is retired). Use
 language recipes (`examples/rust`, `examples/go`, `examples/python`,
 `examples/typescript`), `examples/targets.toml`, `examples/pull-probes.toml`,
 `examples/burn-rate-rule.toml`, and `skills/vela/SKILL.md` against the shipped
-CLI, stdio MCP surface (`vela mcp --stdio`), and OpenAPI contract. The skill
+CLI, stdio MCP surface (`vela mcp --stdio`), and OpenAPI contract. Each recipe
+names every package and variable that its signals need: the Python recipe
+installs the logging instrumentation and selects `http/protobuf`. The skill
 directs callers to validate configuration, prefer bounded status/incident
 workflows, use explicit diagnostic windows, and inspect coverage, resolution,
 and freshness before drawing conclusions.

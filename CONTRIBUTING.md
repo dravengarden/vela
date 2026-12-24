@@ -14,13 +14,13 @@ cost of application impact or complexity will be declined (see the
   [docs/architecture.md](docs/architecture.md) to see which guarantee and
   which component your change touches. The design rationale lives in
   [docs/design/](docs/design/overview.md).
-- Contract changes (`record`, the `vela query --json` output, exit codes,
-  `contracts/` schemas, the ingest batch protocol, the `Logger` API) must update every SDK, the docs, and the
-  bundled [skill](skills/vela/SKILL.md) together.
+- Contract changes (`record`, the `--json` output, exit codes, the schemas in `contracts/`)
+  must update the specification, the docs and the bundled [skill](skills/vela/SKILL.md)
+  together.
 
 ## Development environment
 
-The repository pins Rust, Node, Go, and Python through Nix:
+The repository pins all tools through Nix:
 
 ```bash
 nix develop
@@ -32,12 +32,31 @@ Run every quality gate before opening a change:
 nix develop -c just check
 ```
 
-`just check` runs `cargo fmt --check`, `cargo clippy -D warnings`, and the
-Rust tests (plus a `wasm32` build of `vela-observability-core`), the TypeScript typecheck,
-tests, and build, `go vet` and `go test -race`, and the Python unit tests.
-The Go, TypeScript, and Python ingest tests run against a debug build of the
-CLI. Individual gates: `just check-rust`, `just check-ts`, `just check-go`,
-`just check-python`.
+| Command | Checks |
+| --- | --- |
+| `just check-rust` | Format, Clippy, all Rust tests, and a `wasm32` build of `vela-observability-core` |
+| `just check-edge` | The TypeScript bridge to the `wasm32` module |
+| `just check-spec` | OpenAPI, the specifications, and that every document is in the [index](docs/INDEX.md) |
+| `just check` | All of these |
+| `just release-tooling-check` | Licenses, shell scripts, workflows, private strings, and the website |
+
+### Documentation
+
+The Markdown files in `docs/` are the one source of the website, and GitHub shows them as well.
+`site/` turns them into pages with [Starlight](https://starlight.astro.build).
+
+```bash
+nix develop -c just site-check                    # build it, and check all links
+nix develop -c just site-dev                      # a preview that follows your edits
+```
+
+- A new page needs a `description`, one heading of the first level, a line in
+  [`docs/INDEX.md`](docs/INDEX.md) and a place in the menu, which is `site/nav.mjs`.
+- Link to files, not to addresses: `[SQL](reference/sql.md#limits)`. The build fails if the file
+  or the heading is not there.
+- If you rename a page or a heading that others may link to, add it to `MOVED` in `site/nav.mjs`.
+- Run each command that you show, and paste what it prints.
+- A Mermaid diagram needs its drawing in `site/src/diagrams/`. The build says how to make it.
 
 ### Correctness campaigns
 
@@ -100,21 +119,22 @@ seed with 0 minutes to run exactly one cycle.
 ## Repository layout
 
 ```text
-rust/      Cargo workspace: vela-observability-core, vela-observability-fs, vela-observability-otlp, vela-observability-sources, vela-transport, vela-observability
-go/        Go module github.com/dravengarden/vela/go (package vela)
-ts/        vela-observability-core (entry "." and "./node")
-python/    vela-sdk (src/vela_sdk)
-contracts/ JSON Schemas and shared fixtures used by every SDK
-docs/      Product documentation; docs/design/ holds the design records
-skills/    Agent skill for the vela CLI
+rust/      Cargo workspace with all crates of the command
+edge/      TypeScript bridge to the wasm32 module
+contracts/ JSON Schemas and shared fixtures
+spec/      OpenAPI and signing vectors
+specs/     Specifications and decisions: what must hold, and which test checks it
+docs/      Documentation; docs/design/ holds the design records
+site/      The website
+examples/  Configurations, and recipes for OpenTelemetry SDKs
+skills/    Agent skill for the vela command
+bench/     Benchmarks
 ```
 
 ## Code style
 
 - Rust 2024 edition; `cargo fmt` and `cargo clippy --all-targets` clean.
 - Keep changes minimal and focused. Comments explain *why*, not *what*.
-- SDKs have no runtime dependencies beyond the language standard library
-  (`vela-observability-fs` depends on `zstd`).
 - Never put private hostnames, internal domains, personal paths, or
   credentials in code, comments, fixtures, docs, or commit messages. Use
   `example.com` / `example.test` and generic paths such as
@@ -130,8 +150,8 @@ Use [Conventional Commits](https://www.conventionalcommits.org/) in English:
 ```
 
 Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`,
-`chore`. Scopes are a crate, SDK, or area, for example `fs`, `query`,
-`otlp`, `sources`, `cli`, `go`, `ts`, `python`, `docs`. The body explains why
+`chore`. Scopes are a crate or an area, for example `fs`, `query`, `sql`,
+`otlp`, `sources`, `cli`, `docs`. The body explains why
 the change is needed and any non-obvious trade-off. Reference issues with
 `Fixes #N` or `Refs #N`.
 
@@ -139,7 +159,7 @@ the change is needed and any non-obvious trade-off. Reference issues with
 
 - [ ] `nix develop -c just check` passes
 - [ ] User-visible changes are listed in `CHANGELOG.md` under `## [Unreleased]`
-- [ ] Docs, SDKs, and `skills/vela/` are updated together for contract changes
+- [ ] Docs and `skills/vela/` are updated together for contract changes
 - [ ] `README.md` or `ROADMAP.md` is updated when a capability boundary changes
 - [ ] No private hostnames, paths, or credentials were added
 

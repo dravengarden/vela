@@ -3,7 +3,7 @@
 ## 1. Node.js (Official OTel Auto-Instrumentation)
 
 ```bash
-npm install @opentelemetry/auto-instrumentations-node @opentelemetry/exporter-logs-otlp-proto
+npm install @opentelemetry/api @opentelemetry/auto-instrumentations-node
 
 OTEL_SERVICE_NAME=my-api \
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
@@ -144,4 +144,5 @@ traces, log `exception.type` and `exception.message` with the trace ID.
 
 Run `vela errors top --from 1h --json`, then `vela errors show <group> --json`.
 Use `vela errors compare --release 1.4.0 --against 1.3.0 --json` for
-release counts. See [trace settings and diagnostics](../../docs/integration.md).
+release counts. See [Find and compare errors](../../docs/guides/errors.md) and
+[trace settings](../../docs/integration.md#configure-trace-evidence).

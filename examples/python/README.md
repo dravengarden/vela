@@ -3,7 +3,7 @@
 ## Zero-Code Auto-Instrumentation (Recommended)
 
 ```bash
-pip install opentelemetry-distro opentelemetry-exporter-otlp
+pip install opentelemetry-distro opentelemetry-exporter-otlp opentelemetry-instrumentation-logging
 
 OTEL_SERVICE_NAME=my-worker \
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
@@ -11,8 +11,8 @@ OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf \
   opentelemetry-instrument python app.py
 ```
 
-Your application uses Python's standard `logging` module with zero OTel setup
-code:
+The last package sends the records of the `logging` module, which your application uses
+without any setup:
 
 ```python
 import logging
@@ -102,4 +102,5 @@ traces, log `exception.type` and `exception.message` with the trace ID.
 
 Run `vela errors top --from 1h --json`, then `vela errors show <group> --json`.
 Use `vela errors compare --release 1.4.0 --against 1.3.0 --json` for
-release counts. See [trace settings and diagnostics](../../docs/integration.md).
+release counts. See [Find and compare errors](../../docs/guides/errors.md) and
+[trace settings](../../docs/integration.md#configure-trace-evidence).

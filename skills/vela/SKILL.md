@@ -97,8 +97,8 @@ vela trace <32-hex-trace-id> --data-dir /var/lib/vela --from 2h --json
 ```
 
 Vela checks compressed payload integrity before using segment indexes.
-v5 supports trace, span and event lookups. v6 adds optional exact unit
-and substring pruning. Expect full scans for short needles.
+Lookups by trace, span and event, and filters on text, read only the blocks that can
+match. Expect full scans for texts with fewer than three letters in a row.
 
 **Cross-Machine Trace Playbook (zero centralized trace backend required):**
 1. Start from the `trace_id`, `machine`, and `from`/`to` window in an alert's `evidence_ref` (or any error log).
@@ -163,7 +163,9 @@ To compare runs of an agent or a job, start from the views `trials` (root spans
 with `task.id` or `variant`), `steps` (what happened in a trace, numbered) and
 `annotations` (judgements). `mean_ci`, `ratio_ci`, `diff_ci`, `paired_diff_ci`
 and `cuminc_ci` give intervals that count a session or a task once;
-`path_diff` puts two runs side by side. Read raw steps before you trust a score,
+`path_diff` puts two runs side by side. See the
+[tutorial](../../docs/tutorials/compare-agent-variants.md) and the
+[functions](../../docs/reference/statistics.md). Read raw steps before you trust a score,
 and report `clusters`, `unknown` and `max_cluster_share` with each estimate:
 
 ```bash
@@ -176,7 +178,8 @@ vela sql "SELECT paired_diff_ci(a.score_value, t.variant = 'new', t.task_id) AS 
 To see what an agent sent to its model, use `requests` (tokens, and messages `kept`, `added`
 and `removed` since the previous request), `context` (their ids), `messages` and `transcript`
 (with the text). They are experimental. Ask without `body` first, and look at `missing`.
-`docs/query-language.md` has queries for edits of a context and what they cost:
+[The guide](../../docs/guides/agent-contexts.md) has queries for edits of a context and what
+they cost:
 
 ```bash
 vela sql "SELECT run, span_id, input_tokens, cached_tokens, added, removed FROM requests WHERE removed > 0" \
@@ -285,11 +288,11 @@ instead of raising `--limit` blindly.
 
 ## Journal acquisition on Linux
 
-Use the [runbook](../../docs/runbook.md#journal-acquisition-on-linux)
-to set up `vela pull` as a separate UID with journal read, restricted
+Use the [guide](../../docs/guides/journal.md) to set up `vela pull` as a separate UID with journal read, restricted
 socket access and a private checkpoint. Validate with
 `vela pull check --config /etc/vela/pull.toml`. Upgrade serve first.
-Keep reader grants separate because local evidence is unredacted.
+Keep reader grants separate: redaction of stored records knows common forms of
+credentials only.
 
 Query stored logs with `--service journald` and inspect `systemd.unit`.
 The live journald source is read-only and unverified. Confirm sync by

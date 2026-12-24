@@ -2,8 +2,7 @@
 
 All notable changes to Vela are documented here. Vela was called Clio up to
 0.3.0, and is pre-1.0; this file
-records release-level changes. Every CLI distribution channel (GitHub Release archives, crates.io, npm, PyPI)
-shares one lockstep version.
+records release-level changes.
 
 ## [Unreleased]
 
@@ -37,15 +36,6 @@ shares one lockstep version.
   and the members of `otel.span`, such as the duration of a span.
 - `vela maintain --force-compact --config FILE` merges all blocks of raw metrics of a
   stopped server. It deletes no samples.
-- Reproducible reads with `capture_snapshot` and `snapshot`, and
-  `vela snapshot capture|verify`. Results state `reproducible` or
-  `snapshot_expired` with reasons.
-- Durable log and trace stream pins with `vela pin create|list|release` and the
-  opt-in, host-scoped `[pins_api]`.
-- `semi_join` and `left_join` assertion modes with typed `value_filter`.
-- Validated reference configuration profiles outside Core under
-  `examples/profiles/` (`infra-ops`, `agent-dev`, `frontier-eval`) and
-  `docs/profiles.md`.
 - `vela maintain --verify` reads every sealed segment in full and reports the
   damaged ones.
 - `[limits]` in `vela.toml` bounds the threads, memory, connections, ingest rate,
@@ -115,7 +105,7 @@ shares one lockstep version.
   store: it names each directory and changes nothing in them. Queries report
   `unsupported format` with incomplete coverage. Move the data directory away
   before you upgrade, see
-  [the runbook](docs/runbook.md#move-away-stores-of-another-version), and never
+  [Move away stores of another version](docs/guides/troubleshooting.md#move-away-stores-of-another-version), and never
   start an older version with the new one.
 - The filters of a segment use a fast hash instead of SHA-256, and bodies of errors
   have a column of their own. Ingest takes 14% less CPU time for traces and 6% less

@@ -28,10 +28,15 @@ with very-high-probability reliability and minimal application impact.
 - OTLP/HTTP collector for logs, metrics and traces including opt-in full
   traces. Use official OpenTelemetry SDKs.
 - Opt-in signed webhook delivery (`[[remote.webhook]]`) with episode budgets.
-- [Standalone Linux journal acquisition](docs/runbook.md#journal-acquisition-on-linux)
+- [Standalone Linux journal acquisition](docs/guides/journal.md)
   with grouped sync proof, explicit gap recovery and optional reader access.
-- v5 event indexes and v6 substring and unit pruning. Bounded aggregation
-  omits excess groups and reports partial coverage.
+- Columnar segments with filters, so that a query reads only the blocks that it
+  needs. Bounded aggregation omits excess groups and reports partial coverage.
+- Read-only SQL with `vela sql`, with [tables for evals](docs/concepts/evals.md) and
+  statistics. The tables of agent contexts are experimental.
+- [Views](docs/concepts/views.md) that keep numbers of logs and spans after the records
+  are gone.
+- `vela maintain --verify`, which reads every sealed segment and reports damage.
 - GitHub Release binary archives and Nix flake for Linux x86_64/aarch64 and
   macOS Apple silicon.
 
@@ -50,8 +55,9 @@ with very-high-probability reliability and minimal application impact.
 ### Aggregation and metrics
 
 - Configurable lateness and interval-file retention for `--emit-metrics`.
-- Views of raw metrics, and sums of numbers with fractions in views of logs and
-  spans, which need an exact sum that does not depend on the order.
+- Views of raw metrics, and plans that use sums of numbers with fractions from views
+  of logs and spans. These need an exact sum that does not depend on the order. SQL
+  has these sums already.
 
 ### Sources
 
@@ -67,8 +73,8 @@ with very-high-probability reliability and minimal application impact.
 
 ### Store maintenance
 
-- `vela maintain --verify`, renaming damaged segments with a `~` suffix
-  (journald style) so they are skipped without rescanning.
+- Renaming damaged segments with a `~` suffix (journald style), so that they are
+  skipped without reading them again.
 - Lower OS CPU and I/O priority for background compression.
 
 ## Deferred

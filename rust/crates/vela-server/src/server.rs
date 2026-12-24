@@ -770,6 +770,7 @@ fn pin_trusted_socket_parent(
             .map_err(|e| format!("resolve cwd for unix socket: {e}"))?
             .join(parent_dir)
     };
+    let abs = vela_fs::fs_security::normalize_macos_os_prefix(&abs);
     // SAFETY: `geteuid` has no preconditions.
     let euid = unsafe { libc::geteuid() };
     let root_c = CString::new("/").expect("static root");

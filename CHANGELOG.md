@@ -203,6 +203,8 @@ shares one lockstep version.
 
 ### Fixed
 
+- `vela` builds for macOS again, and `vela serve` on macOS accepts a Unix socket below
+  `/var` and `/tmp`, which are links there.
 - A metric whose exporter begins to declare its type or unit can be queried across
   that moment. Such queries failed with `METRIC_IDENTITY` or `METRIC_TYPE`.
 - `vela pull` keeps the priority of journal entries as their severity. All were `info`.

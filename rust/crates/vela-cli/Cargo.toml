@@ -33,6 +33,7 @@ vela-observability-sources.workspace = true
 vela-observability-server.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
 
@@ -45,7 +46,6 @@ webpki-roots.workspace = true
 ureq.workspace = true
 httparse = "1"
 httpdate = "1"
-sha2.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { version = "0.1", features = ["override"] }

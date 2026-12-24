@@ -1506,7 +1506,8 @@ fn apply_and_verify_dir_fd(
 /// Normalize those three exact prefixes before `openat(O_NOFOLLOW)` directory walks so macOS
 /// temp/system paths work while still rejecting every other symlink component.
 #[cfg(target_os = "macos")]
-pub(crate) fn normalize_macos_os_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+#[must_use]
+pub fn normalize_macos_os_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
     for (alias, target) in [
         ("/var", "/private/var"),
         ("/tmp", "/private/tmp"),
@@ -1522,7 +1523,8 @@ pub(crate) fn normalize_macos_os_prefix(path: &Path) -> std::borrow::Cow<'_, Pat
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn normalize_macos_os_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+#[must_use]
+pub fn normalize_macos_os_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
     std::borrow::Cow::Borrowed(path)
 }
 

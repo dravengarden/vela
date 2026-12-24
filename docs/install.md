@@ -1,107 +1,108 @@
 ---
-description: Explains how to install and upgrade the Vela CLI through supported distribution channels.
+description: Install, upgrade and remove the vela command with Nix, Cargo or a release archive.
 ---
 
 # Install
 
-Vela ships one static command-line executable (`vela`), which runs both the
-local OTLP/HTTP telemetry blackbox (`vela serve`) and the offline diagnostic
-CLI (`vela query`, `vela trace`, `vela agg`, `vela metrics`, `vela stats`,
-`vela config check`, `vela webhook test`). Distribution uses the Nix flake and
-GitHub Release binary archives only.
+Vela is one executable, `vela`. It is the collector (`vela serve`) and all commands that read.
 
-| Channel | Artifact |
-|---|---|
-| GitHub Release | `vela-VERSION-TRIPLE.tar.gz` + `.sha256` sidecar |
-| Nix flake | `github:dravengarden/vela` (default package `vela`) |
-| Source build | `cargo install --locked --git https://github.com/dravengarden/vela vela-observability` |
+## Which version
 
-## Supported CLI platforms
+> [!IMPORTANT]
+> The last release is **0.3.0**, from when Vela was still called Clio. Its command is `clio`.
+> These pages describe `main`, so install from there with Nix or Cargo until the next release.
+
+### Unreleased features
+
+These are on `main` and not in 0.3.0:
+
+- [SQL](reference/sql.md) with `vela sql`
+- [Views](concepts/views.md), which keep numbers after the records are gone
+- The tables and [statistics functions](reference/statistics.md) for [evals](concepts/evals.md)
+- `[limits]`, `vela pull status`, `vela maintain --verify` and more, all in the
+  [changelog](../CHANGELOG.md)
+
+`vela --version` on `main` still prints `0.3.0`. To check that you have these features, run
+`vela sql --schema`.
+
+`main` stores data in another format than 0.3.0, and does not read the old one. Read
+[Move away stores of another version](guides/troubleshooting.md#move-away-stores-of-another-version)
+before you upgrade.
+
+## Platforms
 
 | Target | Binary |
 |---|---|
-| `x86_64-unknown-linux-musl` | static Linux ELF, no dynamic libc |
-| `aarch64-unknown-linux-musl` | static Linux ELF, no dynamic libc |
-| `aarch64-apple-darwin` | macOS 11+, Apple silicon |
+| `x86_64-unknown-linux-musl` | Static, runs on any Linux distribution |
+| `aarch64-unknown-linux-musl` | Static, runs on any Linux distribution |
+| `aarch64-apple-darwin` | macOS 11 or newer, Apple silicon |
 
-The Nix default package and the x86_64 archive use the same static musl
-executable (`nix build .#vela-static`). Cargo builds are for development.
-The Linux binaries run on any glibc or musl distribution. Other platforms can
-build from source with Cargo.
+Collecting the systemd journal needs Linux. Other platforms can build from source.
 
-## CLI from a GitHub Release archive
-
-Download the archive for your target and its `.sha256` sidecar from
-<https://github.com/dravengarden/vela/releases>, then verify and install:
-
-```bash
-version=0.4.0
-target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin
-sha256sum -c "vela-$version-$target.tar.gz.sha256"   # macOS: shasum -a 256 -c
-tar -xzf "vela-$version-$target.tar.gz"
-install -m 0755 "vela-$version-$target/vela" ~/.local/bin/vela
-vela --version
-```
-
-Each archive contains exactly `vela`, `LICENSE`, and `README.md` in one
-top-level `vela-VERSION-TARGET/` directory. With the GitHub CLI you can fetch
-both files in one step:
-
-```bash
-gh release download "v$version" --repo dravengarden/vela \
-  --pattern "vela-$version-$target.tar.gz*"
-```
-
-## CLI via Nix flake
+## Nix
 
 ```bash
 nix profile install github:dravengarden/vela
 vela --version
 ```
 
-Or run once without installing:
+This is the current `main`. To stay on one state, name its commit:
+`github:dravengarden/vela/<commit>`. To run it once without installing:
 
 ```bash
 nix run github:dravengarden/vela -- --version
 ```
 
-## CLI from source
+## Cargo
 
-Building requires Rust 1.97 or newer and a C compiler (for the bundled zstd
-library).
+You need Rust 1.97 or newer and a C compiler. The build takes several minutes.
 
 ```bash
 cargo install --locked --git https://github.com/dravengarden/vela vela-observability
 vela --version
 ```
 
-## Application integration
+## Release archive
 
-Vela ships **no proprietary language SDKs**. Applications use official
-OpenTelemetry SDKs (or native `tracing` / `slog` / `logging` bridges) exporting
-standard OTLP/HTTP to a local `vela serve` process (`http://127.0.0.1:4318`).
+Releases after 0.3.0 have an archive for each target on
+<https://github.com/dravengarden/vela/releases>, with a `.sha256` file next to it. Set the
+version that you want, then download, verify and install:
 
-See [docs/integration.md](integration.md) for Rust, Go, TypeScript, Python,
-and signed webhook receiver examples.
+```bash
+version=X.Y.Z
+target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin
+gh release download "v$version" --repo dravengarden/vela \
+  --pattern "vela-$version-$target.tar.gz*"
+sha256sum -c "vela-$version-$target.tar.gz.sha256"   # macOS: shasum -a 256 -c
+tar -xzf "vela-$version-$target.tar.gz"
+install -m 0755 "vela-$version-$target/vela" ~/.local/bin/vela
+vela --version
+```
 
-## Upgrade and uninstall
+Without the GitHub CLI, download both files from the page of the release. Each archive has
+exactly `vela`, `LICENSE` and `README.md` in one directory.
 
-Install the new version through the same channel; every channel replaces the
-previous `vela` in place.
+Linux binaries are built in pinned Nix environments. Those for macOS are built on a Mac and
+signed. Every archive is checked for private paths and strings before it is published.
 
-| Channel | Uninstall |
+## Upgrade
+
+Install the new version the same way, then restart `vela serve`. Read the
+[changelog](../CHANGELOG.md) first: before 1.0, a version can change the format of the stored
+data. If it does, the server does not start, and says which directories to move away.
+
+## Remove
+
+| Installed with | Remove with |
 |---|---|
-| Archive | delete the installed `vela` file |
-| Nix profile | `nix profile remove vela` |
-| Source build | `cargo uninstall vela-observability` |
+| Nix | `nix profile remove vela` |
+| Cargo | `cargo uninstall vela-observability` |
+| Archive | Delete the file `vela` |
 
-Vela's stores and configuration (`sources.json`, stream directories) are
-owned by your applications and are never removed by an uninstall.
+Your data and configuration stay where they are. Delete the data directory yourself if you no
+longer need it.
 
-## Verifying what you installed
+## Next
 
-Every GitHub Release binary archive carries a matching `<file>.sha256`
-sidecar. Linux binaries are built in pinned Nix environments and checked for
-static ELF hygiene; macOS Apple silicon binaries are built natively, signed,
-and checked for Mach-O hygiene. Every archive is scanned for build and private
-paths before publication.
+- [Get started](getting-started.md): store a first record.
+- [Connect an application](integration.md).

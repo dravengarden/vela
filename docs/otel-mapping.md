@@ -4,10 +4,12 @@ description: Describes the mapping between OpenTelemetry fields and Vela records
 
 # OpenTelemetry mapping
 
+This page says how each field of OpenTelemetry is stored and queried. Read it if you process
+the files yourself, or if a value does not look as you expect.
+
 Vela stores logs in the OpenTelemetry (OTel) logs data model and computes
-metrics as OTel delta data points. This document maps Vela's local JSON to
-the OTel model and explains the conversions Vela performs. Rationale is in
-[design/data-model.md](design/data-model.md).
+metrics as OTel delta data points. The rationale is in the
+[design of the data model](design/data-model.md).
 
 ## `record` and `LogRecord`
 
@@ -72,9 +74,8 @@ grouping. A record without a definition, or whose definition has no
 | kvlist | JSON object; if it contains the key `@t`, `{"@t":"kvlist","v":[[k,v],...]}` |
 | empty | Omitted (`null` inside arrays and kvlists) |
 
-Readers keep integers exact: Rust uses `serde_json`, Go `UseNumber`, Python
-`int`, and the TypeScript SDK writes times as `bigint` and accepts `bigint`
-attribute values without passing them through `number`.
+Vela keeps integers exact. A program that reads these files must do so too: times in
+nanoseconds do not fit into the `number` of JavaScript.
 
 ## Severity
 
@@ -93,9 +94,7 @@ OTel severity number ranges map to Vela's six levels, which `--level`,
 When `severity_number` is absent or 0, the level is parsed from
 `severity_text` (`trace`, `debug`, `info`, `warn`/`warning`,
 `err`/`error`, `crit`/`critical`/`fatal`, case-insensitive); otherwise it is
-`info`. The SDK `Logger` calls (`trace`, `debug`, `info`, `warn`, `error`,
-`fatal`) write only the canonical number (1, 5, 9, 13, 17, 21) and omit
-`severity_text`.
+`info`.
 
 OTLP/JSON accepts `severityNumber` as a number or as an enum name such as
 `SEVERITY_NUMBER_ERROR2` (= 18).
@@ -146,8 +145,7 @@ Legacy rows (the Vela 0.1 shape, `contracts/legacy-row.json`) in a file that
 `id`, `trace_id`, `msg`, `fields`) in query output, and the 0.1 filters
 (`--where`, `--code`, `--service`) behave as in Vela 0.1.
 
-When a legacy row is written (`LogFsStore::write_legacy_row` or
-`vela emit --dir`), it is stored as `record`:
+When a Rust application writes a legacy row (`LogFsStore::write_legacy_row`), it is stored as `record`:
 
 | Legacy row field | `record` |
 | --- | --- |
@@ -201,7 +199,7 @@ One interval file:
 ```
 
 - `sum` and `gauge` values are `{"as_int": n}` or `{"as_double": x}` flattened
-  into the point. Vela 0.2 itself emits only sums and histograms.
+  into the point. Vela itself emits only sums and histograms.
 - `exp_histogram` points carry `scale`, `count`, `sum`, `min`, `max`,
   `zero_count`, `zero_threshold`, and `positive`/`negative` buckets
   (`offset`, `bucket_counts`), as in OTel. Recording starts at scale 20 and
@@ -232,16 +230,15 @@ request once for its run. The span keeps lists of ids:
 Clients need no change: a list and JSON text of a list both work. So a request may
 have a context far above the record limit of 1 MiB; a single message above it is cut
 and marked. `vela sql` puts contexts together again: see
-[Agent contexts](query-language.md#agent-contexts). The messages are in
+[Agent contexts](guides/agent-contexts.md). The messages are in
 `<data_dir>/traces/_messages.<service>/`, a stream with the retention of the spans. It
 counts towards `max_streams`; if there is no room, the span keeps the text.
 
 The other trace modes do not keep these attributes, and spans stored by an older
 version stay as they are.
 
-## Not mapped in 0.2.0
+## Not mapped
 
-- OTLP metrics and traces import.
-- Span storage and span summaries; logs keep `trace_id`/`span_id` for
-  correlation.
-- `log.record.uid` (still in development upstream) is not interpreted.
+- Metrics of the type summary are refused.
+- `log.record.uid` is stored like any attribute and has no effect. To let a later record
+  replace an earlier one, use [`vela.key`](storage.md#superseded-records-keys).

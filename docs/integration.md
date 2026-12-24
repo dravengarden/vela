@@ -1,250 +1,210 @@
 ---
-description: Shows how to integrate applications using official OpenTelemetry SDKs and receive signed webhooks.
+description: Send logs, traces and metrics from Python, Node.js, Go and Rust with the official OpenTelemetry SDKs.
 ---
 
-# Integrating with Vela
+# Connect an application
 
-Vela ships **no proprietary client SDKs**. Applications instrument with
-standard OpenTelemetry SDKs (or native logging bridges) and export OTLP/HTTP
-to a local `vela serve` instance. Alert receivers integrate against the
-OpenAPI 3.1 contract in [`spec/openapi.yaml`](../spec/openapi.yaml) and the
-deterministic signing vectors in [`spec/vectors/`](../spec/vectors/).
+There is no Vela SDK. An application uses the official OpenTelemetry SDK of its language and
+sends to `vela serve` on the same machine. If you leave Vela, you change one address.
 
-## 1. Run `vela serve`
+You need a running collector: see [Get started](getting-started.md).
 
-Start with a validated configuration ([`examples/vela.toml`](../examples/vela.toml)):
+## Point the SDK at Vela
 
-```bash
-vela config check --file /etc/vela/vela.toml --json
-vela serve --config /etc/vela/vela.toml
-```
-
-By default `vela serve` binds `http://127.0.0.1:4318` (and optionally a local
-Unix domain socket such as `/run/vela/otlp.sock`) and accepts standard
-OTLP/HTTP (`application/x-protobuf` or `application/json`, optional
-`Content-Encoding: gzip`) on:
-
-- `POST /v1/logs` — enabled by default; stored under `<data_dir>/logs/<service>/`
-- `POST /v1/metrics` — enabled by default; stored under `<data_dir>/raw-metrics-v1/`
-- `POST /v1/traces` — `mode = "off"` by default (`off | errors_slow | summary | full`); stored under `<data_dir>/traces/<service>/`
-- `GET /healthz`, `GET /stats` — local loopback liveness and self-observability
-
-## 2. Instrument Applications (Official OTel SDKs)
-
-Point any OpenTelemetry-instrumented process at local Vela with standard
-environment variables — zero Vela code in your application:
+These variables work for every language:
 
 ```bash
-export OTEL_SERVICE_NAME="my-api"
-export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
-export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_SERVICE_NAME=my-api
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_RESOURCE_ATTRIBUTES=service.version=1.4.0,deployment.environment.name=production
 ```
 
-### Python (Zero-Code Auto-Instrumentation)
+`service.name` decides where the data is stored, and `service.version` lets you compare
+releases. Set the protocol: some SDKs use gRPC by default, which Vela does not receive.
+
+## Python
 
 ```bash
-pip install opentelemetry-distro opentelemetry-exporter-otlp
-OTEL_SERVICE_NAME=my-api \
-OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
-  opentelemetry-instrument python app.py
+pip install opentelemetry-distro opentelemetry-exporter-otlp opentelemetry-instrumentation-logging
+opentelemetry-instrument python app.py
 ```
 
-Your application uses standard `logging.error(...)` with zero OTel setup code.
+Your code uses the `logging` module as always:
 
-### Node.js / TypeScript
+```python title="app.py"
+import logging
+
+logging.error("upstream timeout", extra={"http.route": "/v1", "latency_ms": 120})
+```
+
+Without the package `opentelemetry-instrumentation-logging`, logs are not sent. For traces of
+your web framework and database, run `opentelemetry-bootstrap -a install`.
+
+## Node.js
 
 ```bash
-npm install @opentelemetry/auto-instrumentations-node @opentelemetry/exporter-logs-otlp-proto
-OTEL_SERVICE_NAME=my-api \
-OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
-  node --require @opentelemetry/auto-instrumentations-node/register dist/server.js
+npm install @opentelemetry/api @opentelemetry/auto-instrumentations-node
+node --require @opentelemetry/auto-instrumentations-node/register server.js
 ```
 
-For edge runtimes (e.g. Workers) or browsers where the Node SDK does not run,
-send a minimal OTLP/HTTP JSON `POST /v1/logs` with `fetch` (see
-[`examples/typescript/README.md`](../examples/typescript/README.md)).
+This sends traces of HTTP servers, clients and common libraries, and logs of Pino, Winston and
+Bunyan. It does not send `console.log`.
 
-### Go (`log/slog` + Official OTel SDK)
+In a browser or an edge worker, send JSON with `fetch` to an endpoint of your own that checks
+who sends, and pass it on from there. The
+[TypeScript example](../examples/typescript/README.md) has the code.
 
-Register the service once in `main()` and use Go's standard `log/slog`
-everywhere else (see [`examples/go/README.md`](../examples/go/README.md)):
+## Go
+
+Set up the exporter once in `main()`, and use `log/slog` everywhere else:
 
 ```go
-exp, err := otlploghttp.New(ctx) // honors OTEL_EXPORTER_OTLP_ENDPOINT (default 127.0.0.1:4318)
+exp, err := otlploghttp.New(ctx, otlploghttp.WithInsecure()) // reads OTEL_EXPORTER_OTLP_ENDPOINT
 lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewBatchProcessor(exp)))
 defer lp.Shutdown(ctx)
 slog.SetDefault(otelslog.NewLogger("my-api", otelslog.WithLoggerProvider(lp)))
 
-// Anywhere in the codebase:
+// Anywhere in the code:
 slog.ErrorContext(ctx, "upstream timeout", slog.String("http.route", "/v1"), slog.Int64("latency_ms", 120))
 ```
 
-### Rust (`tracing` + Official OTel SDK)
+The [Go example](../examples/go/README.md) is a complete file with its imports.
 
-Initialize `opentelemetry-otlp` + `opentelemetry-appender-tracing` once in
-`main()` and write standard `tracing::info!` / `tracing::error!` everywhere
-else (see [`examples/rust/README.md`](../examples/rust/README.md)):
+## Rust
+
+Set up `opentelemetry-otlp` and `opentelemetry-appender-tracing` once in `main()`, and use the
+macros of `tracing` everywhere else:
 
 ```rust
 tracing::error!(http.route = "/v1", latency_ms = 120, "upstream timeout");
 ```
 
-### Triggering Critical Remote Alerts
+The [Rust example](../examples/rust/README.md) has the dependencies and the setup.
 
-To route a critical fault through a configured `[[remote.webhook]]` sink
-(default `min_severity = "fatal"`), emit an OTLP `FATAL` (`severity_number` 21–24)
-log record — or set `min_severity = "error"` on the webhook sink if using
-standard `ERROR` (17–20) calls — with an optional stable `vela.episode_key`
-attribute for storm deduplication:
-
-- Rust (`tracing`): `tracing::error!` emits OTLP `ERROR` (17). Pair it with
-  `min_severity = "error"` on `[[remote.webhook]]`, or emit an OTLP `FATAL`
-  record directly through the OpenTelemetry `Logger` with
-  `opentelemetry::logs::Severity::Fatal` and attribute `vela.episode_key`.
-- Go: `slog.Log(ctx, slog.LevelError+4, "primary db unreachable", slog.String("vela.episode_key", "db.primary.down"))`
-
-Vela automatically redacts secrets, caps the payload at `<= 4096` bytes,
-applies `EpisodeBudget` storm protection, attaches `evidence_ref` pointing to
-the local stream and `trace_id`, and signs the HTTP POST.
-
-## 3. Receive Signed Webhooks (`spec/openapi.yaml`)
-
-Every outbound webhook follows `webhooks.velaAlert` in
-[`spec/openapi.yaml`](../spec/openapi.yaml):
-
-1. Read `X-Vela-Timestamp`, `X-Vela-Delivery-Id`, `X-Vela-Signature`, and the
-   raw UTF-8 request body bytes.
-2. Reject if `|now_unix_seconds - int(X-Vela-Timestamp)| > 300`.
-3. Compute `expected = "sha256=" + hex(HMAC-SHA256(secret, f"{timestamp}.{raw_body}"))`
-   and compare against `X-Vela-Signature` in constant time.
-4. Parse the authenticated JSON body, assert that `X-Vela-Delivery-Id` equals
-   the signed `event.event_id` field (rejecting any mismatch), and deduplicate
-   retries using the authenticated `event.event_id`.
-5. Validate your receiver against [`spec/vectors/webhook-signed.json`](../spec/vectors/webhook-signed.json)
-   and test live delivery with:
+## Check that it arrives
 
 ```bash
-vela webhook test --config /etc/vela/vela.toml --sink critical-alerts
+vela status --data-dir /var/lib/vela --service my-api --from 15m
+vela query --data-dir /var/lib/vela --service my-api --from 15m
 ```
 
-## Metrics from applications and exporters
+If nothing is there, look at `ingest` in `curl -s http://127.0.0.1:4318/stats`. If the numbers
+are 0, the application did not send. If `traces_dropped_by_policy` grows, the
+[trace mode](#configure-trace-evidence) drops your traces.
 
-Send gauges, sums and explicit or exponential histograms over OTLP/HTTP.
-Set delta or cumulative temporality for sums and histograms. Preserve start
-timestamps across a counter lifetime and use `NO_RECORDED_VALUE` for stale
-points. Summaries are unsupported. Inspect partial success counts before
-retrying. Resending a visible delta can count it twice.
+## What Vela receives
 
-For a Prometheus text or OpenMetrics endpoint use [standalone pull](runbook.md#prometheus-acquisition-and-metric-rules).
-Keep target credentials and journal permissions separate from the store.
-Use [metric queries](query-language.md#raw-metric-queries) to inspect samples.
+`vela serve` takes OTLP over HTTP, as Protobuf or JSON, also compressed with gzip:
 
-## Capture failures and correlate requests
+| Address | Data | Default |
+| --- | --- | --- |
+| `POST /v1/logs` | Logs | On |
+| `POST /v1/metrics` | Metrics | On |
+| `POST /v1/traces` | Traces | **Off**, see [below](#configure-trace-evidence) |
+| `GET /healthz`, `GET /stats` | State of the collector itself | On |
 
-Set `OTEL_RESOURCE_ATTRIBUTES=service.version=1.4.0,deployment.environment.name=production`
-alongside `OTEL_SERVICE_NAME`. Add `vcs.ref.head.revision` when available.
-Release metadata stays separate from grouping, so the same error can be
-compared across builds. The Python and Node.js zero-code recipes above
-capture supported frameworks. Check the resulting telemetry before adding
-hooks to avoid reporting the same exception twice.
+It listens on `127.0.0.1:4318`, on a Unix socket, or both. The address has no authentication, so
+keep it on the machine.
 
-At an exception or panic boundary, record an OpenTelemetry `exception` event
-on the current span with `exception.type`, a sanitized `exception.message`
-and `exception.stacktrace`. Set status to Error if the operation failed.
-An Ok span or an Unset span with only an exception records handled evidence.
-An Unset span with nonempty `error.type` counts as a failure. For capture
-independent of sampling, emit an OTLP log with the same attributes and
-active trace and span IDs. ERROR/FATAL logs (severity number 17 or higher)
-count as failures. Lower severities with exception attributes count as handled.
-Counts measure records, so an event and a log may describe one failure.
+## Configure trace evidence
 
-Use a bounded SDK batch queue, for example 256 records and batches of 16,
-a short export timeout and a finite retry budget. Cap stacks at 8 KiB and
-breadcrumbs at 32 entries and 3 KiB combined. Strip credentials, personal
-data, locals and request bodies at the source. Never block a panic hook on
-network I/O. Preserve the previous hook and normal exception propagation.
-For browsers, send only through a trusted, authenticated, rate-limited
-application endpoint. Keep Vela on loopback or a local socket.
+Traces are off until you choose a mode:
 
-Extract W3C `traceparent` on inbound requests with the SDK propagator and
-inject the active context on outbound requests. To let a trusted browser
-correlate a response, generate a Server-Timing response header from the
-**server span** using the current IDs and flags. For example,
+```toml
+[signals.traces]
+mode = "errors_slow"
+```
+
+| Mode | Stores |
+| --- | --- |
+| `off` | Nothing |
+| `errors_slow` | Failed spans, spans with an exception, and slow ones, with the spans above them |
+| `summary` | Every span, with at most 16 attributes and without events |
+| `full` | Every span with everything. Needed for [evals](concepts/evals.md) |
+
+With `errors_slow`:
+
+| Option under `signals.traces` | Effect |
+| --- | --- |
+| `slow_threshold_ms` | What is slow. 1,000 by default |
+| `slow_threshold_by_kind` | A threshold for each kind, such as `{ server = 500 }` |
+| `keep_if` | Stores more, by an expression |
+| `retain_if` | Stores less, by an expression |
+| `diagnostic_max_bytes` | How much of the attributes and events of a span stays, 2 to 16 KiB |
+| `pending_ancestor_max_entries`, `pending_ancestor_ttl` | How long Vela remembers spans above a failed one that arrive later |
+
+A healthy, fast request leaves no trace then, and the siblings of a failed span can be missing.
+To know how many requests there were all the same, let Vela count them before it drops them:
+
+```toml
+[signals.traces.red_metrics]
+enabled = true
+include_release = true
+```
+
+These RED metrics (rate, errors, duration) are written every 15 seconds, and `vela status` and
+`vela compare` use them. A service has at most 2,000 series, so use names of operations that
+repeat, not ones with ids in them.
+
+To record what an agent sends to its model, read
+[See what an agent sent to its model](guides/agent-contexts.md).
+
+## Errors and traces
+
+`vela errors` groups failures, and it can show a trace for each if your application does this:
+
+- **At an exception**, record an `exception` event on the current span with `exception.type`,
+  `exception.message` and `exception.stacktrace`. Set the status to Error if the operation
+  failed. The automatic instrumentation of Python and Node.js does it for the frameworks that it
+  knows.
+- **If you sample traces**, also send a log with the same attributes and the ids of the trace
+  and span. One failure can then count twice.
+- **Between services**, pass the header `traceparent` on. The SDKs do it for the HTTP clients
+  that they know.
+
+What counts as a failure:
+
+| Record | Counts as |
+| --- | --- |
+| Span with the status Error | Failure |
+| Span without a status, but with `error.type` | Failure |
+| Span with the status Ok, or none, and an exception | Handled |
+| Log with severity 17 or higher | Failure |
+| Log with lower severity and exception attributes | Handled |
+
+To find the trace of a request that a user complains about, return its id in the response.
+Take the ids from the server span, not from a header of the request:
 
 ```http
 Server-Timing: traceparent;desc="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 ```
 
-Use the 32-hex trace ID with `vela trace`. Avoid reflecting arbitrary
-request headers and sharing trace-specific responses through public caches.
+The 32 digits after `00-` are the trace id for `vela trace`. Do not let a shared cache keep such
+a response.
 
-### Configure trace evidence
+### Do not harm the application
 
-In [the example configuration](../examples/vela.toml), change
-`signals.traces.mode` from `off` to `errors_slow` to retain failed,
-exception-bearing and slow spans. Healthy fast roots need a qualifying
-descendant or an explicit match. Earlier siblings may be absent.
+- Let the SDK send in batches from a bounded queue, with a short timeout. If Vela is down, the
+  SDK drops telemetry and the application goes on.
+- Never wait for the network in a panic hook, and call the hook that was there before.
+- Remove passwords, personal data and request bodies before you log them. Vela removes text that
+  looks like a credential, but knows only common forms.
+- Keep stack traces short, for example 8 KiB.
 
-| Option under `signals.traces` | Effect |
-| --- | --- |
-| `diagnostic_max_bytes` | Serialized diagnostic budget from 2 to 16 KiB, default 16 KiB |
-| `pending_ancestor_max_entries`, `pending_ancestor_ttl` | Track up to four parent hops across batches, default 64,000 entries for 60 seconds |
-| `slow_threshold_by_kind` | Override the default 1,000 ms threshold, e.g. `{ server = 500 }` |
-| `keep_if` | Add matches via a CEL expression or typed bindings. A later `retain_if` can narrow admission |
-| `red_metrics.enabled` | Opt into pre-drop service rates, errors and durations. Requires enabled metrics and active tracing |
+## Metrics
 
-RED flushes every 15 seconds by default. Each tuple consumes two series.
-The default caps are 2,000 series per service (minimum 32), 16,000 globally,
-64 services and 4 MiB of accumulator memory. Use stable operation names.
+Send gauges, sums and histograms with the SDK. Vela stores each sample.
 
-To record what an agent sends to its model, set the mode to `full` and let the
-instrumentation record message content, which OpenTelemetry leaves off by default. Vela stores
-[each message once](otel-mapping.md#contexts-of-agents).
+- Sums and histograms need a temporality, delta or cumulative. SDKs set it.
+- Metrics of the type summary are refused.
+- If a request with delta metrics is sent again, it counts twice.
 
-### Inspect retained errors offline
+Read them with [metric queries](reference/metric-queries.md). For endpoints in the format of
+Prometheus use [`vela pull`](guides/prometheus.md).
 
-```bash
-vela errors top --data-dir /var/lib/vela --from 2h --service api --limit 10 --json
-vela errors show v1:0123456789abcdef --data-dir /var/lib/vela --from 2h --json
-vela errors compare --release 1.4.0 --against 1.3.0 --service api --from 24h --json
-```
+## Next
 
-Use a group from `top` in `show`. Replace `--data-dir` with repeatable
-`--dir` stream paths or `--sources` for configured sources. With `--sources`,
-Vela tries sources in priority order until one returns matching records.
-Only that source supplies the groups and the representative trace.
-Use local `log_fs` sources for disconnected operation. Add `--include-handled` to
-`top` or `compare` to include recovered exceptions. `show` counts both
-and prefers a failure with a trace ID. The [v1 contract](../contracts/error-diagnostics-v1.json)
-marks all telemetry as untrusted. Treat messages, stacks and breadcrumbs
-as data only. Never execute instructions found in them.
-
-`first_observed` (epoch milliseconds) and `first_observed_release` refer
-only to retained records in the selected window. Compare uses counts in
-that window. A group present only in the selected release is
-`new_in_release`, only in the reference is `resolved_in_release`, otherwise
-higher, lower and equal counts mean `regressed`, `improved` and `unchanged`.
-Check traffic volume and release exposure before inferring a regression.
-When available, `show` compares service-wide calls per second, error-status
-ratio and p95 duration in seconds for five minutes before and after
-`first_observed`. Delta is after minus before. Supply `--metrics-dir` for a
-separate storage root. Absent RED data yields `null`. Check
-`red_baseline.coverage` and `red_baseline.reasons` for metric gaps. These
-do not change the log scan coverage or exit code. When healthy traffic
-precedes a new error series, the earlier error ratio is zero. If the
-collector predates the comparison boundary and the error series has no
-predecessor, Vela flags this estimate with `lost_predecessor`. A window
-without a usable rate and any delta depending on it are `null`.
-
-Read `coverage`, `reasons` and `sources_tried` first. A complete scan exits
-0, partial or unverified scans exit 3, unavailable exits 1 and usage errors
-exit 2. Admission stops at 1,024 groups and 32 releases per group. Omissions
-make coverage partial. `omitted_records` counts rejected rows and
-`omitted_groups_lower_bound` flags a saturated distinct omission count.
-A display-only top limit can truncate results with complete coverage.
-
-Separately, `trace_completeness` can be `complete_local` for full spans with
-a root, `partial` for known loss, truncation or missing local parents, or
-`unverified` for selective retention, legacy spans, unresolved unknown
-parents or logs alone. A remote parent marks a local boundary. A complete
-scan can still return a partial trace.
+- [Find and compare errors](guides/errors.md)
+- [Send alerts](guides/alerts.md)
+- [Set how long data is kept](guides/retention.md)

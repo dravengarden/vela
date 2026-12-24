@@ -1,48 +1,53 @@
 ---
-description: Install Vela, store a first record, and read an answer together with its evidence coverage.
+description: Install Vela, store a first record, and read an answer together with its coverage.
 ---
 
 # Get started
 
-This guide takes one log record from an HTTP request to an answer. You need
-Rust 1.97 or newer, a C compiler and `curl`.
+This guide takes one log record from an HTTP request to an answer. It takes five minutes, and
+you need `curl` and a Linux or Apple silicon machine.
 
-## Install the command
+## 1. Install the command
 
-Install via the Nix flake, download a verified binary archive from GitHub
-Releases, or build from source:
+With [Nix](https://nixos.org/download/):
 
 ```bash
 nix profile install github:dravengarden/vela
 vela --version
 ```
 
-See [Install](install.md) for supported platforms, checksum verification, and
-source builds.
+Without Nix, [build it with Cargo](install.md#cargo).
 
-## Start the collector
+## 2. Start the collector
 
 Save this as `vela.toml`:
 
-```toml
+```toml title="vela.toml"
 machine = "dev"
 
 [storage]
-data_dir = "/tmp/vela-data"
+data_dir = "vela-data"
 
 [signals.traces]
 mode = "errors_slow"
 ```
 
-Check the file, then start the collector. It listens on `127.0.0.1:4318`, the
-standard port for OpenTelemetry over HTTP.
+Check the file, then start the collector:
 
 ```bash
 vela config check --file vela.toml
 vela serve --config vela.toml
 ```
 
-## Send a record
+```text
+config OK: vela.toml
+vela serve listening on http://127.0.0.1:4318
+```
+
+Port 4318 is the standard port of OpenTelemetry over HTTP. Only programs on this machine can
+reach it.
+
+## 3. Send a record
 
 In a second terminal, send one error in the standard OTLP format:
 
@@ -59,14 +64,13 @@ curl -sS http://127.0.0.1:4318/v1/logs \
       "body":{"stringValue":"payment timed out"}}]}]}]}'
 ```
 
-The collector replies `{}`. An application with an official OpenTelemetry SDK
-sends the same thing once you point it at this address. See
-[Integrating with Vela](integration.md).
+The collector replies `{}`. An application with an OpenTelemetry SDK sends the same thing once
+you point it at this address.
 
-## Ask a question
+## 4. Ask a question
 
 ```bash
-vela query --data-dir /tmp/vela-data --service checkout --level error
+vela query --data-dir vela-data --service checkout --level error
 ```
 
 ```text
@@ -74,27 +78,20 @@ vela query --data-dir /tmp/vela-data --service checkout --level error
 # coverage=complete records=1 truncated=false
 ```
 
-Now stop the collector and run the query again. The answer is the same, because
-the command reads the files directly.
+Now stop the collector and run the query again. The answer is the same, because the command
+reads the files directly.
 
-## Read the coverage
+## 5. Read the coverage
 
-The last line tells you how far to trust the answer. With `--json` it becomes
-the `coverage` and `sources_tried` fields.
-
-| Coverage | Meaning | Exit code |
-| --- | --- | --- |
-| `complete` | Every source needed for the answer was read in full | 0 |
-| `partial` | Some evidence could not be read | 3 |
-| `unverified` | A source answered but cannot prove that it sent everything | 3 |
-| `unavailable` | No source could be read | 1 |
-
-An empty result with `complete` means Vela looked and found nothing. An empty
-result with any other value does not. A result cut short by a limit also exits 3.
-See [Coverage and exit codes](query-language.md#coverage-and-exit-codes).
+The last line says how far to trust the answer. `complete` means that Vela read everything in
+the range. An empty answer with `complete` means that there was nothing. An empty answer with
+any other value means that something is missing, and the exit code is not 0.
+[Coverage](concepts/coverage.md) explains this in five minutes, and everything else in Vela
+builds on it.
 
 ## Next steps
 
-- [Connect your application](integration.md).
-- [Learn the query language](query-language.md).
-- [Run Vela as a service](runbook.md).
+- [Connect your application](integration.md) with an OpenTelemetry SDK.
+- [Compare two versions of an agent](tutorials/compare-agent-variants.md), if you build agents.
+- [Keep numbers longer than records](guides/views.md), if you want to look back a year.
+- [Give a coding agent access](guides/connect-an-agent.md) to what you store.

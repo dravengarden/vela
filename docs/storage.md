@@ -4,10 +4,12 @@ description: Describes the stream and metric directory formats, the check of the
 
 # Storage format
 
-This document describes the on-disk layout of a Vela stream directory as
+Read this page if you copy, back up or process the files yourself. You do not need it to use Vela.
+
+It describes the on-disk layout of a Vela stream directory as
 written by Vela (`vela-observability-fs`). A store of any other version is
 refused, see [Other formats](#other-formats). The design rationale is in
-[design/storage.md](design/storage.md).
+[design of the storage](design/storage.md).
 
 Files that are still written are plain NDJSON. Finished files hold the same
 lines in columns, which need Vela to read, but neither the rest of the store nor
@@ -216,7 +218,7 @@ Opening a stream as owner only removes incomplete work:
   `seg-<n>.col` is read and the SHA-256 of the raw lines is the one in the index.
 - Older active files are queued for compression. The newest is reused if it
   ends with a newline and is within the rotation limits, so short-lived
-  owners such as `vela emit` do not create a segment per run.
+  owners such as `vela maintain` do not create a segment per run.
 
 ## Reading
 
@@ -269,13 +271,13 @@ reader for them, and leaves every byte as it is:
 
 - `vela serve` checks all stores of its data directory first. It does not start
   if one has another format, and names each directory to move away.
-- An embedded writer, `vela emit --dir` and `vela maintain` fail with
+- An embedded writer and `vela maintain` fail with
   `unsupported format`.
 - A query takes nothing from such a store. Its answer has incomplete coverage
   with the reason `unsupported format`. It fails if there is no other store.
 
 Nothing is migrated or deleted. See
-[the runbook](runbook.md#move-away-stores-of-another-version).
+[Move away stores of another version](guides/troubleshooting.md#move-away-stores-of-another-version).
 
 `vela query --file` still reads NDJSON files with rows in the form of Vela 0.1,
 see [otel-mapping.md](otel-mapping.md#legacy-rows).

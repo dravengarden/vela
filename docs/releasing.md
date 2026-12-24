@@ -133,4 +133,4 @@ Run it locally with `just release-smoke VERSION`.
 ## One-time GitHub setup
 
 Enable GitHub Pages with "GitHub Actions" as the source (`docs-pages.yml`
-builds `site/` and the documents with `scripts/build-site`).
+builds the documents and `site/` with `just site-check`).

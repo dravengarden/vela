@@ -2,11 +2,11 @@
 description: Describes the Vela collector, local storage, remote delivery, and offline read paths.
 ---
 
-# Vela Architecture
+# Architecture
 
-Vela is a single Rust binary combining a local OTLP/HTTP telemetry blackbox
-(`vela serve`) with a lock-free, multi-source diagnostic CLI (`vela query`,
-`vela trace`, `vela agg`, `vela metrics`, `vela tail`, `vela stats`).
+Vela is one executable with two sides that share nothing but files. `vela serve` receives
+telemetry and writes it. All other commands read the files. This page shows the parts and the way
+that data takes through them.
 
 ## Components
 
@@ -38,9 +38,10 @@ logs/<svc>/, traces/<svc>/, metrics/, raw-metrics-v1/")]
 | `vela-observability-mcp` | Read-only 5-tool stdio MCP server (`vela mcp --stdio`). |
 | `vela-observability-wasm` | Zero-dependency `wasm32` bridge over `vela-observability-core`. |
 | `vela-observability-server` | `vela.toml` validation (`config check`), HMAC-SHA256 webhook signing/verification, per-service `StreamManager`, OTLP/HTTP loopback/Unix-socket server, and `remote.webhook` pipeline. |
+| `vela-observability-sql` | `vela sql`: tables, functions and limits on top of Apache DataFusion |
 | `vela-observability` | The `vela` binary. |
 
-## Write Path (`vela serve`)
+## Write path
 
 1. Applications instrument with official OpenTelemetry SDKs (or native
    `tracing` / `slog` / `logging` bridges) and export OTLP/HTTP Protobuf or
@@ -56,17 +57,17 @@ logs/<svc>/, traces/<svc>/, metrics/, raw-metrics-v1/")]
 4. Local `vela-observability-fs` writers append batches, group syncs on a timer and at rotation, compress cold
    segments with rate-limited zstd, and enforce both per-stream and
    `storage.global_max_bytes` caps.
-5. Optional [`[limits]`](runbook.md#limit-memory-cpu-disk-and-network) bound
+5. Optional [`[limits]`](guides/limits.md) bound
    threads, memory, connections and rates. A request is refused as a whole before
    step 4, and background work waits before that happens.
 
-The [standalone pull process](runbook.md#journal-acquisition-on-linux)
+The [standalone pull process](guides/journal.md)
 holds its own checkpoints and only needs journal permissions for journal acquisition. Only serve writes the
 stream. A log append receipt identifies the stream, writer epoch,
 generation and exclusive end byte. Pull waits for a covering watermark
 on that same stream and epoch before retiring the group.
 
-## Remote Pipeline (`RemoteSink`)
+## Remote alerts
 
 Remote delivery is disabled by default and strictly decoupled from local disk
 writes:
@@ -83,10 +84,27 @@ writes:
   `last_error`, `actual_retention_hours`, `total_bytes`) are exposed on
   `GET /stats`.
 
-## Read Path (Zero-SPOF)
+## Read path
 
-`vela query`, `vela trace`, `vela agg`, `vela metrics`, `vela tail`, and
-`vela stats` read files directly without locks and without requiring
-`vela serve` to be alive. Multi-source fallback and fan-out always return
-explicit `coverage` (`complete`, `unverified`, `partial`, `unavailable`),
-`reasons`, and `sources_tried`.
+Every command that reads opens the files directly, without a lock and without
+`vela serve`. If the server crashed, you can still ask why.
+
+A command reads one or more *sources*: a data directory, a stream, files of NDJSON or OTLP, or
+the systemd journal. With several, there are two modes:
+
+- **Fallback** asks them in order, and takes the first answer that has records.
+- **Fan-out** asks all, and puts the answers together in the order of time. It does not remove
+  records that two sources have.
+
+In both modes the answer says which sources replied, and how complete it is. See
+[Sources](query-language.md#sources) and [Coverage](concepts/coverage.md).
+
+## Where things are stored
+
+| Below the data directory | Holds |
+| --- | --- |
+| `logs/<service>/`, `traces/<service>/` | One stream for each service: files, their limits, and a lock |
+| `logs/<service>/views/` | The [views](concepts/views.md) of the stream |
+| `raw-metrics-v1/` | Samples of metrics, in blocks |
+
+[Storage format](storage.md) describes every file.

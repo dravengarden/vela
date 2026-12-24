@@ -52,10 +52,10 @@ impl<T> Projection<'_, T> {
             Self::Aggregate(agg, _) => {
                 for dim in &agg.group_by {
                     if !matches!(dim.as_str(), "level" | "service" | "code") {
-                        fields.insert(dim.strip_prefix("field:").unwrap_or(dim));
+                        fields.insert(crate::field_key(dim));
                     }
                 }
-                fields.extend(agg.metric_field.as_deref());
+                fields.extend(agg.metric_field.as_deref().map(crate::field_key));
                 &agg.filter
             }
             Self::Query(spec) => spec,
@@ -258,8 +258,12 @@ impl Block {
     ) -> io::Result<()> {
         let column = |name: &str| self.attribute(footer.attribute(name)?);
         let dim = spec.group_by.first();
-        let group = dim.and_then(|dim| column(dim.strip_prefix("field:").unwrap_or(dim)));
-        let metric = spec.metric_field.as_deref().and_then(column);
+        let group = dim.and_then(|dim| column(crate::field_key(dim)));
+        let metric = spec
+            .metric_field
+            .as_deref()
+            .map(crate::field_key)
+            .and_then(column);
         let times = self.times();
         let levels = self.levels();
         let bucket = spec.bucket_ms.filter(|&b| b > 0);

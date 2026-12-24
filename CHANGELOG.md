@@ -50,6 +50,9 @@ records release-level changes.
 
 ### Changed
 
+- `vela --version` of a build of `main` is `0.4.0-dev`, no longer that of the last release.
+- **Breaking:** `vela query`, `vela agg` and `vela errors top` exit 3 if a limit cut the
+  answer, as the other commands do. Exit code 0 now always means that you see all of it.
 - **Breaking:** the files of `[[views]]` have a new format. `vela serve` makes them again
   from the logs and spans that are still there, and then removes the old ones. Numbers of
   records that were already gone are lost.
@@ -193,6 +196,12 @@ records release-level changes.
 
 ### Fixed
 
+- `vela agg --group-by attributes.http.route` groups by that attribute, as a filter would.
+  It answered `-` for all records. `--metric-field` takes the same names.
+- `vela sql` accepts a statement that begins with a `--` comment.
+- `vela config check --help` shows `--config`, which is the option of the other commands,
+  and its hints no longer name a command that does not exist.
+- `contracts/query-v1.json` has the operation `sql`.
 - `vela` builds for macOS again, and `vela serve` on macOS accepts a Unix socket below
   `/var` and `/tmp`, which are links there.
 - A metric whose exporter begins to declare its type or unit can be queried across

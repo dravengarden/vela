@@ -313,7 +313,8 @@ fn compare_retained_release_counts_and_top_limit() {
             "unchanged"
         ]
     );
-    let top = d.run(&["errors", "top", "--limit", "1"], 0);
+    let top = d.run(&["errors", "top", "--limit", "1"], 3);
+    assert_eq!(top["coverage"], "complete");
     assert_eq!(top["truncated"], true);
     assert_eq!(top["omitted_records"], 0);
 }

@@ -797,8 +797,18 @@ impl GroupAcc {
     }
 }
 
+/// The key in the fields of a record that a dimension or a metric field names:
+/// `http.route`, or as a filter writes it, `attributes.http.route`. After
+/// `field:` the name is taken as it is.
+pub(crate) fn field_key(name: &str) -> &str {
+    ["field:", "attributes.", "fields."]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name)
+}
+
 /// Grouping key of a record: `level`, `service`, `code`, or a field
-/// (`field:<name>` or a bare name); missing values are `-`.
+/// ([`field_key`]); missing values are `-`.
 pub(crate) fn group_key(rec: &Row, dims: &[String]) -> BTreeMap<String, String> {
     let mut key = BTreeMap::new();
     for dim in dims {
@@ -806,16 +816,13 @@ pub(crate) fn group_key(rec: &Row, dims: &[String]) -> BTreeMap<String, String> 
             "level" => rec.level.as_str().to_owned(),
             "service" => rec.service.clone(),
             "code" => rec.code.clone().unwrap_or_else(|| "-".to_owned()),
-            other => {
-                let field_name = other.strip_prefix("field:").unwrap_or(other);
-                rec.fields.get(field_name).map_or_else(
-                    || "-".to_owned(),
-                    |v| match v {
-                        serde_json::Value::String(s) => s.clone(),
-                        v => v.to_string(),
-                    },
-                )
-            }
+            other => rec.fields.get(field_key(other)).map_or_else(
+                || "-".to_owned(),
+                |v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                },
+            ),
         };
         key.insert(dim.clone(), val);
     }
@@ -843,13 +850,12 @@ impl AggregateSpec {
                 .map(|b| (rec.ts_ms / b) * b),
             key: Arc::new(group_key(rec, &self.group_by)),
             is_error: rec.level >= Severity::Error,
-            number: self
-                .metric_field
-                .as_ref()
-                .and_then(|field| match rec.fields.get(field) {
+            number: self.metric_field.as_ref().and_then(|field| {
+                match rec.fields.get(field_key(field)) {
                     Some(serde_json::Value::Number(number)) => Some(number.clone()),
                     _ => None,
-                }),
+                }
+            }),
         })
     }
 }

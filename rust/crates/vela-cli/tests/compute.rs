@@ -1695,7 +1695,8 @@ fn data_dir_query_and_sources() {
         fs::create_dir(&path).unwrap();
         fs::write(active(&path),format!("{{\"ts_ms\":2,\"service\":\"{service}\",\"level\":\"info\",\"msg\":\"{name}\"}}\n{{\"ts_ms\":1,\"service\":\"other\",\"level\":\"info\",\"msg\":\"other\"}}\n")).unwrap();
     }
-    let one = dir.run(&[&query[..], &["--limit", "1"]].concat(), 0);
+    let one = dir.run(&[&query[..], &["--limit", "1"]].concat(), 3);
+    assert_eq!(one["coverage"], "complete");
     assert_eq!(one["records"][0]["msg"], "z");
     assert_eq!(one["truncated"], true);
     fs::write(

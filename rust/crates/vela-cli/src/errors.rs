@@ -587,8 +587,11 @@ pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
     } else {
         println!("{}", serde_json::to_string_pretty(&packet)?);
     }
-    if result.coverage != Coverage::Complete {
-        crate::exit(result.coverage.exit_code());
+    let code = result
+        .coverage
+        .exit_code_of(packet["truncated"] == Value::Bool(true));
+    if code != 0 {
+        crate::exit(code);
     }
     Ok(())
 }

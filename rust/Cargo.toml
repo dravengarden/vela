@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0-dev"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/dravengarden/vela"
@@ -27,9 +27,9 @@ rust-version = "1.97"
 authors = ["dravengarden"]
 
 [workspace.dependencies]
-vela-observability-compute = { path = "crates/vela-compute", version = "=0.3.0" }
-vela-observability-promql = { path = "crates/vela-promql", version = "=0.3.0" }
-vela-observability-cel = { path = "crates/vela-cel", version = "=0.3.0" }
+vela-observability-compute = { path = "crates/vela-compute", version = "=0.4.0-dev" }
+vela-observability-promql = { path = "crates/vela-promql", version = "=0.4.0-dev" }
+vela-observability-cel = { path = "crates/vela-cel", version = "=0.4.0-dev" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -57,15 +57,15 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 zstd = { version = "0.14", default-features = false }
-vela-observability-core = { path = "crates/vela-core", version = "=0.3.0" }
-vela-observability-fs = { path = "crates/vela-fs", version = "=0.3.0" }
-vela-observability-otlp = { path = "crates/vela-otlp", version = "=0.3.0" }
-vela-observability-sources = { path = "crates/vela-sources", version = "=0.3.0" }
-vela-observability-server = { path = "crates/vela-server", version = "=0.3.0" }
-vela-observability-sql = { path = "crates/vela-sql", version = "=0.3.0" }
-vela-observability-query = { path = "crates/vela-query", version = "=0.3.0" }
-vela-observability-mcp = { path = "crates/vela-mcp", version = "=0.3.0" }
-vela-observability-mem = { path = "crates/vela-mem", version = "=0.3.0" }
+vela-observability-core = { path = "crates/vela-core", version = "=0.4.0-dev" }
+vela-observability-fs = { path = "crates/vela-fs", version = "=0.4.0-dev" }
+vela-observability-otlp = { path = "crates/vela-otlp", version = "=0.4.0-dev" }
+vela-observability-sources = { path = "crates/vela-sources", version = "=0.4.0-dev" }
+vela-observability-server = { path = "crates/vela-server", version = "=0.4.0-dev" }
+vela-observability-sql = { path = "crates/vela-sql", version = "=0.4.0-dev" }
+vela-observability-query = { path = "crates/vela-query", version = "=0.4.0-dev" }
+vela-observability-mcp = { path = "crates/vela-mcp", version = "=0.4.0-dev" }
+vela-observability-mem = { path = "crates/vela-mem", version = "=0.4.0-dev" }
 
 [profile.release]
 codegen-units = 1

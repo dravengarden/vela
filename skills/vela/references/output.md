@@ -26,8 +26,8 @@ omitted when empty.
 ```
 
 - `coverage`: `complete` | `unverified` | `partial` | `unavailable`; the
-  exit code follows it (`0` complete, `3` unverified or partial, `1`
-  unavailable). There is no format-version field; branch on `coverage` and
+  exit code follows it (`0` complete, `3` unverified, partial or cut by a
+  limit, `1` unavailable). There is no format-version field; branch on `coverage` and
   the exit code.
 - In fallback mode the records come from the first `sources_tried` entry
   (priority order) with `status` `ok` and `records > 0`.

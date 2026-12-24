@@ -96,8 +96,10 @@ Report four coverage states:
 
 Usage errors use exit code 2. Query results expose coverage, reasons when
 present, source attempts, records, byte count and truncation. Output
-truncation alone does not imply missing input; a complete answer can
-contain zero rows or be limited to the requested newest suffix.
+truncation alone does not imply missing input and leaves the coverage as it
+is; a complete answer can contain zero rows or be limited to the requested
+newest suffix. Each command that reports `truncated` exits 3 instead of 0 when
+it is true, so that 0 always means that the whole answer was read and shown.
 Commands that read one stream refuse a directory of streams instead of
 answering that it is empty.
 Trace results also carry coverage, reasons and source attempts, with
@@ -105,13 +107,15 @@ trace-specific evidence gaps. See [sources](sources.md) for chain semantics.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::query_reports_unreadable_and_retention_gaps_as_incomplete`
 - Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::single_stream_commands_refuse_a_collection`
+- Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::aggregate_takes_the_paths_of_a_filter_and_exits_3_if_top_cuts`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::data_dir_query_and_sources`
 - Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_prefers_records_over_an_empty_complete_source`
 
 ### req-a5t9v3: Ordinary aggregation
 
 Scan all matching rows rather than the query's limited returned suffix.
-Group by level, service, code or arbitrary field (missing value represented
-by "-"), optionally floor timestamps into fixed millisecond buckets.
+Group by level, service, code or arbitrary field, named bare or by the path of
+the filter language (missing value represented by "-"), optionally floor timestamps into fixed millisecond buckets.
 Report count, error count, and optional numeric field summary (samples,
 min/max/avg and approximate p50/p95/p99 from a bounded per-group
 sample reservoir). Report scan, match, pruned and unreadable
@@ -129,7 +133,7 @@ order; output ties use bucket then group key order. Report omitted matching
 records, truncation, partial coverage and a reason when admission fails,
 independent of the final top limit. Top-only truncation is not partial
 coverage. Unreadable input and retention gaps also report partial coverage;
-the CLI exits 3 for partial aggregates.
+the CLI exits 3 for partial and for truncated aggregates.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::ordinary_aggregation_bounds_groups_and_reports_omitted_records`
 - Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::aggregate_group_limit_exits_partial`

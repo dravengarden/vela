@@ -644,6 +644,15 @@ def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], v
                 validate_value(schemas, props[k], v, f"{path}.{k}")
             elif isinstance(addl, dict):
                 validate_value(schemas, addl, v, f"{path}.{k}")
+        # Of conditions, only "if a key has this constant, other keys are required".
+        for rule in schema.get("allOf", []):
+            condition = rule.get("if", {})
+            keys = condition.get("properties", {})
+            if set(condition) != {"properties"} or any(set(c) != {"const"} for c in keys.values()):
+                continue
+            if all(k in value and _json_schema_equal(value[k], c["const"]) for k, c in keys.items()):
+                for req in rule["then"].get("required", []):
+                    assert req in value, f"{path}: missing required key `{req}`"
         return
 
     if isinstance(value, list):

@@ -22,8 +22,8 @@ These are on `main` and not in 0.3.0:
 - `[limits]`, `vela pull status`, `vela maintain --verify` and more, all in the
   [changelog](../CHANGELOG.md)
 
-`vela --version` on `main` still prints `0.3.0`. To check that you have these features, run
-`vela sql --schema`.
+`vela --version` prints `0.4.0-dev` for a build of `main`. An older build of it says `0.3.0`;
+to check that such a build has these features, run `vela sql --schema`.
 
 `main` stores data in another format than 0.3.0, and does not read the old one. Read
 [Move away stores of another version](guides/troubleshooting.md#move-away-stores-of-another-version)

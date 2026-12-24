@@ -84,7 +84,7 @@ impl MetricJob {
         if self.interval_ms < MIN_INTERVAL_MS {
             return Err(FsError::InvalidJob("interval must be at least 10s".into()));
         }
-        if let Some(field) = &self.metric_field
+        if let Some(field) = self.metric_field.as_deref().map(crate::field_key)
             && (field == "records" || field == "errors")
         {
             return Err(FsError::InvalidJob(format!(
@@ -508,7 +508,10 @@ fn emit_chunk(
                 series.errors += 1;
             }
             if let Some(field) = &job.metric_field
-                && let Some(v) = rec.fields.get(field).and_then(Value::as_f64)
+                && let Some(v) = rec
+                    .fields
+                    .get(crate::field_key(field))
+                    .and_then(Value::as_f64)
             {
                 series
                     .hist
@@ -612,7 +615,10 @@ fn build_points(job: &MetricJob, k: u64, groups: BTreeMap<Key, Series>) -> Vec<D
         points.push(point("records", count(series.records)));
         points.push(point("errors", count(series.errors)));
         if let (Some(field), Some(hist)) = (&job.metric_field, series.hist) {
-            points.push(point(field, PointValue::ExpHistogram(hist)));
+            points.push(point(
+                crate::field_key(field),
+                PointValue::ExpHistogram(hist),
+            ));
         }
     }
     points

@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "clap",
@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-cel"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "regex",
  "serde_json",
@@ -3268,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-compute"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "libc",
  "regex",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-core"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "base64",
  "hmac",
@@ -3293,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-fs"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-mcp"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "serde",
@@ -3322,11 +3322,11 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-mem"
-version = "0.3.0"
+version = "0.4.0-dev"
 
 [[package]]
 name = "vela-observability-otlp"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "prost",
  "serde",
@@ -3337,7 +3337,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-promql"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "serde_json",
  "vela-observability-compute",
@@ -3346,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-query"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "base64",
@@ -3367,7 +3367,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-server"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "bytes",
  "flate2",
@@ -3396,7 +3396,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-sources"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -3409,7 +3409,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-sql"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3427,7 +3427,7 @@ dependencies = [
 
 [[package]]
 name = "vela-observability-wasm"
-version = "0.3.0"
+version = "0.4.0-dev"
 dependencies = [
  "serde",
  "serde_json",

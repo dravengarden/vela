@@ -1335,7 +1335,7 @@ const REMOVED_SERVICE_HINT: &str = "local HTTP query, assertion, artifact and pi
     `remote.otlp`/`remote.command` sinks were removed in 0.4: read with `vela mcp --stdio` or the \
     `vela` CLI, alert through `[[remote.webhook]]`, and delete this setting";
 const REMOVED_HINT: &str = "the self-hosted Hub, relay and raw L0 export were removed in 0.4: \
-    raw data never leaves the host, and the Cloudflare-native Hub is reached through `vela uplink`; \
+    raw data never leaves the host, and another host is read with `--target`; \
     delete this setting";
 
 /// Name every 0.3 setting that 0.4 removed, so an upgrade fails with a
@@ -1350,9 +1350,7 @@ fn removed_in_0_4(raw: &str, report: &mut ConfigCheckReport) -> bool {
             report.error(
                 name,
                 "removed_section",
-                format!(
-                    "`[{name}]` was removed in 0.4: the Hub is Cloudflare-native, reached through `vela uplink`, and hosts no longer export raw data"
-                ),
+                format!("`[{name}]` was removed in 0.4: hosts no longer export raw data"),
                 Some(REMOVED_HINT),
             );
         }

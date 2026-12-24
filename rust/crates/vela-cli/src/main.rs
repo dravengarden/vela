@@ -91,7 +91,7 @@ enum ConfigCommand {
     /// Validate a candidate `vela.toml` file before starting or replacing `vela serve`.
     Check {
         /// Path to the candidate TOML configuration file (defaults to `VELA_CONFIG`).
-        #[arg(long, alias = "config", env = "VELA_CONFIG")]
+        #[arg(long, visible_alias = "config", env = "VELA_CONFIG")]
         file: Option<PathBuf>,
         /// Emit structured JSON diagnostics.
         #[arg(long)]
@@ -544,7 +544,23 @@ fn compact_metrics(config: &Path, target: &Path, json: bool) -> anyhow::Result<(
 fn main() -> Result<()> {
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     memory::tune_allocator();
-    run(Cli::parse())
+    run(Cli::parse_from(sql_comments(std::env::args_os().collect())))
+}
+
+/// A statement can begin with a comment, and `--` looks like an option. No
+/// option has a line break, and a space before a statement means nothing.
+fn sql_comments(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if args.get(1).is_some_and(|command| command == "sql") {
+        for arg in args.iter_mut().skip(2) {
+            if let Some(text) = arg.to_str()
+                && text.starts_with("--")
+                && text.contains('\n')
+            {
+                *arg = format!(" {text}").into();
+            }
+        }
+    }
+    args
 }
 fn run(cli: Cli) -> Result<()> {
     let now_ms = now_epoch_ms();
@@ -676,13 +692,7 @@ fn run(cli: Cli) -> Result<()> {
                     eprintln!("# {reason}");
                 }
             }
-            let code = if out.coverage == vela_core::Coverage::Unavailable {
-                1
-            } else if out.truncated || out.coverage != vela_core::Coverage::Complete {
-                3
-            } else {
-                0
-            };
+            let code = out.coverage.exit_code_of(out.truncated);
             if code != 0 {
                 crate::exit(code);
             }
@@ -791,8 +801,8 @@ fn run(cli: Cli) -> Result<()> {
                     eprintln!("# {reason}");
                 }
             }
-            // 0 complete, 3 partial or unverified, 1 no source answered.
-            let code = result.coverage.exit_code();
+            // 0 complete, 3 partial, unverified or cut, 1 no source answered.
+            let code = result.coverage.exit_code_of(result.truncated);
             if code != 0 {
                 crate::exit(code);
             }
@@ -900,7 +910,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             if res.coverage != vela_core::Coverage::Complete {
                 eprintln!("# partial: {}", res.reasons.join("; "));
-                crate::exit(res.coverage.exit_code());
+            } else if res.truncated {
+                eprintln!("# truncated: only the {top} largest groups are shown");
+            }
+            let code = res.coverage.exit_code_of(res.truncated);
+            if code != 0 {
+                crate::exit(code);
             }
         }
         Commands::Stats { dir, limits, json } => {

@@ -276,7 +276,8 @@ and [`../../contracts/rule-v1.md`](../../contracts/rule-v1.md).
 
 | Exit | `coverage` | Interpretation |
 | --- | --- | --- |
-| `0` | `complete` | Nothing is known to be missing |
+| `0` | `complete` | Nothing is known to be missing, and the whole answer is shown |
+| `3` | `complete`, `truncated` | Everything was read, but a limit cut the output |
 | `3` | `unverified` | Answer came from `journald`; usable, not provably complete |
 | `3` | `partial` | Some input is missing (unreadable files, retention gap, row cap, failed fan-out) — quote `reasons` |
 | `1` | `unavailable` | No source answered — quote `sources_tried[].error` |

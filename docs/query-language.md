@@ -157,9 +157,7 @@ Records are always returned oldest first. When a limit cuts the result,
 - When several sources answer (fan-out), the merged rows are cut to the
   newest `--limit`.
 
-`vela query`, `vela agg` and `vela errors top` exit `0` if only a limit cut a complete
-answer, so look at `truncated`, too. `vela sql`, `vela trace`, `vela records` and `vela slow`
-exit `3` then.
+A command exits `3` if a limit cut the answer, also if the coverage is `complete`.
 
 Without `--json`, records print one per line as
 `<ts_ms> <level> <service> <code> <msg>` on stdout, and a summary line
@@ -249,7 +247,7 @@ deduplicate rows returned by more than one source.
 
 | Coverage | When | Exit |
 | --- | --- | --- |
-| `complete` | Local sources read everything in the window | `0` |
+| `complete` | Local sources read everything in the window | `0`, or `3` if `truncated` |
 | `unverified` | The answer came from `journald` | `3` |
 | `partial` | Unreadable files, a window reaching into pruned data, a remote row cap, or a failed source in fan-out | `3` |
 | `unavailable` | No source answered | `1` |
@@ -268,7 +266,7 @@ Rules:
 - **Fan-out:** coverage is the weakest member's; any failed member makes the
   result at least `partial`.
 - `truncated` by `--limit` or `--max-bytes` alone does not lower the coverage
-  of a local source: the newest records are complete.
+  of a local source: the newest records are complete. The exit code is `3`.
 
 For an introduction, and how to use this in a script, read
 [Coverage](concepts/coverage.md).
@@ -281,8 +279,9 @@ vela agg --dir DIR [--group-by service,level] [--bucket 5m] [--metric-field F]
 ```
 
 - `--group-by` takes `level`, `service`, `code`, or any field name
-  (`http.route`, `resource.host.name`, `field:<name>`); missing values are
-  `-`.
+  (`http.route`, `resource.host.name`); missing values are `-`. The path of a
+  filter works too (`attributes.http.route`), and `field:<name>` takes a name
+  as it is.
 - `--bucket` adds a time bucket to each group.
 - `--metric-field` reports `samples`, `min`, `max`, `avg`, `p50`, `p95`, and
   `p99` of a numeric field.
@@ -293,7 +292,7 @@ vela agg --dir DIR [--group-by service,level] [--bucket 5m] [--metric-field F]
   are admitted in scan order; existing groups continue accumulating.
   Groups omitted by this cap, unreadable files, and retention gaps
   produce partial coverage (exit 3). A top-only limit truncates output
-  without degrading coverage.
+  without degrading coverage, and exits 3, too.
 
 With `--emit-metrics --out DIR --emitter ID`, `agg` writes metric interval
 files instead of printing groups; see

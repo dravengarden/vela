@@ -10,7 +10,7 @@ the exit code of the command follows from it.
 
 | Coverage | Meaning | Exit code |
 | --- | --- | --- |
-| `complete` | Everything in the range was read. Nothing is known to be missing | 0 |
+| `complete` | Everything in the range was read. Nothing is known to be missing | 0, or 3 if a limit [cut the answer](#truncated-is-something-else) |
 | `partial` | Something is missing, and the reasons say what | 3 |
 | `unverified` | A source answered that cannot prove that it sent everything, such as journald | 3 |
 | `unavailable` | No source could be read | 1 |
@@ -40,8 +40,8 @@ With `--json` the same is in the fields `coverage`, `reasons`, `truncated` and
 ## Truncated is something else
 
 `truncated: true` means that the answer was cut at `--limit` or `--max-bytes`. The evidence
-was read, but you see only the newest records. The coverage can still be `complete`. Most
-commands exit 3 when a limit cut the answer.
+was read, but you see only the newest records. The coverage can still be `complete`, but the
+exit code is 3: 0 means that you see the whole answer.
 
 Do not add up or count the rows of a truncated answer.
 
@@ -60,7 +60,7 @@ Look at the exit code first, and at the reasons second:
 vela query --data-dir /var/lib/vela --level error --from 30m --json > out.json
 case $? in
   0) echo "complete" ;;
-  3) jq -r '.coverage, .reasons[]?' out.json ;;   # usable, but something is missing
+  3) jq -r '.coverage, .truncated, .reasons[]?' out.json ;;   # usable, but not all of it
   *) echo "no answer" >&2 ;;
 esac
 ```

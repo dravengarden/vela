@@ -1087,6 +1087,16 @@ impl Coverage {
             Self::Unavailable => 1,
         }
     }
+
+    /// The exit code of an answer that a limit may have cut: `0` only if
+    /// everything was read and everything is shown.
+    #[must_use]
+    pub fn exit_code_of(self, truncated: bool) -> i32 {
+        match self.exit_code() {
+            0 if truncated => 3,
+            code => code,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

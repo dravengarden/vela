@@ -771,6 +771,17 @@ fn sql_cli_exec_and_mcp_roundtrip() {
     .unwrap();
     assert_eq!(scrub["rows"], json!([{ "n": 0 }]));
 
+    // A statement may begin with a comment, before or after the options.
+    let commented = "-- How many?\n--and of what\nSELECT COUNT(*) AS n FROM logs";
+    for args in [
+        ["sql", commented, "--data-dir", ".", "--objects"],
+        ["sql", "--objects", "--data-dir", ".", commented],
+    ] {
+        let out: Value = serde_json::from_str(&d.run(&args, "", 0)).unwrap();
+        assert_eq!(out["rows"], json!([{ "n": 2 }]));
+    }
+    d.run(&["sql", "--form", "1h", "SELECT 1"], "", 2);
+
     // Truncated output exits 3.
     let trunc: Value = serde_json::from_str(&d.run(
         &[

@@ -40,7 +40,8 @@
             "perf.compare",
             "job",
             "episodes",
-            "plan"
+            "plan",
+            "sql"
           ]
         },
         "cursor": {
@@ -96,6 +97,12 @@
         "min_samples": {
           "type": "integer",
           "minimum": 1
+        },
+        "sql": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "description": "One read-only SELECT statement of at most 64 KiB."
         }
       },
       "allOf": [
@@ -110,6 +117,20 @@
           "then": {
             "required": [
               "plan"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "sql"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "sql"
             ]
           }
         }
@@ -258,6 +279,17 @@
             }
           }
         }
+      },
+      "range": {
+        "from_ms": 0,
+        "to_ms": 1000
+      }
+    },
+    {
+      "v": 1,
+      "operation": {
+        "op": "sql",
+        "sql": "SELECT service, count(*) AS n FROM logs GROUP BY service"
       },
       "range": {
         "from_ms": 0,

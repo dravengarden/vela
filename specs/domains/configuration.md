@@ -146,7 +146,8 @@ floor, and signing secret files. Reject removed `[[remote.otlp]]` and
 socket parents, sizes, durations, remote settings and secret files (reading
 `VELA_CONFIG` when `--file` is omitted; `CLIO_CONFIG` is retired). JSON
 reports carry ok and diagnostics; warnings do not by themselves fail preflight,
-errors exit 1. Startup uses the validated config and secret contents from the
+errors exit 1. The file is `--file` or, as in other commands, `--config`. A hint
+names only commands and settings that exist. Startup uses the validated config and secret contents from the
 same load. Diagnostics must not expose supplied secrets, invalid endpoint
 credentials or raw invalid config values.
 

@@ -84,6 +84,47 @@ fn aggregate_group_limit_exits_partial() {
     assert_eq!(result["groups"].as_array().unwrap().len(), 1024);
 }
 
+/// `0` says that the answer is whole, and a filter and a grouping name an
+/// attribute in the same way.
+#[test]
+fn aggregate_takes_the_paths_of_a_filter_and_exits_3_if_top_cuts() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("vela-agg-paths-{}", std::process::id()));
+    let mut file = std::fs::File::create(active(&dir)).unwrap();
+    for (i, route) in ["/a", "/a", "/b"].iter().enumerate() {
+        writeln!(
+            file,
+            "{}",
+            json!({"ts_ms": i, "level": "info", "service": "api", "msg": "",
+                   "fields": {"http.route": route, "ms": 5}})
+        )
+        .unwrap();
+    }
+    drop(file);
+    let agg = |group: &str, field: &str, top: &str, code: i32| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vela"))
+            .args(["agg", "--json", "--dir"])
+            .arg(&dir)
+            .args(["--group-by", group, "--metric-field", field, "--top", top])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    for prefix in ["", "field:", "attributes.", "fields."] {
+        let name = format!("{prefix}http.route");
+        let out = agg(&name, &format!("{prefix}ms"), "50", 0);
+        assert_eq!(out["groups"].as_array().unwrap().len(), 2, "{prefix}");
+        assert_eq!(out["groups"][0]["key"][&name], "/a");
+        assert_eq!(out["groups"][0]["count"], 2);
+        assert_eq!(out["groups"][0]["metric"]["avg"], 5.0);
+    }
+    let cut = agg("http.route", "ms", "1", 3);
+    assert_eq!(cut["coverage"], "complete");
+    assert_eq!(cut["truncated"], true);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The parent of a stream used to answer with a complete count of zero.
 #[test]
 fn single_stream_commands_refuse_a_collection() {

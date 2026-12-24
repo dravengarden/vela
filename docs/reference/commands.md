@@ -112,10 +112,10 @@ expressions in [CEL v1](../../contracts/cel-v1.md).
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Complete |
+| 0 | Complete, and all of it is shown |
 | 1 | Error, or no source could be read |
 | 2 | Wrong usage |
-| 3 | Partial or unverified. For some commands also an answer that a limit cut |
+| 3 | Partial or unverified, or a limit cut the answer |
 
 [Coverage](../concepts/coverage.md) explains when an answer is complete.
 

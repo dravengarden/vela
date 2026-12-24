@@ -15,7 +15,8 @@ typed discriminated operation union covering `status`, `logs`, `records`,
 `aggregate`, `metrics`, `trace`, `errors.top`, `errors.show`,
 `errors.compare`, `slow.top`, `slow.show`, `perf.compare`, `episodes`, `job`
 (scheduled-job freshness), `plan`, and `sql` (read-only DataFusion SQL over the
-local tables, negotiated via `sql_v1`), with explicit target selection, UTC
+local tables, one required statement of at most 64 KiB, negotiated via
+`sql_v1`), each of them listed in `contracts/query-v1.json`, with explicit target selection, UTC
 half-open time range `[from_ms, to_ms)` (explicitly adapting inclusive local
 `QuerySpec` bounds so adjacent windows never double-count), explicit `budget`
 (`deadline_ms`, `max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit
